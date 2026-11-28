@@ -1,0 +1,31 @@
+{
+  "name": "dsh-thinking",
+  "version": "1.0.1",
+  "description": "思考链治理：先探明运行时到底能挂哪个钩子，再决定怎么剥离思考链。附只读的占用统计。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "thinking",
+    "context",
+    "token",
+    "diagnostics"
+  ],
+  "license": "MIT"
+}

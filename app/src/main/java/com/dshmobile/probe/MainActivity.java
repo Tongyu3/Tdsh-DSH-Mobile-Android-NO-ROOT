@@ -2,7 +2,9 @@ package com.dshmobile.probe;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -39,6 +41,90 @@ import java.util.zip.GZIPInputStream;
 
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.net.Uri;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.StatFs;
+import android.text.TextUtils;
+import android.util.Base64;
+import android.view.DisplayCutout;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.widget.ImageView;
+import android.widget.Toast;
+import com.dshmobile.probe.AppControlActivity;
+import com.dshmobile.probe.Attach;
+import com.dshmobile.probe.BallWindow;
+import com.dshmobile.probe.Changelog;
+import com.dshmobile.probe.ChangelogActivity;
+import com.dshmobile.probe.DshService;
+import com.dshmobile.probe.Env;
+import com.dshmobile.probe.HighFps;
+import com.dshmobile.probe.HistoryArchive;
+import com.dshmobile.probe.Hooks;
+import com.dshmobile.probe.IconActivity;
+import com.dshmobile.probe.IconSwitcher;
+import com.dshmobile.probe.JsCompat;
+import com.dshmobile.probe.KernelUpgrade;
+import com.dshmobile.probe.OpenWith;
+import com.dshmobile.probe.PhonePermActivity;
+import com.dshmobile.probe.PluginMarketActivity;
+import com.dshmobile.probe.PluginMsg;
+import com.dshmobile.probe.Proc;
+import com.dshmobile.probe.Region;
+import com.dshmobile.probe.ServicesActivity;
+import com.dshmobile.probe.SessionBackup;
+import com.dshmobile.probe.Surface;
+import com.dshmobile.probe.TdshSplashView;
+import com.dshmobile.probe.TerminalActivity;
+import com.dshmobile.probe.Tts;
+import com.dshmobile.probe.TtsModels;
+import com.dshmobile.probe.Ui;
+import com.dshmobile.probe.UpgradeActivity;
+import com.dshmobile.probe.WhitelistActivity;
+import com.dshmobile.probe.Wipe;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.FileReader;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * DSH Mobile — Phase 0 探针（第二阶段含 proot 验证）
@@ -60,12 +146,128 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
  */
 public class MainActivity extends Activity {
 
+    /** 文件选择器请求码。 */
+    private static final int REQ_FILE = 1002;
+
+    /** 麦克风权限请求码。 */
+    private static final int REQ_MIC = 1003;
+
+    /** 等回调的文件选择器回调（WebChromeClient 里挂起）。 */
+    private android.webkit.ValueCallback<android.net.Uri[]> pendingFileChooser;
+
+    /** 拍照请求码 / 相机运行时权限请求码。 */
+    private static final int REQ_CAMERA = 1004;
+    private static final int REQ_CAMERA_PERM = 1005;
+
+    /** 相机要写入的照片文件与其 FileProvider URI（onActivityResult 里回收）。 */
+    private File pendingCameraFile;
+    private Uri pendingCameraUri;
+
+    /** 页面是不是在要「拍照」：input[capture] 且接受类型没有排除图片（capture + video/* 交回普通选择器）。 */
+    private static boolean wantsCamera(android.webkit.WebChromeClient.FileChooserParams p) {
+        if (p == null) return false;
+        try {
+            if (!p.isCaptureEnabled()) return false;
+            String[] accepts = p.getAcceptTypes();
+            if (accepts == null || accepts.length == 0) return true;
+            boolean any = false;
+            for (String a : accepts) {
+                if (a == null) continue;
+                String t = a.trim().toLowerCase(java.util.Locale.ROOT);
+                if (t.isEmpty()) continue;
+                any = true;
+                if (t.startsWith("image")) return true;
+            }
+            return !any;
+        } catch (Throwable ignore) {
+            return false;
+        }
+    }
+
+    /** 先确保相机权限，再拉起系统相机；返回 false 表示这条路走不通（调用方退回普通选择器）。 */
+    private boolean startCameraCapture() {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(android.Manifest.permission.CAMERA)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
+            return true;   // 等 onRequestPermissionsResult 再继续
+        }
+        return launchCamera();
+    }
+
+    /** 照片写进 cache/attach/<ts>/IMG_*.jpg（file_paths.xml 的 cache-path 已覆盖），由我们自己的 FileProvider 授权给相机。 */
+    private boolean launchCamera() {
+        try {
+            File dir = new File(getCacheDir(), "attach" + File.separator + System.currentTimeMillis());
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                    .format(new java.util.Date());
+            File f = new File(dir, "IMG_" + stamp + ".jpg");
+            Uri uri = androidx.core.content.FileProvider.getUriForFile(this, Attach.authority(this), f);
+            Intent it = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE);
+            it.putExtra(android.provider.MediaStore.EXTRA_OUTPUT, uri);
+            int fl = Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            it.addFlags(fl);
+            it.setClipData(android.content.ClipData.newRawUri("photo", uri));
+            java.util.List<android.content.pm.ResolveInfo> cams = getPackageManager()
+                    .queryIntentActivities(it, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+            if (cams == null || cams.isEmpty()) {
+                Log.w(TAG, "没有可用的相机应用");
+                return false;
+            }
+            for (android.content.pm.ResolveInfo ri : cams) {
+                try { grantUriPermission(ri.activityInfo.packageName, uri, fl); } catch (Throwable ignore) { }
+            }
+            pendingCameraFile = f;
+            pendingCameraUri = uri;
+            startActivityForResult(it, REQ_CAMERA);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "拉起相机失败", t);
+            pendingCameraFile = null;
+            pendingCameraUri = null;
+            return false;
+        }
+    }
+
+    /** 等回调的麦克风权限请求。 */
+    private android.webkit.PermissionRequest pendingMicRequest;
+
+    /** 手动「重试」时置 true：强制走完整自检，别用上次的标记糊弄过去。 */
+    private volatile boolean sForceFullTest = false;
+
+    /** 更新日志本轮是否已弹过（静态：Activity 重建也别再弹）。 */
+    private static volatile boolean sChangelogShown;
+
+    /** 上一次按返回键的时刻（双击退出）。 */
+    private long lastBackAt = 0L;
+
+    /** 本版 App 是否已经尝试过对齐内核（按 versionCode 记）。 */
+    private static final String KEY_KERNEL_ALIGN = "kernel_align_vc";
+
+    /** 对齐失败次数：连败 3 次就停手。 */
+    private static final String KEY_KERNEL_ALIGN_FAIL = "kernel_align_fail";
+
+
     private static final String TAG = "DSH_PROBE";
     private TextView output;
+    /** 日志区的滚动容器：失败时要能**滚回最上面**（原因在最前，见 onProvisionFailed）。 */
+    private ScrollView outputScroll;
+    /** 紧凑初始化加载卡片容器（把自检日志收在小圆角框内，不再满屏黑底）。 */
+    private View initPanel;
     private TextView statusBar;
     private TextView settingsButton;
     /** 初始化失败时才出现的「重试」；长按 = 清空容器重新初始化。 */
     private TextView retryButton;
+    /**
+     * 初始化失败时才出现的「修复」：容器内重装一遍 DSH 内核（不动会话）。
+     *
+     * <p>2026-10-28 加。用户反馈"只有清空缓存/卸载重装才进得去" ——
+     * 那条路会把会话和容器一起清掉。先把中间这一步给出来：
+     * 重装内核能修好"内核装坏了"这一类，代价只是几分钟。
+     */
+    private TextView repairButton;
     /** 顶部状态栏整行；DSH 就绪后会整条隐藏，避免常年遮挡视野。 */
     /**
      * 开屏 / 窗口日志开关。
@@ -115,9 +317,72 @@ public class MainActivity extends Activity {
      * 那开屏就成了永久封面，比转圈更糟（用户点都点不进去）。
      * 4 秒足够覆盖实测的 3.6 秒加载，超了就强制揭开、让用户看到真实页面。
      */
-    private static final long PAGE_REVEAL_MAX_MS = 4000;
+    private static final long PAGE_REVEAL_MAX_MS = 2200;
     /** 开屏是从什么时候开始显示的 —— 用来保证"至少露一下脸"，不做无谓闪烁。 */
     private long splashShownAt = 0L;
+
+    /*
+     * 启动计时（0.4.9.19，用户报"启动太长"）。
+     *
+     * 以前日志里只有各段自己的耗时（proot 就绪 9ms…），看不出"从点图标到能用"到底
+     * 花在哪一段 —— 而真正的大头（容器里 node 重新加载）根本没有输出。
+     * 这里在几个确定的关口各记一次，最后在页面真正画出来时打一行汇总：
+     *   自检 / 起服务 / dsh 就绪 / 页面就绪，全部相对 onCreate。
+     */
+    private long bootT0 = 0L;
+    private long bootSelfTestMs = -1L;
+    private long bootServiceMs = -1L;
+    private long bootUrlMs = -1L;
+    private boolean bootReported = false;
+
+    private long bootEl() {
+        return bootT0 == 0L ? 0L : android.os.SystemClock.uptimeMillis() - bootT0;
+    }
+
+    /**
+     * 本机回环端口是否真的有人在听（秒开路径用）。
+     *
+     * <p>为什么不能只信 {@code DshService.getUrl()}：那是个静态变量，
+     * 容器进程被系统回收后它仍然是非 null —— 拿它直接交给 WebView 就是一张连接被拒的白页。
+     * 连一下 400ms，代价可忽略，换来的是"秒开"不会变成"秒白"。
+     */
+    private static boolean portReachable(String url) {
+        try {
+            java.net.URI u = java.net.URI.create(url);
+            int port = u.getPort() > 0 ? u.getPort() : 80;
+            try (java.net.Socket s = new java.net.Socket()) {
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", port), 150);
+                return true;
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 页面真正画出来时打一行启动耗时汇总（只打一次）。 */
+    private void reportBootTiming() {
+        if (bootReported) return;
+        /*
+         * 只有真的走到"dsh 就绪"才算数。
+         *
+         * 踩过（第一次量就撞上）：WebView 会**恢复上一次的页面**，它在 onCreate 后
+         * 100 多毫秒就触发 onPageFinished —— 那时 dsh 还没起，量出来的"页面就绪 174ms"
+         * 是上一轮留下的页面，纯属假数。
+         */
+        if (bootUrlMs < 0) return;
+        bootReported = true;
+        try {
+            String line = "启动耗时：页面就绪 " + bootEl() + "ms"
+                    + "（自检 " + bootSelfTestMs + "ms"
+                    + " · 起服务 " + bootServiceMs + "ms"
+                    + " · dsh 就绪 " + bootUrlMs + "ms）";
+            appendReport("⚱ " + line + "\n");
+            // 同时进 logcat 与 Surface 投影：release 包读不了私有目录，
+            // 这两条是唯一能从外面量到真实耗时的路子（也方便用户直接看到）
+            Log.i(TAG, "⚱ " + line);
+            Surface.emitAndFlush(this, "app", line);
+        } catch (Throwable ignore) { }
+    }
     /**
      * 开屏最短显示时长。
      *
@@ -132,7 +397,7 @@ public class MainActivity extends Activity {
      * 必须装得下**整套分镜**（含收尾那段倒放：直角→矩形→空心线→点），
      * 否则动画会被拦腰切断，用户就看不到"返回的过程"。
      */
-    private static final long SPLASH_MIN_MS = 3400L;
+    private static final long SPLASH_MIN_MS = 350L;
     /**
      * 开屏的**硬上限**：超过这个时间无论启动到哪一步都强制收起。
      *
@@ -430,6 +695,24 @@ public class MainActivity extends Activity {
                 int id = decor.getResources().getIdentifier("status_bar_height", "dimen", "android");
                 if (id > 0) top = decor.getResources().getDimensionPixelSize(id);
             } catch (Throwable ignore) { }
+            /*
+             * ①b 兜底：状态栏高度资源在部分 ROM 上取不到（实测返回 0）。
+             *
+             * 取不到时**必须**还有一条路，否则「工具条压在状态栏底下」那个 bug
+             * 在这些机器上就修不好 —— 而这正是最容易出问题的场景（失败页要点按钮）。
+             * 顺序：WindowInsets 的系统栏内缩 → 24dp 的保守值（多数手机状态栏都在这附近）。
+             */
+            if (top <= 0 && android.os.Build.VERSION.SDK_INT >= 23) {
+                try {
+                    android.view.WindowInsets ins = decor.getRootWindowInsets();
+                    if (ins != null && ins.getSystemWindowInsetTop() > 0) {
+                        top = ins.getSystemWindowInsetTop();
+                    }
+                } catch (Throwable ignore) { }
+            }
+            if (top <= 0) {
+                top = Math.round(24 * decor.getResources().getDisplayMetrics().density);
+            }
             // ② 挖孔/刘海安全区（有就取更大的那个）
             if (android.os.Build.VERSION.SDK_INT >= 28) {
                 android.view.WindowInsets ins = decor.getRootWindowInsets();
@@ -441,6 +724,32 @@ public class MainActivity extends Activity {
                 }
             }
             if (top <= 0 && left <= 0 && right <= 0) return;
+            /*
+             * ★★★ 工具条与日志区必须让开状态栏（2026-10-28 用户实测报告）。
+             *
+             * 【现象】自检/失败页顶部的「设置 / 重试」**压在系统状态栏底下**，
+             * 看着就在那儿、点却点不动 —— 因为那一排像素归 SystemUI 管，触摸被状态栏吃掉了。
+             * 用户原话：「设置是被状态栏挡住的，而且我也找不到修复按键」。
+             *
+             * 【为什么只有这两处没让开】窗口确实做成了边到边
+             * （setDecorFitsSystemWindows(false)，为了输入法避让），
+             * 而正文区是靠**网页**自己加 padding-top 让开的（见下面 insTop=0 的注释），
+             * 于是"原生自己画的这两块"就成了唯一还压在状态栏底下的东西 —— 平时被
+             * hideTopBar() 藏起来看不见，一失败它就冒出来，正好是最需要点的时候。
+             *
+             * 【修法】只在原生这一层给它们垫 top：工具条 + 日志 TextView。
+             * 用**绝对赋值**而不是 +=，因为本函数在 onResume/焦点变化时会重复调用，
+             * 累加会让它们每回来一次就往下掉一截。
+             */
+            if (topBar != null) {
+                topBar.setPadding(0, top, 0, 0);
+            }
+            if (output != null) {
+                int pl = output.getPaddingLeft(), pr = output.getPaddingRight();
+                int pb = output.getPaddingBottom();
+                output.setPadding(pl, 40 + top, pr, pb);
+            }
+
             /*
              * ⚠️ 只补 contentRoot（工具条 + WebView 那一层），**绝不碰 decor 的子 View**。
              *
@@ -611,17 +920,189 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> output.append(l));
     }
 
+    /**
+     * 系统 WebView 的版本号（形如 {@code 130.0.6723.103}）。
+     *
+     * <p>用它换掉"凭印象猜"：不少样式事故的根因就是 WebView 太老
+     * （例如 `:has()` 要 Chrome 105+、`dvh` 要 108+），
+     * 屏幕上只会表现为"样式全乱"，不会报任何错。
+     */
+    private String webViewVersion() {
+        try {
+            String ua = android.webkit.WebSettings.getDefaultUserAgent(this);
+            int i = ua.indexOf("Chrome/");
+            if (i >= 0) {
+                int end = ua.indexOf(' ', i);
+                String full = end > 0 ? ua.substring(i + 7, end) : ua.substring(i + 7);
+                String major = full.split("\\.")[0];
+                Log.i("DSH_FPS", "webview " + full);
+                return full + "（主版本 " + major + "）";
+            }
+            Log.i("DSH_FPS", "webview ua " + ua);
+            return ua;
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /** 当前窗口上有没有挂 {@code KEEP_SCREEN_ON}（只由 {@link #setKeepAwake} 改）。 */
+    private boolean keepAwake;
+
+    /**
+     * 息屏广播 —— 用户一按电源键就放手。
+     *
+     * <p>为什么必须有这一条（2026-11-05 用户第 4 次反馈"息屏后再也亮不起来"）：
+     * 只要窗口上还挂着 {@code FLAG_KEEP_SCREEN_ON}，WindowManager 就会替本 App
+     * 一直持有 {@code displayId:0} 的 screen-bright 唤醒锁。用户按电源键时
+     * "系统要睡"与"窗口要亮"互相对拉，真机上就出现"屏幕黑了、状态机没回来、
+     * 只能长按重启"（此时音频和语音助手都正常，说明系统没死）。
+     *
+     * <p>所以：无论此刻是不是在跑长任务，**电源键永远优先**。
+     */
+    private final BroadcastReceiver screenOffReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            String act = intent.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                Log.i(TAG, "收到屏灭广播 → 放开 KEEP_SCREEN_ON");
+                setKeepAwake(false);
+            } else if (android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED.equals(act)) {
+                boolean ps = HighFps.isPowerSave(MainActivity.this);
+                Log.i(TAG, "低电量模式切换 → " + ps);
+                HighFps.request(MainActivity.this, HighFps.WANT_Hz);
+                syncLowPowerToWeb();
+            }
+        }
+    };
+
+    /** 把系统低电量模式同步给 WebView（触发前端 CSS/定时/去抖降载）。 */
+    private void syncLowPowerToWeb() {
+        if (webView == null) return;
+        final boolean ps = HighFps.isPowerSave(this);
+        runOnUiThread(() -> {
+            try {
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                            "window.__dshSetLowPower&&window.__dshSetLowPower(" + ps + ")", null);
+                }
+            } catch (Throwable ignore) { }
+        });
+    }
+
+    /**
+     * 唯一一处开关窗口常亮的地方。
+     *
+     * <p>幂等：状态没变就一个窗口标志都不碰。这一点很要紧 ——
+     * 反复 {@code addFlags} 会让 WindowManager 反复重算
+     * {@code screen-bright} 唤醒锁（用户日志里那些 ACQ→REL 只隔 6ms 的记录），
+     * 那正是把显示电源状态机拖垮的诱因。
+     *
+     * <p>三个必关的时机：① 服务就绪（{@link #onServerReady}）；
+     * ② 退到后台（{@link #onPause}）；③ 收到 {@code ACTION_SCREEN_OFF}。
+     */
+    private void setKeepAwake(boolean on) {
+        if (on == keepAwake) return;
+        keepAwake = on;
+        try {
+            if (on) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+            Log.i(TAG, "KEEP_SCREEN_ON → " + on);
+        } catch (Throwable t) {
+            Log.w(TAG, "切换常亮标志失败", t);
+        }
+    }
+
+    /** 延迟异步加载的兜底手机端补丁（不阻塞 onCreate 主线程读取 250KB asset）。 */
+    private volatile String mobilePatchCached;
+
+    /**
+     * 在 onCreate 最早期（WebView 尚未初始化前）异步抢跑前台服务，
+     * 把 proot + node 冷启动与 Chromium WebView 初始化完全并行重叠，节省约 0.5–1.0 秒。
+     * 严格前提：容器已就绪、未手动停止、已选过地区、且不需要升级/补齐内核。
+     */
+    private void prestartDshServiceIfReady() {
+        Thread t = new Thread(() -> {
+            try {
+                Surface.emitAndFlush(MainActivity.this, "app", "App 启动");
+                if (mobilePatchCached == null) {
+                    mobilePatchCached = readAssetText("dsh-mobile.js");
+                }
+                if (!DshService.isCreated() && !DshService.isAlive()
+                        && !DshService.isUserStopped(MainActivity.this)
+                        && Region.get(MainActivity.this) != null
+                        && isContainerReady() && stampValid()
+                        && !KernelUpgrade.bundledNewer(MainActivity.this)
+                        && KernelUpgrade.missingNestedPackages(MainActivity.this).isEmpty()) {
+                    DshService.markStartNeeded();
+                    Intent it = new Intent(MainActivity.this, DshService.class);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(it);
+                    } else {
+                        startService(it);
+                    }
+                    Log.i(TAG, "⚡ 并行抢跑：已在 WebView 初始化前启动 DshService");
+                }
+                IconSwitcher.reconcile(MainActivity.this);
+            } catch (Throwable ignore) { }
+        }, "dsh-prestart");
+        t.setPriority(Thread.MAX_PRIORITY - 1);
+        t.setDaemon(true);
+        t.start();
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        // 跟随 DSH 主题：必须在建任何 View 之前设定，
+        super.onCreate(savedInstanceState);        // 跟随 DSH 主题：必须在建任何 View 之前设定，
         // 否则会拿到上一个页面留下的颜色。
+        bootT0 = android.os.SystemClock.uptimeMillis();
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
+        // 立刻并行抢跑 DshService + Surface + 异步读取 250KB 兜底脚本，与 Chromium WebView 初始化重叠
+        prestartDshServiceIfReady();
 
-        // 长任务（下载 rootfs / npm install）期间保持屏幕常亮。
-        // 这是应用级窗口标志，不修改设备的任何系统设置。
-        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        /*
+         * 长任务（下载 rootfs / npm install）期间保持屏幕常亮。
+         * 这是应用级窗口标志，不修改设备的任何系统设置。
+         *
+         * ⚠️ 2026-11-05 修「息屏后再也亮不起来」（用户第 4 次反馈，附完整 dumpsys）：
+         * 原来这一行是**无条件加上去、全生命周期没人清**。整机唯一一个 KEEP_SCREEN_ON
+         * 就挂在本窗口上，系统于是替这个 App 一直持有 displayId:0 的 screen-bright 唤醒锁；
+         * 按电源键息屏时"系统要睡"和"窗口要求亮"两套状态互相拉扯，
+         * `dumpsys power` 里能看到 ACQ→REL 只隔 6~7ms、全量 1173 条，
+         * 最后屏幕黑着但状态机没回来 —— 只能长按电源重启（此时音频/语音助手都正常，
+         * 所以不是死机，是显示电源状态机卡住）。
+         *
+         * 现在改成本类的 {@link #setKeepAwake} 统一管：**只在启动/修复这类长任务期间开**，
+         * 就绪、退后台、以及**用户一按电源键（ACTION_SCREEN_OFF）立刻放掉**。
+         * 宁可长任务期间屏幕自己睡，也绝不跟系统的息屏打架。
+         */
+        setKeepAwake(true);
+        /*
+         * 息屏广播：用户按下电源键的那一刻，把常亮标志立刻撤掉。
+         *
+         * 这是"永不跟系统抢屏"的硬保险 —— 即使某天有人又在别处加了常亮，
+         * 只要按下电源键，这里一定先放手。注册在 onCreate、注销在 onDestroy。
+         */
+        try {
+            IntentFilter sf = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+            sf.addAction(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+            registerReceiver(screenOffReceiver, sf);
+        } catch (Throwable t) {
+            Log.w(TAG, "注册系统电源广播失败", t);
+        }
+
+        /*
+         * 高刷（2026-10-27 用户要 120 帧）。
+         *
+         * 屏幕是 120Hz，但窗口不声明就要不到 —— WebView 的 rAF 会稳定在 60fps。
+         * 这里只探一次屏幕能力，真正的"要 120"在 setContentView 之后（见下面），
+         * 因为窗口属性在 setContentView 时会被重建一遍。
+         */
+        HighFps.init(this);
 
         /*
          * 开屏期间的窗口外观 —— 目的是**消掉用户看到的"顶部色差"**。
@@ -658,8 +1139,9 @@ public class MainActivity extends Activity {
         decorPostInsets();
         root.setOrientation(LinearLayout.VERTICAL);
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
+        final boolean initLight = shouldUseLight();
+        final int initBg = initLight ? SPLASH_BG_LIGHT : SPLASH_BG_DARK;
+        LinearLayout bar = InitUi.newCard(this, initBg, initLight);
         /*
          * 顶部栏底色 = 开屏底色（原来是 #1F2430，会和开屏形成一条色差）。
          *
@@ -674,13 +1156,20 @@ public class MainActivity extends Activity {
          * 两者交界处就是一条刺眼的黑边；切主题时更会整块闪一下。
          * 必须与开屏同色，所以这里要**按当前主题取**（DSH 内定优先）。
          */
-        bar.setBackgroundColor(shouldUseLight() ? SPLASH_BG_LIGHT : SPLASH_BG_DARK);
-        bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        // 圆角卡片样式（描边/内边距/垂直居中）由 InitUi.newCard 设好；与开屏同色的底由下面的 barWrap 提供（仍按主题取）。
 
         statusBar = new TextView(this);
-        statusBar.setTextSize(12f);
-        statusBar.setPadding(32, 26, 16, 26);
-        statusBar.setTextColor(Color.WHITE);
+        View initDot = InitUi.newDot(this, initLight);
+        bar.addView(initDot, InitUi.dotLp(this));
+        InitUi.styleStatus(statusBar, initDot, initLight);
+        /*
+         * 字色必须跟着主题走（2026-10-28 修）。
+         *
+         * 原来写死 `Color.WHITE`，而这一行的底色在浅色主题下是近白的开屏色
+         * （bar.setBackgroundColor 会按主题取）—— 于是「Tdsh · 初始化中 4秒 · …」
+         * 白字压白底，几乎看不见（真机截图确认）。深色主题下仍用白字。
+         */
+        statusBar.setTextColor(InitUi.ink(initLight));
         statusBar.setText("Tdsh · 准备中…");
         /*
          * ★ 消除"秒数进两位数时画面抽一下"（用户报的抖动）。
@@ -716,8 +1205,15 @@ public class MainActivity extends Activity {
                     }
                     int need = (int) Math.ceil(wmax) + statusBar.getPaddingLeft()
                             + statusBar.getPaddingRight();
-                    // 只加宽不缩窄，且给按钮留出至少 1/4 屏宽，避免把按钮挤出屏幕
-                    int cap = (int) (getResources().getDisplayMetrics().widthPixels * 0.62f);
+                    /*
+                     * 只加宽不缩窄，且给按钮留出空间，避免把按钮挤出屏幕。
+                     *
+                     * ⚠️ 2026-10-28 从 0.62 改到 0.50：失败时这一行要放
+                     * 「设置 / 重试 / 修复」三个按钮（约 150dp），
+                     * 62% 只给它们剩 137dp —— 最后一个（修复）会被切掉，
+                     * 用户报的「找不到修复按键」有一部分就是这个。
+                     */
+                    int cap = (int) (getResources().getDisplayMetrics().widthPixels * 0.50f);
                     statusBar.setWidth(Math.min(need, Math.max(statusBar.getWidth(), cap)));
                     appendReport("  [布局] 状态栏宽度已锁定为 " + statusBar.getWidth() + "px（消除秒数抖动）\n");
                 } catch (Throwable t) {
@@ -728,12 +1224,15 @@ public class MainActivity extends Activity {
 
         settingsButton = new TextView(this);
         settingsButton.setText("设置");
-        settingsButton.setTextSize(13f);
-        settingsButton.setTextColor(Color.parseColor("#8AB4F8"));
-        settingsButton.setPadding(24, 26, 44, 26);
+        InitUi.styleSettings(settingsButton, initBg, initLight);
         settingsButton.setOnClickListener(v -> showSettingsDialog());
-        bar.addView(settingsButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bar.addView(settingsButton, InitUi.pillLp(this));
+
+        TextView manualRestartBtn = new TextView(this);
+        manualRestartBtn.setText("重启");
+        InitUi.styleSettings(manualRestartBtn, initBg, initLight);
+        manualRestartBtn.setOnClickListener(v -> manualRestartDsh());
+        bar.addView(manualRestartBtn, InitUi.pillLp(this));
 
         /*
          * 「重试」：只在初始化失败时出现。
@@ -744,9 +1243,7 @@ public class MainActivity extends Activity {
          */
         retryButton = new TextView(this);
         retryButton.setText("重试");
-        retryButton.setTextSize(13f);
-        retryButton.setTextColor(Color.parseColor("#FFB86B"));
-        retryButton.setPadding(24, 26, 24, 26);
+        InitUi.styleRetry(retryButton, initBg, initLight);
         retryButton.setVisibility(View.GONE);
         retryButton.setOnClickListener(v -> {
             // 用户是"出问题了才点重试"的，必须完整自检一次，不能拿上次的标记跳过
@@ -754,21 +1251,59 @@ public class MainActivity extends Activity {
             startProvisioning("手动重试");
         });
         retryButton.setOnLongClickListener(v -> {
+            /*
+             * ⚠️ 这段文字 2026-10-28 才改对，别再写回"你的数据都不受影响"。
+             *
+             * 线上事故：有用户更新后历史全没了。会话住在
+             * `<base>/rootfs/root/.dsh/sessions`，**就在被删的 rootfs 里面**，
+             * 而这里原来写的是"你的文件、API Key、白名单都不受影响" ——
+             * 真话但不完整，用户理解成"代价很小"，于是点了。
+             */
             new AlertDialog.Builder(this)
                     .setTitle("清空容器重新初始化？")
-                    .setMessage("会删除已下载的 Linux 容器与 Node（约 150MB），"
-                            + "然后重新下载。你的文件、API Key、白名单都不受影响。")
-                    .setPositiveButton("清空并重来", (d, w) -> wipeContainerAndRetry())
+                    .setMessage("会删除已下载的 Linux 容器与 Node（约 150MB），然后重新下载。\n\n"
+                            + "⚠️ 历史对话（含已归档）就存在容器里。\n"
+                            + "清空之前会先自动备份一份到 /sdcard/.dsh-phone/backup/ ——\n"
+                            + "备份成功：那份副本还在，可以拷回来；\n"
+                            + "备份失败：删掉就没法恢复了（日志里会写明）。\n\n"
+                            + "API Key、白名单、/sdcard 上的文件不受影响。")
+                    .setPositiveButton("清空容器", (d, w) -> wipeContainerAndRetry())
                     .setNegativeButton("取消", null)
                     .show();
             return true;
         });
-        bar.addView(retryButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bar.addView(retryButton, InitUi.pillLp(this));
 
-        root.addView(bar, new LinearLayout.LayoutParams(
+        /*
+         * 「修复」：初始化失败时的**第二条出路**（2026-10-28）。
+         *
+         * 起因：用户反馈"只有清空缓存 / 卸载重装才进得去" —— 而那条路会把
+         * 会话、容器、插件全清掉。经验上最常见的坏法是**内核没装完/装坏了**
+         * （npm 半路断网、升级中途被杀），这种只需要把内核重装一遍就好，
+         * `/root` 里的会话一点不受影响。
+         *
+         * 所以失败页上给一条中间路线：
+         *   · 「重试」 = 原地再跑一次（已完成步骤跳过）；
+         *   · 「修复」 = 先重装内核，再自动重试；
+         *   · 长按「重试」 = 清空容器（最后手段，仍然保留）。
+         */
+        /*
+         * 「修复」按钮已删除（2026-11-10 用户要求："那个没什么用"）。
+         *
+         * 理由：内核缺模块现在由 onProvisionFailed → maybeAutoHealKernel 自动修
+         * （旧内核 / 离线包 / 快照 / 只补缺的包），再让用户点一个"重装内核"按钮
+         * 只会多一条十几分钟的 npm 路径；按钮点下去还常常因为慢网/后台被杀而失败，
+         * 反而让人以为 App 坏了。失败页现在只剩「重试」（长按 = 清空容器）。
+         */
+
+        // 外层 barWrap = 与开屏同色的底 + 卡片外边距；topBar 指向它，原有的 alpha/GONE/padding 逻辑照旧作用于整条。
+        LinearLayout barWrap = new LinearLayout(this);
+        barWrap.setOrientation(LinearLayout.VERTICAL);
+        barWrap.setBackgroundColor(initBg);
+        barWrap.addView(bar, InitUi.cardLp(this));
+        root.addView(barWrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        topBar = bar;
+        topBar = barWrap;
         /*
          * ⚠️ 顶部那条「DSH 运行中 · 127.0.0.1:3080 … 设置」**默认必须隐藏**（2026-10-17）。
          *
@@ -781,29 +1316,30 @@ public class MainActivity extends Activity {
          * 只有启动失败时 dismissSplash() 内部会把它重新亮出来，
          * 保证「重试」按钮仍然点得到（这是原来那条失败恢复路径的硬要求）。
          */
-        bar.setVisibility(android.view.View.GONE);
+        topBar.setVisibility(android.view.View.GONE);
 
         FrameLayout stack = new FrameLayout(this);
         root.addView(stack, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         ScrollView scroll = new ScrollView(this);
+        outputScroll = scroll;
         output = new TextView(this);
-        output.setTextSize(13f);
-        output.setPadding(40, 40, 40, 40);
         output.setTextIsSelectable(true);
         /*
-         * ⚠️ 必须显式设色（2026-10-17）。
-         *
-         * 不设的话 TextView 的文字色来自系统主题（深色 → 白字），而跟随 DSH 切到浅色后
-         * 这块自检日志就变成**黑底 + 深字**，一个字都看不清（用户截图报过同一类问题，
-         * 输入框那次是同一个根因）。背景与文字都交给主题。
+         * 2026-11-27 重排初始化界面：
+         * 1) 整页底色与 topBar/开屏统一使用 initBg（initLight = shouldUseLight()），
+         *    修复此前"顶栏浅色、下面大黑底"的割裂观感；
+         * 2) 把启动自检日志塞进居中圆角小框（190dp 可滚动），底部附「手动重启 / 终端 / 设置」。
          */
-        scroll.setBackgroundColor(Ui.BG);
-        output.setTextColor(Ui.TEXT);
-        output.setLineSpacing(Ui.dp(this, 3), 1f);
-        scroll.addView(output);
-        stack.addView(scroll, new FrameLayout.LayoutParams(
+        InitLog.styleLog(output, initLight, InitUi.dim(initLight));
+        initPanel = InitLog.buildCompactPanel(
+                this, scroll, output, statusBar, retryButton,
+                this::manualRestartDsh,
+                () -> startActivity(new Intent(this, TerminalActivity.class)),
+                this::showSettingsDialog,
+                initBg, initLight);
+        stack.addView(initPanel, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         /*
@@ -857,13 +1393,24 @@ public class MainActivity extends Activity {
         // DSH 的 Web UI 最终显示在这里。
         // proot 不隔离网络，所以容器里的 127.0.0.1:3080 就是手机的回环地址。
         // 仅调试构建开启 WebView 远程调试（供 PC 侧用 Chrome DevTools 协议检查/试验样式）
-        if (isDebuggable()) {
-            WebView.setWebContentsDebuggingEnabled(true);        }
+        /*
+         * WebView 远程调试（2026-11-05 新增的**按需**开关）。
+         *
+         * 为什么要它：适配 DSH 0.2.2 这种前端大改的版本时，光看截图救不了 ——
+         * 得能读页面里的真实 DOM、计算样式和 JS 报错（这次"鲸鱼按钮点不动"
+         * 就是靠 CDP 查到 frame 上挂着 data-sidebar-collapsed、侧栏 visibility:hidden）。
+         *
+         * 为什么不做成"release 一律打开"：调试口只认 adb，但也算多开了一道门，
+         * 对普通用户没有任何好处。所以改成**文件开关**：
+         * 存在 /sdcard/.dsh-phone/debug-webview 才开，排查问题时 adb 一行就能打开。
+         */
+        try {
+            if (isDebuggable() || new File("/sdcard/.dsh-phone/debug-webview").exists()) {
+                WebView.setWebContentsDebuggingEnabled(true);
+            }
+        } catch (Throwable ignore) { }
         webView = new WebView(this);
-        // 窄屏适配补丁：DSH 的设置弹窗原本是「左分类 188px + 右内容 124px」，
-        // 在手机上会把中文挤成一字一行。补丁把它改成整屏的「列表 → 详情」两态。
-        // 通过注入实现，不修改容器里 DSH 的任何文件。
-        final String mobilePatch = readAssetText("dsh-mobile.js");
+        // 窄屏适配补丁：由 prestart 线程异步加载，不阻塞 onCreate 主线程读取 250KB asset。
         final String webCompatShim = readAssetText("webview-shim.js");
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -914,6 +1461,13 @@ public class MainActivity extends Activity {
                  * 预热页的 url 是 null/data:，用 isDshAppUrl 一眼就能区分。
                  */
                 if (isDshAppUrl(url)) hideSnapshot();
+                // 真正的 DSH 页面画出来了 → 这次启动的"连续失败"清零（自愈阈值按连续算）
+                if (isDshAppUrl(url)) {
+                    webFailStreak = 0;
+                    uiHandler.removeCallbacks(reloadRetry);
+                }
+                // 真正的 DSH 页面画出来了 → 打一行启动耗时汇总（0.4.9.19）
+                if (isDshAppUrl(url)) reportBootTiming();
                 /*
                  * 页面真的画出来了 → 立刻揭幕（比"等收尾动画自己走完"更早，
                  * 于是用户看到的是：动画收尾的同一瞬间，DSH 页面已经在后面了）。
@@ -931,10 +1485,24 @@ public class MainActivity extends Activity {
                  * 只往**本机 DSH 页面**注入适配补丁。
                  * 万一有外部网页进了这个 WebView（历史上真发生过：页面里的链接
                  * 直接把整个界面顶掉了），补丁会去改它的排版，属于无谓的干扰。
+                 *
+                 * ★ 插件优先（2026-11-26）：同一份补丁现在也以 dsh-mobile-ui 插件的
+                 * 形态随包安装，由 DSH 自己的客户端模块系统在启动图阶段加载。
+                 * 插件已经跑过（__dshMobileUiActive）就**不再注入** —— 否则监听器会注册两遍、
+                 * 点击被处理两次。插件没装/没加载时才走这条兜底注入。
                  */
-                if (mobilePatch != null && isDshAppUrl(url)) {
-                    view.evaluateJavascript(mobilePatch, null);
+                String mp = mobilePatchCached;
+                if (mp == null) {
+                    mp = readAssetText("dsh-mobile.js");
+                    mobilePatchCached = mp;
                 }
+                if (mp != null && isDshAppUrl(url)) {
+                    view.evaluateJavascript(
+                            "if(!window.__dshMobileUiActive){"
+                                    + mp
+                                    + "\n}", null);
+                }
+                if (isDshAppUrl(url)) syncLowPowerToWeb();
                 reportWebViewVersion(view);
             }
 
@@ -1063,8 +1631,26 @@ public class MainActivity extends Activity {
                 Log.w(TAG, "主框架加载失败: " + request.getUrl()
                         + " · code=" + (error == null ? -1 : error.getErrorCode())
                         + " " + (error == null ? "" : error.getDescription()));
-                if (DshService.getUrl() != null) {
-                    autoReload("页面加载失败（容器还在，重试一次）");
+                // 2026-11-27 取消自动重载与自动重启，交由用户点击「重启」或终端手动操作
+                showBusyPage(0);
+                noteWebFailure(false);
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view,
+                    android.webkit.WebResourceRequest request,
+                    android.webkit.WebResourceResponse errorResponse) {
+                try {
+                    if (request == null || !request.isForMainFrame()) return;
+                    String u = request.getUrl() == null ? "" : request.getUrl().toString();
+                    if (!isDshAppUrl(u)) return;
+                    int code = errorResponse == null ? -1 : errorResponse.getStatusCode();
+                    Log.w(TAG, "主框架 HTTP 错误: " + u + " · " + code);
+                    appendReport("  [页面] DSH 返回 HTTP " + code + "（" + u + "）\n");
+                    showBusyPage(code);
+                    noteWebFailure(true);
+                } catch (Throwable t) {
+                    Log.w(TAG, "处理 HTTP 错误失败", t);
                 }
             }
         });
@@ -1116,12 +1702,21 @@ public class MainActivity extends Activity {
             public boolean onShowFileChooser(WebView view,
                     android.webkit.ValueCallback<android.net.Uri[]> callback,
                     FileChooserParams params) {
+                // 选文件前先收起软键盘，避免返回时输入框跟着弹跳
+                hideSoftKeyboardOnUi();
                 // 上一次还没回结果就又点了一次：先把旧的置空，避免回调泄漏
                 if (pendingFileChooser != null) {
                     pendingFileChooser.onReceiveValue(null);
                     pendingFileChooser = null;
                 }
                 pendingFileChooser = callback;
+                // 页面要拍照（input[capture]）：先走系统相机，走不通再退回普通选择器
+                if (wantsCamera(params)) {
+                    if (startCameraCapture()) {
+                        return true;
+                    }
+                    Log.w(TAG, "相机不可用，退回普通文件选择器");
+                }
                 try {
                     Intent intent = Attach.buildIntent(params);
                     startActivityForResult(intent, REQ_FILE);
@@ -1321,6 +1916,16 @@ public class MainActivity extends Activity {
         setContentView(windowRoot);
 
         /*
+         * ★ 现在才真正开口要 120Hz。
+         *
+         * 必须在 setContentView 之后：之前设的 preferredRefreshRate 会随着
+         * 窗口属性重建被抹掉（真机踩过：写在 onCreate 开头，帧率纹丝不动）。
+         * 之后每帧什么时候送显由窗口决定，CSS 动画再快也顶不过这个上限。
+         */
+        HighFps.request(this, HighFps.WANT_Hz);
+        syncLowPowerToWeb();
+
+        /*
          * 【系统栏：为什么这里**不做**任何内边距处理（2026-10-05 实测后撤掉）】
          *
          * 一度以为"平板/横屏下内容会被系统栏压住"，于是加过两版代码：
@@ -1351,6 +1956,14 @@ public class MainActivity extends Activity {
             .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
         head.append("设备    : ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL).append("\n");
         head.append("ABI     : ").append(Build.SUPPORTED_ABIS[0]).append("\n");
+        /*
+         * WebView 版本（2026-10-27 加）。
+         *
+         * 起因：iQOO Neo3 那台机器上设置页被挤成一条竖线 —— 根因是它的 WebView
+         * 太老、不认 `:has()` 选择器。以后再遇到"某台机器样式全不对"，
+         * 第一眼看这里就能判断是不是同一个原因，不用再猜。
+         */
+        head.append("WebView : ").append(webViewVersion()).append("\n");
         head.append("dataDir : ").append(getFilesDir().getAbsolutePath()).append("\n\n");
         head.append("检查中…\n");
         output.setText(head.toString());
@@ -1360,8 +1973,7 @@ public class MainActivity extends Activity {
 
         requestStoragePermissions();
         maybePromptApiKey();
-        // 桌面图标的组件启用状态和设置对一次账（用户可能清过数据、或升级时被顶回默认）
-        IconSwitcher.reconcile(this);
+        // IconSwitcher.reconcile 已移入 prestartDshServiceIfReady 异步执行，避免阻塞冷启动主线程
         askRegionIfNeeded("首次启动");
         mark("onCreate 结束（界面已可见）");
     }
@@ -1412,29 +2024,29 @@ public class MainActivity extends Activity {
     /**
      * 首次启动的引导。
      *
-     * 关键改动：**容器还没装好时不再弹阻塞式对话框**。
+     * <p><b>2026-11-25 用户报「设置界面老是强制弹出来」</b>：原来不管用户在不在用，
+     * 只要 App 自己这份 API Key 为空，启动时就会把这整页设置用模态对话框弹出来，
+     * 压在开屏和初始化日志上面。而很多人是把 Key 填在 DSH 自己的设置里、
+     * 或者走「中转站」配的第三方提供商 —— App 这一项永远是空的，
+     * 于是**每次启动都被弹一次**，非常打断。
      *
-     * 原来无论装没装好都会在 600ms 弹出 API Key 对话框，用户点「保存并重启 DSH」
-     * 时容器其实还在下载/安装 —— 于是界面被切成"重启中"，
-     * 而 `awaitUrl` 4 分钟超时后没有任何恢复入口，看起来就是"卡死了"。
-     * 现在改成分流：
-     *   · 容器已就绪 → 照旧弹对话框（这里改 Key 最方便）
-     *   · 容器还没装好 → 只在日志区写一行引导，让用户先等安装完成
+     * <p>现在：**启动时一律不弹模态框**。没配 Key 只在日志区写一行提示，
+     * 想要改 Key 就点右上角「设置」（入口一直存在）。
      */
     private void maybePromptApiKey() {
         String k = DshService.getApiKey(this);
         if (k != null && !k.trim().isEmpty()) return;
-
-        if (isContainerReady()) {
-            output.postDelayed(this::showSettingsDialog, 600);
-        } else {
-            // 首次运行：把引导写进日志区，别用对话框打断初始化
-            output.postDelayed(() -> {
-                if (isContainerReady()) { showSettingsDialog(); return; }
-                output.append("\n提示：还没填 DeepSeek API Key。"
-                        + "可以现在点右上角「设置」填入，也可以等容器装好后在 DSH 设置里填。\n");
-            }, 800);
-        }
+        /*
+         * 不弹窗，只留一行提示。
+         *
+         * 为什么不弹：这份 Key 是 App 自己的覆盖项，DSH 里配好的 Key、
+         * 或「中转站」里的提供商，都不会写进这里 —— 用它来判定"用户没配"本身就是错的，
+         * 更不该拿它去打断启动。
+         */
+        output.postDelayed(() -> {
+            appendReport("  [提示] 还没填 App 自己的 API Key（可选）。"
+                    + "想填就点右上角「设置」；已经在 DSH 里配好 Key 的话可以忽略这一行。\n");
+        }, 800);
     }
 
     /** 容器是否已经装好（有 rootfs + Node + dsh）。 */
@@ -1457,8 +2069,7 @@ public class MainActivity extends Activity {
             long ms = System.currentTimeMillis() - provisionStartedAt;
             String step = sCurrentStep == null ? "" : sCurrentStep;
             if (step.length() > 18) step = step.substring(0, 18) + "…";
-            statusBar.setText("Tdsh · 初始化中 " + fmtDuration(ms)
-                    + (step.isEmpty() ? "" : " · " + step));
+            InitUi.status(statusBar, "Tdsh · 初始化中 " + fmtDuration(ms), step, shouldUseLight());
             uiHandler.postDelayed(this, 1000);
         }
     };
@@ -1526,7 +2137,10 @@ public class MainActivity extends Activity {
             } catch (Throwable t) {
                 Log.w(TAG, "心跳检查异常", t);
             }
-            if (heartbeatRunning) uiHandler.postDelayed(this, RECONNECT_TICK_MS);
+            if (heartbeatRunning) {
+                long delay = HighFps.isPowerSave(MainActivity.this) ? 15_000L : RECONNECT_TICK_MS;
+                uiHandler.postDelayed(this, delay);
+            }
         }
     };
 
@@ -1553,36 +2167,23 @@ public class MainActivity extends Activity {
              */
             if (!containerDownNotified) {
                 containerDownNotified = true;
-                Log.i(TAG, "心跳：容器地址为空（dsh 已退出，前台服务正在重启它）");
-                appendReport("  · 容器已停止，正在自动重启（不用管它）\n");
-                android.widget.Toast.makeText(this, "容器已停止，正在自动重启…",
-                        android.widget.Toast.LENGTH_LONG).show();
+                Log.i(TAG, "心跳：容器地址为空（dsh 已停止，等待用户手动重启）");
+                appendReport("  · 容器已停止，可在初始化/终端界面点「手动重启」\n");
             }
             return;
         }
         containerDownNotified = false;
 
         if (!cur.equals(dshUrl)) {
-            // 地址变了 = 容器被重启过（token 也换了）。这就是"白屏连不上"的主因之一。
-            Log.i(TAG, "心跳：容器地址变化，自动重连\n  旧=" + dshUrl + "\n  新=" + cur);
-            appendReport("  · 心跳发现容器地址变化，自动重连\n");
+            // 地址变了 = 容器被手动重启过（token 也换了）
+            Log.i(TAG, "心跳：容器地址变化，同步加载\n  旧=" + dshUrl + "\n  新=" + cur);
+            appendReport("  · 容器地址变化，同步加载新页面\n");
             dshUrl = cur;
             blankTicks = 0;
             onServerReady(cur);
             return;
         }
-        /*
-         * 白屏探测**按情况退避**（2026-10-21 发热优化）：
-         * 页面一直好好的时候没必要每 5 秒摸一次 —— 连续 3 次正常之后改成 30 秒一次，
-         * 一旦发现异常立刻回到 5 秒。地址比对（上面的 cur.equals）仍然每 5 秒做，
-         * 那只是读一个静态字段，几乎不花钱。
-         */
-        long nowMs = System.currentTimeMillis();
-        long gap = probeOkTicks >= 3 ? PROBE_IDLE_MS : RECONNECT_TICK_MS;
-        if (nowMs - lastProbeAt >= gap) {
-            lastProbeAt = nowMs;
-            probeBlank();
-        }
+        // 2026-11-27 取消白屏自动重载，避免无故刷新页面
     }
 
     /**
@@ -1795,18 +2396,329 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * 这次启动里"内核缺模块 → 自动修复"是不是已经试过（只试一次，失败就老实报错）。
+     *
+     * <p>为什么必须是**一次**：修复本身要几十秒到几分钟，如果每次失败都再修一遍，
+     * 用户看到的就是无限转圈；而且失败后要立刻把选择权（重试 / 修复 / 清空）交回去。
+     */
+    private boolean sKernelAutoHealTried = false;
+
+    // ── 页面连续失败 → 自愈（2026-11-25 用户报「网页无法打开」）────────
+
+    /** 连续多少次主框架失败算"这台机器的内核起不来"。 */
+    private static final int WEB_FAIL_LIMIT = 4;
+    private int webFailStreak = 0;
+    private boolean kernelRollbackTried = false;
+
+    /** 等待页之后的重试（2 秒一次，不节流，因为等待页本身没内容）。 */
+    private final Runnable reloadRetry = new Runnable() {
+        @Override public void run() {
+            try {
+                String u = DshService.getUrl();
+                if (u != null && webView != null) {
+                    dshUrl = u;
+                    webView.loadUrl(u);
+                } else if (webView != null) {
+                    webView.reload();
+                }
+            } catch (Throwable ignore) { }
+        }
+    };
+
+    /**
+     * 把"我们自己的等待页"顶上去，替掉 Chrome 那屏 "网页无法打开 / net::ERR_…"。
+     *
+     * <p>为什么不直接用 loadUrl 重试：重试期间 WebView 会继续显示错误页，
+     * 用户看到的就是"一直打不开"。这里先放一屏说明 + 自动重试，观感上就是"正在启动"。
+     */
+    private void showBusyPage(int code) {
+        showBusyPage(code, "DSH 未就绪",
+                code > 0
+                        ? "容器里的服务返回了 HTTP " + code + "。<br>已关闭自动重启，请点击右上角「重启」手动重启 DSH。"
+                        : "容器里的服务暂时没有响应。<br>已关闭自动重启，请点击右上角「重启」手动重启 DSH。");
+    }
+
+    /** 等待页（可自定义文案）：内核升级/回退期间也用它，免得用户对着一屏 404 干等。 */
+    private void showBusyPage(int code, String title, String detail) {
+        if (webView == null) return;
+        final boolean light = shouldUseLight();
+        String bg = light ? "#F5F6F8" : "#151517";
+        String fg = light ? "#1B1B1B" : "#F2F3F5";
+        String sub = light ? "#5A625F" : "#9AA3A8";
+        String html = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                + "<body style='margin:0;background:" + bg + ";color:" + fg + ";"
+                + "font-family:system-ui,-apple-system,sans-serif;display:flex;min-height:100vh;"
+                + "align-items:center;justify-content:center;text-align:center'>"
+                + "<div style='padding:32px'>"
+                + "<div style='font-size:17px;font-weight:600'>" + title + "</div>"
+                + "<div style='margin-top:10px;font-size:13px;color:" + sub + ";line-height:1.7'>"
+                + detail
+                + "</div>"
+                + "<div style='margin-top:18px;font-size:12px;color:" + sub + "'>"
+                + "一直停在这里：点右上角「设置」→「容器终端 → 一键修复容器」"
+                + "</div></div></body>";
+        try {
+            webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+        } catch (Throwable ignore) { }
+        /*
+         * ★ 把顶部那条栏（含「设置」）亮出来（2026-11-25 用户报"右上角没有设置"）。
+         *
+         * 启动期间 topBar 被淡出（alpha 0），因为正常路径下它应该是隐形的；
+         * 可一旦页面停在错误页，用户就**没有任何入口**去修复 —— 连「设置」都点不到。
+         * 所以只要进入等待页，就把这条栏恢复成不透明，并把状态行改成"需要人工处理"。
+         */
+        try {
+            if (topBar != null) {
+                topBar.animate().cancel();
+                topBar.setVisibility(View.VISIBLE);
+                topBar.animate().alpha(1f).setDuration(160).start();
+            }
+            if (statusBar != null) {
+                statusBar.setText(code > 0
+                        ? "Tdsh · DSH 未就绪（HTTP " + code + "）· 点「设置」修复"
+                        : "Tdsh · DSH 未就绪（页面加载失败）· 点「设置」修复");
+            }
+            if (settingsButton != null) settingsButton.setVisibility(View.VISIBLE);
+            if (retryButton != null) retryButton.setVisibility(View.VISIBLE);
+        } catch (Throwable ignore) { }
+    }
+
+    /**
+     * 容器里的内核树是不是"搬乱了"（2026-11-25 真机现场）。
+     *
+     * <p>判据（都很便宜，纯 Java 查目录）：
+     * <ul>
+     *   <li>{@code @deepseek-ai/dsh/node_modules} 存在 —— 依赖被塞进包自己目录里，hoisting 全乱；</li>
+     *   <li>{@code @deepseek-ai/dsh-web-frontend} 不存在 —— 前端包缺失，3080 只能回 404。</li>
+     * </ul>
+     * 命中任一条都说明"版本号对、树是坏的"，只能整棵重装。
+     */
+    private boolean kernelTreeLooksBroken() {
+        try {
+            File nm = new File(Env.base(this),
+                    "rootfs/opt/" + Env.NODE_DIR + "/lib/node_modules/@deepseek-ai");
+            if (!nm.isDirectory()) return false;
+            if (new File(new File(nm, "dsh"), "node_modules").isDirectory()) return true;
+            return !new File(nm, "dsh-web-frontend").isDirectory();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 记一次主框架失败（2026-11-27 取消自动回退重启内核，仅记日志，改由用户手动重启/升级）。 */
+    private void noteWebFailure(boolean http) {
+        webFailStreak++;
+        if (webFailStreak == WEB_FAIL_LIMIT) {
+            appendReport("  [页面] 连续 " + webFailStreak + " 次"
+                    + (http ? "返回错误码" : "加载失败") + "，请点击「重启」或进入终端手动排查\n");
+        }
+    }
+
+    /**
+     * 容器里的内核比随包基线**新**（典型：被 0.4.10 升到了 0.2.3-alpha.2），
+     * 但它起不来 —— 按基线重装回去。
+     *
+     * <p>为什么需要"倒着装"：{@code bundledNewer()} 只判断"装得比基线旧"，
+     * 装得更新就一概不动。可 alpha 与随包插件（dsh-phone / vscreen / tts…）
+     * 的兼容性没验证过，真机上就是 3080 直接 4xx/5xx。这条路径是唯一的退路，
+     * 每个 App 版本只试一次。
+     */
+    private void maybeRollbackKernel(final String why) {
+        try {
+            final String cur = KernelUpgrade.installedVersion(this);
+            if (cur == null) return;
+            final boolean newer = KernelUpgrade.compare(cur, KernelUpgrade.BUNDLED_VERSION) > 0;
+            final boolean broken = kernelTreeLooksBroken();
+            if (!newer && !broken) return;
+            appendReport("  [内核] " + cur + (newer ? " 起不来" : " 的树是坏的")
+                    + "（" + why + "）→ 按 " + KernelUpgrade.BUNDLED_VERSION
+                    + (newer ? " 重装（回退）" : " 整棵重装") + "，每版只试一次\n");
+            toast(newer ? "内核 " + cur + " 起不来，正在回退到 " + KernelUpgrade.BUNDLED_VERSION + "…"
+                        : "内核文件不完整，正在整棵重装 " + KernelUpgrade.BUNDLED_VERSION + "…");
+            runOnUiThread(() -> showBusyPage(0, "正在修复内核…",
+                    "正在按 " + KernelUpgrade.BUNDLED_VERSION + " 重装内核（约 1~5 分钟），"
+                            + "装完自动重启。<br>期间可以点右上角「设置」。"));
+            new Thread(() -> {
+                String err;
+                try {
+                    err = KernelUpgrade.repairKernel(getApplicationContext(),
+                            KernelUpgrade.BUNDLED_VERSION,
+                            line -> appendReport("   " + line + "\n"));
+                } catch (Throwable t) {
+                    err = String.valueOf(t);
+                }
+                final String e = err;
+                runOnUiThread(() -> {
+                    if (e == null) {
+                        KernelUpgrade.repairExecBits(getApplicationContext());
+                        appendReport("  [内核] ✅ 已回退到 " + KernelUpgrade.BUNDLED_VERSION + "，重启 dsh\n");
+                        Surface.emit(getApplicationContext(), "kernel",
+                                "内核已回退到 " + KernelUpgrade.BUNDLED_VERSION);
+                        applyApiKeyAndMaybeRestart();
+                    } else {
+                        appendReport("  [内核] ❌ 回退失败：" + e + "（可在「手机权限 → 内核升级」里手动指定版本）\n");
+                    }
+                });
+            }, "kernel-rollback").start();
+        } catch (Throwable t) {
+            Log.w(TAG, "内核回退跳过", t);
+        }
+    }
+
+    /** 这条失败是不是"内核缺模块"这一类（能靠离线路或只补一个包修好）。 */
+    private static boolean looksLikeKernelBreak(String msg, String recent) {
+        String s = (msg == null ? "" : msg) + "\n" + (recent == null ? "" : recent);
+        return s.contains("ERR_MODULE_NOT_FOUND")
+                || s.contains("ERR_INVALID_PACKAGE_CONFIG")
+                || s.contains("Cannot find package")
+                || s.contains("Cannot find module")
+                || s.contains("ERR_PACKAGE_PATH_NOT_EXPORTED")
+                || s.contains("ERR_UNSUPPORTED_DIR_IMPORT")
+                // 2026-11-25 真机：依赖被搬进 dsh/node_modules、前端包缺失时的原话
+                || s.contains("is not resolvable from this composition")
+                || s.contains("node_modules/yaml/index.js");
+    }
+
+    /**
+     * 内核缺模块时**自己修**，不让用户去点「修复」。
+     *
+     * <h3>为什么（2026-11-07 用户反馈，docx「初始化失败」）</h3>
+     * 现场：vivo V2502A，dsh 一启动就 {@code ERR_MODULE_NOT_FOUND}，
+     * 报错里只有 node 的栈帧（{@code at Object.getPackageJSONURL …}），
+     * 用户看不懂、也没有离线内核包 —— 于是只能干等 4 分钟超时、再点「修复」，
+     * 而「修复」是整棵重装 90 个依赖，慢网这一趟又要赌一次。
+     *
+     * <p>这里改成：先走离线路（上次被打断的旧内核 / 离线包 / 干净快照），
+     * 全不通再**只补缺的那一个子包**；修好就自动重跑一遍启动，用户什么都不用点。
+     *
+     * @return true = 已经开始修（调用方不要再弹失败界面）；false = 不归它管
+     */
+    private boolean maybeAutoHealKernel(String msg, String recent) {
+        if (sKernelAutoHealTried) return false;
+        if (!looksLikeKernelBreak(msg, recent)) return false;
+        sKernelAutoHealTried = true;
+        appendReport("\n🔧 内核缺模块（ERR_MODULE_NOT_FOUND）→ 自动修复（先离线，再补包）\n");
+        runOnUiThread(() -> {
+            try {
+                statusBar.setText("Tdsh · 内核缺模块，正在自动修复…");
+                if (topBar != null) {
+                    topBar.animate().cancel();
+                    topBar.setAlpha(1f);
+                    topBar.setVisibility(View.VISIBLE);
+                }
+                if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
+                if (output != null) output.setVisibility(View.VISIBLE);
+                if (webView != null) webView.setVisibility(View.GONE);
+                appendBanner("🔧 内核缺模块 → 正在自动修复（不用你操作，最多几分钟）\n");
+            } catch (Throwable ignore) { }
+        });
+        new Thread(() -> {
+            String err;
+            try {
+                err = KernelUpgrade.selfHealKernel(getApplicationContext(),
+                        line -> appendReport("    " + line + "\n"));
+            } catch (Throwable t) {
+                err = "自动修复异常：" + t;
+            }
+            if (err == null) {
+                appendReport("  ✅ 内核已修好，自动重试启动…\n");
+                Surface.emitAndFlush(this, "kernel", "内核缺模块，已自动修复并重试");
+                runOnUiThread(() -> {
+                    appendBanner("✅ 内核已修好，正在重新启动…\n");
+                    sForceFullTest = true;
+                    startProvisioning("内核自愈后重试");
+                });
+            } else {
+                appendReport("  ❌ 自动修复没成功：" + err + "\n");
+                final String e2 = err;
+                runOnUiThread(() -> onProvisionFailed(
+                        new RuntimeException("内核缺模块，自动修复没成功（" + e2 + "）")));
+            }
+        }, "kernel-auto-heal").start();
+        return true;
+    }
+
+    /** 往日志区**顶部**插一句状态（不打断正在看的滚动位置在底部的习惯）。 */
+    private void appendBanner(String text) {
+        try {
+            if (output == null) return;
+            output.setText(text + output.getText().toString());
+            if (outputScroll != null) {
+                outputScroll.post(() -> outputScroll.fullScroll(View.FOCUS_UP));
+            }
+        } catch (Throwable ignore) { }
+    }
+
+    /**
      * 初始化失败时的统一出口：把"静默卡死"变成"看得见 + 能重试"。
+     *
+     * <h3>2026-10-28 改了什么（用户反馈："只有清空缓存/卸载重装才进得去"）</h3>
+     *
+     * 1. **原因摊到最前面**。原来那段 `detail`（含 dsh 最后输出）是 `append` 到
+     *    几万行的自检日志**末尾**的 —— 用户截图永远截不到，于是谁也不知道为什么失败
+     *    （那张流传的截图就停在 "启动前台服务…" 那一行）。现在改成拼在**最上面**，
+     *    并自动滚回顶部；状态栏也直接写一句短原因。
+     * 2. **落盘一份完整报告**到 `/sdcard/.dsh-phone/last-failure.txt`。
+     *    这样求助时只需要发这一个文件，不用在屏幕上一点点截。
+     * 3. 顶部多一个「修复」按钮：容器内重装 DSH 内核后再重试（不动会话）。
      */
     private void onProvisionFailed(Throwable t) {
         String msg = t == null ? "未知原因"
                 : (t.getClass().getSimpleName()
                    + (t.getMessage() == null ? "" : ": " + t.getMessage()));
         sLastFailure = msg;
+        // 二分排查：这次没起来 → 把刚才放回来的那半数插件收回去（别让它继续挡路）
+        bisectOnBootFail();
         appendReport("  ❌ 初始化失败: " + msg + "\n");
+        // Surface 投影：失败原因对 AI 是有效上下文（用户常常只会说"打不开"）
+        Surface.emitAndFlush(this, "error", "初始化失败：" + msg);
         Log.e(TAG, "provision failed", t);
         final boolean dshWasRunning = (dshUrl != null);
+        /*
+         * 这两样是"为什么失败"的实质内容，**必须在切到 UI 线程之前取**：
+         * getRecentOutput() 读的是服务里那份滚动缓冲，晚一点可能被下一轮启动刷掉。
+         */
+        String recentTmp = null;
+        String stateTmp = null;
+        try { recentTmp = DshService.getRecentOutput(); } catch (Throwable e) { }
+        try { stateTmp = DshService.getState(); } catch (Throwable e) { }
+        int p = 0;
+        try { p = Env.port(); } catch (Throwable e) { p = 0; }
+        final String recent = recentTmp;
+        final String state = stateTmp;
+        final int port = p;
+
+        /*
+         * 内核缺模块 → 先自己修一次（2026-11-07 用户反馈的"初始化失败"就是这一类）。
+         * 修的时候不弹失败界面：用户看到的是"正在自动修复"，修好自动重跑启动。
+         */
+        if (maybeAutoHealKernel(msg, recent)) return;
+
+        /*
+         * 还起不来 + 容器里的内核比随包基线**新**（典型：误装的 alpha）→ 回退到基线。
+         *
+         * 为什么放在这里：WebView 那条路靠"页面请求失败"触发回退，可如果 dsh
+         * 根本没监听 3080，页面连请求都发不出去 —— 那种情况下用户看到的是
+         * 初始化失败，不是网页错误。两条路都要能自愈。
+         */
+        try {
+            if (!kernelRollbackTried) {
+                String cur = KernelUpgrade.installedVersion(this);
+                if ((cur != null && KernelUpgrade.compare(cur, KernelUpgrade.BUNDLED_VERSION) > 0)
+                        || kernelTreeLooksBroken()) {
+                    kernelRollbackTried = true;
+                    maybeRollbackKernel("初始化失败：" + firstLine(msg));
+                    return;
+                }
+            }
+        } catch (Throwable ignore) { }
+
+        final String banner = buildFailureBanner(msg, state, port, recent);
+        final String savedPath = saveFailureReport(msg, state, port, recent, t);
+
         runOnUiThread(() -> {
-            statusBar.setText("Tdsh · 初始化失败");
+            statusBar.setText("Tdsh · 初始化失败：" + firstLine(msg));
+            InitUi.failed(statusBar, firstLine(msg), !dshWasRunning, shouldUseLight());
             // 顶部栏可能已经被 onServerReady 收起来了，这里必须重新亮出来，
             // 否则「重试」按钮根本点不到。
             if (topBar != null) {
@@ -1817,422 +2729,590 @@ public class MainActivity extends Activity {
             if (retryButton != null) retryButton.setVisibility(View.VISIBLE);
 
             String detail = "\n❌ 初始化失败：" + msg + "\n"
-                    + "   · 常见原因：网络不通 / 容器内 DNS 解析失败 / 存储空间不足\n"
-                    + "   · 点右上角「重试」可以再跑一次（已完成的步骤会自动跳过）\n"
-                    + "   · 长按「重试」可以清空容器重新初始化\n";
+                    + "   · 常见原因：网络不通 / 容器内 DNS 解析失败 / 存储空间不足 / 内核没装完\n"
+                    + "   · 内核缺模块时 App 已经自动修过一轮（旧内核/离线包/快照/补缺包）\n"
+                    + "   · 点「重试」：原地再跑一次（已完成的步骤会自动跳过）\n"
+                    + "   · 长按「重试」：清空容器重新初始化（历史对话会先自动备份，备份失败则删掉就没了）\n"
+                    + (savedPath == null ? ""
+                       : "   · 完整报告：" + savedPath + "（求助时发这一个文件就够）\n");
             if (dshWasRunning) {
                 // DSH 本来在跑，别把正在看的界面抢走，给个提示就行
-                android.widget.Toast.makeText(this, "初始化失败：" + msg,
+                android.widget.Toast.makeText(this, "初始化失败：" + firstLine(msg),
                         android.widget.Toast.LENGTH_LONG).show();
             } else {
-                // 还没进过 DSH：把日志区顶上来，让用户看到到底卡在哪一步
-                output.setVisibility(View.VISIBLE);
+                // 还没进过 DSH：把日志区顶上来，并且**把原因放在第一屏**
+                if (output != null) {
+                    output.setText(banner + output.getText() + detail);
+                    if (outputScroll != null) {
+                        outputScroll.post(() -> outputScroll.fullScroll(View.FOCUS_UP));
+                    }
+                }
                 webView.setVisibility(View.GONE);
-                output.append(detail);
+                if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
+                if (output != null) output.setVisibility(View.VISIBLE);
             }
             appendReport(detail);
         });
     }
 
-    /** 一次进程只弹一次（pageReady 会随重载反复上报）。 */
-    private static volatile boolean sChangelogShown = false;
+    /** 取第一行（状态栏只放得下一句）。 */
+    private static String firstLine(String s) {
+        if (s == null) return "未知原因";
+        int i = s.indexOf('\n');
+        String one = i > 0 ? s.substring(0, i) : s;
+        return one.length() > 60 ? one.substring(0, 60) + "…" : one;
+    }
 
     /**
-     * 装上新版本之后**第一次真正进到界面**时，把这一版改了什么摊给用户看。
+     * 失败时铺在日志区**最上面**的那块摘要。
      *
-     * <h3>为什么挂在 pageReady 上</h3>
-     * 这是"界面确实渲染出来了"的唯一信号（见 tools/patch.js 的 bootWatchdog）。
-     * 换版本时恰好也是界面起不来最可能发生的时刻 —— 如果这一版起不来，
-     * 用户先看到的是自救面板，而不是"更新内容"弹窗，顺序才对。
-     *
-     * <h3>为什么记在 prefs 里，还额外用静态标志兜一层</h3>
-     * prefs 管的是"跨版本只提示一次"（用户升级 → 看到 → 以后不再弹）；
-     * 静态标志管的是"同一次运行里别弹两次"（页面重载、Activity 重建都会
-     * 再调一次 pageReady）。
+     * <p>为什么是"最上面"而不是"追加"：这块自检日志动辄几万行，
+     * 追加在末尾等于没人看得见。用户能截到的只有第一屏。
      */
-    /** 首次进界面的免责声明与用途警告是否已被确认（一次性，永久记住）。 */
+    private String buildFailureBanner(String msg, String state, int port, String recent) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("════════ 初始化失败 ════════\n");
+        sb.append("原因: ").append(msg == null ? "未知" : msg).append('\n');
+        sb.append("服务: ").append(state == null ? "?" : state)
+          .append("   端口: 127.0.0.1:").append(port).append('\n');
+        if (recent != null && !recent.trim().isEmpty()) {
+            /*
+             * 先把**有价值的那一行**挑出来（2026-11-07）：
+             * node 崩溃时末尾 12 行全是 `at Object.getPackageJSONURL (node:internal/…)`、
+             * `^`、`Node.js v22.23.2`，用户把这一段贴过来，谁也看不出缺的是哪个包。
+             * 真正有用的是 `Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'X'`。
+             */
+            try {
+                String key = KernelUpgrade.keyError(recent);
+                if (key != null && !key.trim().isEmpty()) {
+                    sb.append("关键错误: ").append(key.trim()).append('\n');
+                    java.util.List<String> miss = KernelUpgrade.missingNestedPackages(this);
+                    if (!miss.isEmpty()) {
+                        sb.append("缺的子包: ").append(miss.subList(0, Math.min(6, miss.size())))
+                          .append(miss.size() > 6 ? " 等 " + miss.size() + " 个" : "").append('\n');
+                    }
+                }
+            } catch (Throwable ignore) { }
+            /*
+             * 服务在线程里读到的**第一条错误行**（2026-11-09 用户报告问题 1）。
+             * node 的 message 在最上面、栈在后面，而我们只留最后 12 行 ——
+             * `Cannot find module 'xxx'` 永远被切掉。服务里已经单独存了，这里直接给出来。
+             */
+            try {
+                String first = DshService.getKeyError();
+                if (first != null && !first.trim().isEmpty()
+                        && (recent == null || !recent.contains(first.trim()))) {
+                    sb.append("首条错误: ").append(first.trim()).append('\n');
+                }
+            } catch (Throwable ignore) { }
+            sb.append("dsh 最后输出:\n");
+            String[] lines = recent.split("\n");
+            int from = Math.max(0, lines.length - 12);
+            for (int i = from; i < lines.length; i++) {
+                if (!lines[i].trim().isEmpty()) sb.append("  ").append(lines[i].trim()).append('\n');
+            }
+        } else {
+            sb.append("dsh 最后输出: （空 —— 说明 dsh 压根没跑起来）\n");
+        }
+        /*
+         * ★ 把"这句人话结论"直接给出来（2026-10-28）。
+         *
+         * 用户看不懂 ERR_MODULE_NOT_FOUND，但看得懂"内核不完整，点修复"。
+         * 判据只认 dsh 输出里那几个特征串，宁可少说也不乱说。
+         */
+        if (recent != null && (recent.contains("ERR_MODULE_NOT_FOUND")
+                || recent.contains("Cannot find module") || recent.contains("Cannot find package"))) {
+            sb.append("★ 结论: 内核文件不完整（缺模块）→ 已自动开始修复\n"
+                    + "   （先试旧内核/离线包/快照，再只补缺的包；都失败才整棵重装，会话不动）\n");
+        } else if (recent != null && recent.contains("EADDRINUSE")) {
+            sb.append("★ 结论: 端口被占用（上次的容器没退干净）→ 点「重试」\n");
+        }
+        /*
+         * ★ 关键的一句实话（2026-10-28）。
+         *
+         * 用户看到的"历史记录被清空"往往只是**界面读不出来**：
+         * 会话服务没起来（内核残缺时常见），列表自然是空的。
+         * 这时磁盘上的会话还在 —— 直接在宿主机数一下目录就能确证，
+         * 而且比任何安慰话都管用：数据没丢，点「修复」。
+         */
+        try {
+            int n = countSessions();
+            if (n > 0) {
+                sb.append("★ 磁盘上还有 ").append(n).append(" 个会话目录 —— **数据没丢**，")
+                  .append("是内核读不出来。先点「重试」，别清空容器\n");
+            } else if (n == 0) {
+                sb.append("★ 磁盘上一个会话目录都没有（容器可能被清空过）\n");
+            }
+        } catch (Throwable ignore) { }
+        sb.append("════════ 以下为完整自检日志 ════════\n\n");
+        return sb.toString();
+    }
+
+    /**
+     * 把失败报告写成文件，返回路径（失败返回 null）。
+     *
+     * <p>写 `/sdcard/.dsh-phone/`（外部存储，用户能直接拿到）。
+     * 里面带版本、机型、WebView 版本 —— 这三样加上 dsh 的末尾输出，
+     * 基本能定位绝大多数"起不来"。
+     */
+    private String saveFailureReport(String msg, String state, int port,
+                                     String recent, Throwable t) {
+        try {
+            java.io.File dir = new java.io.File(Env.SDCARD_HOST + "/.dsh-phone");
+            if (!dir.exists()) dir.mkdirs();
+            java.io.File f = new java.io.File(dir, "last-failure.txt");
+            StringBuilder sb = new StringBuilder();
+            sb.append("Tdsh 初始化失败报告\n");
+            sb.append("时间     : ").append(new java.text.SimpleDateFormat(
+                    "yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date())).append('\n');
+            sb.append("版本     : ").append(appVersionName()).append('\n');
+            sb.append("设备     : ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+              .append(" / Android ").append(Build.VERSION.RELEASE)
+              .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+            sb.append("WebView  : ").append(webViewVersion()).append('\n');
+            sb.append("已装内核 : ").append(String.valueOf(KernelUpgrade.installedVersion(this))).append('\n');
+            sb.append("服务状态 : ").append(state == null ? "?" : state).append('\n');
+            sb.append("端口     : 127.0.0.1:").append(port).append('\n');
+            sb.append("\n──── 原因 ────\n").append(msg == null ? "未知" : msg).append('\n');
+            try {
+                String first = DshService.getKeyError();
+                if (first != null && !first.trim().isEmpty()) {
+                    sb.append("\n──── 首条错误 ────\n").append(first.trim()).append('\n');
+                }
+            } catch (Throwable ignore) { }
+            try {
+                java.util.List<String> miss = KernelUpgrade.missingNestedPackages(this);
+                if (!miss.isEmpty()) {
+                    sb.append("\n──── 缺的子包 ────\n").append(miss).append('\n');
+                }
+            } catch (Throwable ignore) { }
+            sb.append("\n──── dsh 最后输出 ────\n")
+              .append(recent == null ? "(空)" : recent).append('\n');
+            if (t != null) {
+                java.io.StringWriter sw = new java.io.StringWriter();
+                t.printStackTrace(new java.io.PrintWriter(sw));
+                sb.append("\n──── 异常栈 ────\n").append(sw).append('\n');
+            }
+            if (output != null) {
+                sb.append("\n──── 自检日志 ────\n").append(output.getText()).append('\n');
+            }
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f, false);
+            try {
+                fos.write(sb.toString().getBytes("UTF-8"));
+                fos.flush();
+            } finally {
+                fos.close();
+            }
+            Log.i(TAG, "失败报告已写入 " + f.getAbsolutePath()
+                    + "（" + f.length() + " 字节）");
+            return f.getAbsolutePath();
+        } catch (Throwable e) {
+            Log.w(TAG, "写失败报告失败", e);
+            return null;
+        }
+    }
+
+    /** 本 App 的 versionName（拿不到就 "?"）。 */
+    private String appVersionName() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0);
+            return pi.versionName == null ? "?" : pi.versionName;
+        } catch (Throwable e) {
+            return "?";
+        }
+    }
+
+    /** 「修复」按钮：先问一句再动手（会跑几分钟 npm）。 */
+    private void confirmBootRepair() {
+        final String ver = KernelUpgrade.installedVersion(this);
+        new AlertDialog.Builder(this)
+                .setTitle("修复启动（不动会话）")
+                .setMessage("会在容器里重新安装一遍 DSH 内核"
+                        + (ver == null ? "（读不到已装版本，将装最新版）" : "（" + ver + "）")
+                        + "。\n\n"
+                        + "· 会话、API Key、白名单、你的文件都不动\n"
+                        + "· 需要联网，一般 2~8 分钟，别锁屏\n"
+                        + "· 装完自动重试启动\n\n"
+                        + "如果还是不行：长按「重试」会清空容器 —— 历史对话会先自动备份到 /sdcard/.dsh-phone/backup/，"
+                        + "备份失败则删掉就没了")
+                .setPositiveButton("开始修复", (d, w) -> runBootRepair(ver))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 真正动手：容器内重装内核 → 重跑自检。 */
+    private void runBootRepair(final String ver) {
+        if (output != null) output.setVisibility(View.VISIBLE);
+        appendReport("\n🔧 修复启动：容器内重装 DSH 内核\n");
+        new Thread(() -> {
+            String target = ver;
+            try {
+                /*
+                 * ① 先走快速修复（2026-11-07 用户反馈）：
+                 *    这批用户缺的往往只是**一个子包**，而「修复」原来是整棵重装
+                 *    90 个直接依赖 —— 慢网（用户报告里单次元数据 8.6 秒）根本走不完，
+                 *    于是"点修复 → 又断在半路"。现在先离线换回旧树、再补缺的那个包，
+                 *    几十秒就能好；只有快速修复也救不回来才整棵重装。
+                 */
+                appendReport("  ① 快速修复：旧内核 / 离线包 / 干净快照 / 只补缺的包\n");
+                String quick = KernelUpgrade.selfHealKernel(getApplicationContext(),
+                        line -> appendReport("    " + line + "\n"));
+                if (quick == null) {
+                    runOnUiThread(() -> {
+                        appendReport("  ✅ 快速修复完成（没跑 npm），重新启动…\n");
+                        Surface.emitAndFlush(this, "kernel", "「修复启动」用快速修复完成");
+                        sForceFullTest = true;
+                        startProvisioning("修复后重试");
+                    });
+                    return;
+                }
+                appendReport("  ① 快速修复没成：" + quick + "\n  ② 改为整棵重装（会跑 npm）\n");
+
+                if (target == null || target.isEmpty()) {
+                    KernelUpgrade.Tags tags = KernelUpgrade.fetchTags(this, true);
+                    target = tags == null ? null : tags.newest();
+                }
+                if (target == null || target.isEmpty()) {
+                    final String why = "查不到可安装的内核版本（网络不通？）";
+                    runOnUiThread(() -> {
+                        appendReport("  ❌ " + why + "\n");
+                        android.widget.Toast.makeText(this, why,
+                                android.widget.Toast.LENGTH_LONG).show();
+                    });
+                    return;
+                }
+                final String v = target;
+                runOnUiThread(() -> appendReport("  目标版本: " + v + "\n"));
+                KernelUpgrade.Progress prog =
+                        line -> runOnUiThread(() -> appendReport("    " + line + "\n"));
+                String err = KernelUpgrade.upgrade(getApplicationContext(), v, prog);
+                if (err != null) {
+                    final String e2 = err;
+                    runOnUiThread(() -> {
+                        appendReport("  ❌ 修复失败: " + e2 + "\n");
+                        android.widget.Toast.makeText(this, "修复失败，可以再点一次或长按重试清空容器",
+                                android.widget.Toast.LENGTH_LONG).show();
+                    });
+                    return;
+                }
+                /*
+                 * ★ 第二档（2026-10-28，真机事故）：**版本号对、树是坏的**。
+                 *
+                 * npm 换版本时被打断会留下半截文件（真机日志里是
+                 * `Invalid package config .../dsh-app-boot/package.json`）：
+                 * package.json 里版本号已经是新的，但 dsh 一启动就崩。
+                 * 只比版本号看不出来，必须真跑一次 `dsh --version`。
+                 * 跑不通就整棵删掉重装 —— 只动 <global>/@deepseek-ai，会话不动。
+                 */
+                String probe = KernelUpgrade.probeKernel(getApplicationContext(), prog);
+                if (probe != null) {
+                    String p2 = probe;
+                    this.runOnUiThread(() -> this.appendReport("  ?? 内核自检没过：" + p2 + "\n   → 改为整棵重装（几分钟，不动会话）…\n"));
+                    String err2 = KernelUpgrade.repairKernel(this.getApplicationContext(), v, prog);
+                    if (err2 != null) {
+                        String e3 = err2;
+                        this.runOnUiThread(() -> {
+                            this.appendReport("  ? 整棵重装也失败: " + e3 + "\n");
+                            Toast.makeText(this, "重装也失败，建议长按「重试」清空容器", Toast.LENGTH_LONG).show();
+                        });
+                        return;
+                    }
+                }
+                this.runOnUiThread(() -> {
+                    this.appendReport("  ? 内核已修复，重新启动…\n");
+                    Surface.emitAndFlush(this, "kernel", "「修复启动」完成，内核已重装并跑通");
+                    this.sForceFullTest = true;
+                    this.startProvisioning("修复后重试");
+                });
+            }
+            catch (Throwable e) {
+                Log.e((String)TAG, (String)"boot repair failed", (Throwable)e);
+                this.runOnUiThread(() -> this.appendReport("  ? 修复异常: " + e + "\n"));
+            }
+        }, "boot-repair").start();
+    }
+
     private boolean disclaimerAccepted() {
         try {
-            return getSharedPreferences(DshService.PREFS, MODE_PRIVATE)
-                    .getBoolean("disclaimer_accepted_v1", false);
-        } catch (Throwable t) {
-            return true;      // 读不到就当已确认，别把界面卡在弹窗上
+            return this.getSharedPreferences("dsh_settings", 0).getBoolean("disclaimer_accepted_v1", false);
         }
-    }
-
-    /**
-     * 首次真正进到界面时弹一次**免责声明 + 用途警告**。
-     *
-     * <p>口径与仓库里的 `免责声明-第三方插件.md` 一致：第三方非官方封装、与官方无关；
-     * 只能用于合法用途；几条红线逐条点名；数据都在本机、作者不收集；后果自负。
-     *
-     * <p>为什么只弹一次：这是**告知**，不是每次都要点同意的东西 —— 反复弹只会被
-     * 条件反射点掉。之后随时能在「手机权限」里重新看到免责声明。
-     *
-     * @param after 用户确认后接着做的事（这里是接着弹更新日志，避免两个弹窗叠在一起）
-     */
-    private void showDisclaimerOnce(final Runnable after) {
-        runOnUiThread(() -> {
-            try {
-                new AlertDialog.Builder(this)
-                        .setTitle("使用前请先读这一段")
-                        .setMessage(
-                                "Tdsh 是第三方做的非官方封装：把 AI 跑在手机本地容器里，"
-                              + "与任何官方产品、公司都没有关系，也不代表它们。\n\n"
-                              + "只能用于合法用途。以下这些一律不要用它做：\n"
-                              + "· 代刷课、代签到、代考、抢课 —— 学术不端，学校会处分；\n"
-                              + "· 开盒、买卖个人信息、爬取个人数据 —— 刑事犯罪；\n"
-                              + "· 跑分洗钱、诈骗话术、钓鱼、外挂、赌博引流 —— 刑事犯罪；\n"
-                              + "· 任何未经授权操作他人设备、账号的行为。\n\n"
-                              + "用它做违法的事，后果由使用者自己承担，与作者无关。\n\n"
-                              + "你的 API Key、对话与数据都只在这台手机上；本 App 不收集、"
-                              + "不上传任何内容（用途判断这类检查也都在本机完成）。\n\n"
-                              + "继续使用即表示你已阅读并同意以上内容。")
-                        .setCancelable(false)
-                        .setPositiveButton("我已阅读并同意", (d, w) -> {
-                            try {
-                                getSharedPreferences(DshService.PREFS, MODE_PRIVATE).edit()
-                                        .putBoolean("disclaimer_accepted_v1", true).apply();
-                                appendReport("  · 用户已确认首次免责声明\n");
-                            } catch (Throwable ignore) { }
-                            if (after != null) after.run();
-                        })
-                        .show();
-            } catch (Throwable t) {
-                Log.w(TAG, "免责声明弹窗失败", t);
-                if (after != null) after.run();
-            }
-        });
-    }
-    private void maybeShowChangelog() {
-        if (sChangelogShown) return;
-        /*
-         * 首次使用：**先**弹免责声明与用途警告，确认之后再走更新日志。
-         *
-         * 为什么必须在这之前、且用回调串起来：两个弹窗都挂在 pageReady 上，
-         * 同时弹会叠在一起（用户只看得到最上面那个）；而且"同意条款"这件事
-         * 应该发生在"看新功能"之前 —— 顺序反了就像是先给你看甜头再补一句免责。
-         * 所以这里不 return 到底，而是等用户点掉免责声明后**再调一次自己**。
-         */
-        if (!disclaimerAccepted()) {
-            showDisclaimerOnce(this::maybeShowChangelog);
-            return;
-        }
-        try {
-            int now = appVersionCode();
-            if (now <= 0) return;
-            android.content.SharedPreferences p =
-                    getSharedPreferences(DshService.PREFS, MODE_PRIVATE);
-            int seen = p.getInt("seen_version_code", 0);
-            if (seen >= now) { sChangelogShown = true; return; }
-
-            final List<Changelog.Entry> notes = Changelog.since(seen);
-            Changelog.Entry cur = Changelog.current();
-            if (notes.isEmpty() || cur == null) { sChangelogShown = true; return; }
-
-            /*
-             * 界面正在收尾（用户刚好在这一刻退出、或者系统在重建 Activity）时不要弹 ——
-             * 而且**也不能记账**：账记了、弹窗没出来，用户就永远看不到这一版的更新内容了。
-             * 这个判断必须在写 prefs 之前。
-             */
-            if (isFinishing()) return;
-            if (Build.VERSION.SDK_INT >= 17 && isDestroyed()) return;
-
-            sChangelogShown = true;
-            p.edit().putInt("seen_version_code", now).apply();
-
-            StringBuilder sb = new StringBuilder();
-            for (Changelog.Entry e : notes) {
-                if (notes.size() > 1) sb.append("v").append(e.version).append('\n');
-                // 这个弹窗是纯文本 AlertDialog，不加粗 —— 必须把 ** 去掉，否则星号会原样露出来
-                for (String item : e.items) sb.append("· ").append(item.replace("**", "")).append('\n');
-                sb.append('\n');
-            }
-            sb.append(seen <= 0
-                    ? "（这条提示只出现一次，以后可在「设置 → 手机权限 → 更新日志」里翻）"
-                    : "（从第 " + seen + " 版升上来的，这条提示只出现一次）");
-
-            appendReport("  · 首次进入 v" + cur.version + "（第 " + now + " 版，上次 "
-                    + (seen <= 0 ? "未记录" : String.valueOf(seen)) + "），已展示更新内容\n");
-            Log.i(TAG, "展示更新日志 v" + cur.version + " seen=" + seen);
-
-            new AlertDialog.Builder(this)
-                    .setTitle(seen <= 0 ? ("欢迎使用 · v" + cur.version) : ("已更新到 v" + cur.version))
-                    .setMessage(sb.toString())
-                    .setPositiveButton("知道了", null)
-                    .setNeutralButton("全部更新日志", (d, w) -> {
-                        try {
-                            startActivity(new Intent(MainActivity.this, ChangelogActivity.class));
-                        } catch (Throwable t) {
-                            Log.w(TAG, "打开更新日志页失败", t);
-                        }
-                    })
-                    .show();
-        } catch (Throwable t) {
-            Log.w(TAG, "maybeShowChangelog failed", t);
-        }
-    }
-
-    /**
-     * {@code RenderProcessGoneDetail.didCrash()} 是 API 26 的方法。
-     *
-     * <p>{@code onRenderProcessGone} 这个回调本身也只在 API 26+ 才会被调用，
-     * 所以这里其实不会出问题 —— 但 lint 只看得到"minSdk 24 + API 26 方法"，
-     * 会把整个构建标成 Error（见 {@code Proc} 的类注释：我们已经被这类
-     * 静默放过的 Error 坑过一次）。显式判断一下，让检查恢复有效。
-     */
-    private static boolean didCrashCompat(android.webkit.RenderProcessGoneDetail d) {
-        if (d == null || Build.VERSION.SDK_INT < 26) return false;
-        return d.didCrash();
-    }
-
-    /** 让初始化线程自己退出：把最近一次失败原因清掉并复位 UI。 */
-    private void onProvisionStarted() {
-        sLastFailure = null;
-        runOnUiThread(() -> {
-            if (retryButton != null) retryButton.setVisibility(View.GONE);
-            output.setVisibility(View.VISIBLE);
-        });
-    }
-
-    /**
-     * 手机系统返回键：**分层返回**，而不是一下就把整个界面退掉。
-     *
-     * <h3>原来是什么样</h3>
-     * App 没有接管返回键，于是走系统默认 = 结束 MainActivity，
-     * 用户看到的就是"按返回键 App 直接没了"。而手机上正确的行为是
-     * 由内到外一层层退：设置详情 → 设置弹窗 → 图片大图 → 右侧栏 → 左侧抽屉。
-     *
-     * <h3>怎么做的</h3>
-     * 先问页面（注入脚本里的 {@code window.__dshHandleBack}）有没有东西可关；
-     * 它说没有，才走"再按一次退出"。
-     */
-    @Override
-    public void onBackPressed() {
-        if (webView == null) {
-            super.onBackPressed();
-            return;
-        }
-        /*
-         * 兜底：界面现在停在**不是 DSH 的文档**上（正常路径下不该发生 —— 链接会被
-         * shouldOverrideUrlLoading 交给系统浏览器）。真发生了就直接把 DSH 拉回来，
-         * 绝不让用户对着一个没有地址栏、没有后退键的页面干瞪眼。
-         * isDshDocument 把 blob:/data: 这类顶层文档也算"不是 DSH"（见它的注释）。
-         */
-        String cur = null;
-        try {
-            cur = webView.getUrl();
-        } catch (Throwable ignore) { }
-        if (!isDshAppUrl(cur)) {
-            appendReport("  · 返回键：界面停在非 DSH 的文档上（" + cur + "），已拉回 DSH\n");
-            Log.w(TAG, "返回键发现界面停在非 DSH 文档，拉回 DSH: " + cur);
-            String home = DshService.getUrl() != null ? DshService.getUrl() : dshUrl;
-            if (home != null) {
-                webView.loadUrl(home);
-                android.widget.Toast.makeText(this, "已回到 DSH",
-                        android.widget.Toast.LENGTH_SHORT).show();
-                return;
-            }
-        }
-        webView.evaluateJavascript(
-                "(function(){try{return window.__dshHandleBack?window.__dshHandleBack():'false';}"
-                        + "catch(e){return 'false';}})()",
-                value -> {
-                    if (value != null && value.contains("true")) return;   // 页面已经消化掉这次返回
-                    confirmExit();
-                });
-    }
-
-    private long lastBackAt = 0L;
-
-    /** 页面没东西可关时，**再按一次**才真的退出，免得手滑一下就没了。 */
-    private void confirmExit() {
-        long now = System.currentTimeMillis();
-        if (now - lastBackAt < 2000L) {
-            super.onBackPressed();
-            return;
-        }
-        lastBackAt = now;
-        android.widget.Toast.makeText(this, "再按一次返回退出",
-                android.widget.Toast.LENGTH_SHORT).show();
-    }
-
-    private static final int REQ_STORAGE = 1001;
-    private static final int REQ_FILE = 1002;
-    private static final int REQ_MIC = 1003;
-
-    /** 等待文件选择结果的 WebView 回调；null 表示当前没有待处理的请求。 */
-    private android.webkit.ValueCallback<android.net.Uri[]> pendingFileChooser;
-
-    /** 网页发起的、还没答复的麦克风请求（等系统权限框的结果）。 */
-    private android.webkit.PermissionRequest pendingMicRequest;
-
-    /**
-     * 是不是本机回环上的页面。
-     *
-     * <p>WebView 平时只加载 127.0.0.1 上的 DSH，但页面里可以打开外部链接，
-     * 所以授权前必须确认来源 —— 麦克风不该交给一个陌生站点。
-     * （顺带一提：http://127.0.0.1 在 Chromium 里算**安全上下文**，
-     * 这正是 getUserMedia 能在明文回环上可用的原因。）
-     */
-    private boolean isLocalOrigin(android.net.Uri origin) {
-        if (origin == null) return false;
-        String host = origin.getHost();
-        if (host == null) return false;
-        return "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host);
-    }
-
-    /**
-     * 这个 URL 是不是**本机 DSH 的文档**（用来决定"注不注入补丁"和"用户有没有被顶掉"）。
-     *
-     * <p>判成"是"的只有两类：
-     * <ul>
-     *   <li>还没有地址 / {@code about:blank} —— 那是加载中的页面内部状态，
-     *       不能当成"用户被困住了"（否则一按返回就去抢加载，反而把启动搞乱）；</li>
-     *   <li>回环地址（127.0.0.1 / localhost / ::1）。</li>
-     * </ul>
-     *
-     * <p><b>blob: / data: / file: 一律算"不是"</b>，两条理由：
-     * 一是注入的补丁会在陌生文档上乱改排版、甚至装上一个
-     * {@code __dshHandleBack}（那正是用户"困在网页里"的老成因）；
-     * 二是这类顶层文档同样没有地址栏和后退键，返回键该把用户拉回 DSH。
-     * （页面里嵌的 blob 预览是 **iframe**，顶层地址仍是回环，不受影响。）
-     */
-    private boolean isDshDocument(String url) {
-        if (url == null || url.isEmpty() || url.startsWith("about:")) return true;
-        if (url.startsWith("blob:") || url.startsWith("data:") || url.startsWith("file:")) return false;
-        try {
-            return isLocalOrigin(android.net.Uri.parse(url));
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /**
-     * 这个 URL 是不是**DSH 界面本身** —— 比 {@link #isDshDocument} 更严一层：
-     * 回环还不够，**端口也得是 DSH 那个**。
-     *
-     * <h3>为什么必须再严一层（真实事故）</h3>
-     * 第三方插件会在**自己的端口**上起面板服务（用户那台是 127.0.0.1:18787），
-     * 而它把地址打进了 dsh 的输出 —— 当时 URL 识别"看到回环就抓"，
-     * 于是整个界面被加载成插件的网页：没有地址栏、没有后退键，
-     * 注入的分层返回也不在那个页面里 → 用户只能杀后台。
-     *
-     * <p>插件面板、本地代理（CLIProxyAPI 之类）都是"回环但不是 DSH"，
-     * 现在一律按"不是界面"处理：注入补丁要跳过、返回键要把用户拉回来、
-     * 主框架导航要交给系统浏览器（而不是把界面顶掉）。
-     *
-     * <p>DSH 端口未知时（比如还没解析出地址）退回宽松判断，避免把启动流程搞坏。
-     */
-    private boolean isDshAppUrl(String url) {
-        if (!isDshDocument(url)) return false;
-        int want = dshPort();
-        if (want <= 0) return true;
-        try {
-            int got = android.net.Uri.parse(url).getPort();
-            return got <= 0 || got == want;
-        } catch (Throwable t) {
+        catch (Throwable t) {
             return true;
         }
     }
 
-    /** DSH 界面的端口（从当前已知地址里取；取不到返回 -1）。 */
-    private int dshPort() {
-        String u = DshService.getUrl() != null ? DshService.getUrl() : dshUrl;
-        if (u == null) return -1;
+    private void showDisclaimerOnce(Runnable after) {
+        this.runOnUiThread(() -> {
+            block2: {
+                try {
+                    new AlertDialog.Builder(this).setTitle("使用前请先读这一段").setMessage("Tdsh 是第三方做的非官方封装：把 AI 跑在手机本地容器里，与任何官方产品、公司都没有关系，也不代表它们。\n\n只能用于合法用途。以下这些一律不要用它做：\n· 代刷课、代签到、代考、抢课 —— 学术不端，学校会处分；\n· 开盒、买卖个人信息、爬取个人数据 —— 刑事犯罪；\n· 跑分洗钱、诈骗话术、钓鱼、外挂、赌博引流 —— 刑事犯罪；\n· 任何未经授权操作他人设备、账号的行为。\n\n用它做违法的事，后果由使用者自己承担，与作者无关。\n\n你的 API Key、对话与数据都只在这台手机上；本 App 不收集、不上传任何内容（用途判断这类检查也都在本机完成）。\n\n继续使用即表示你已阅读并同意以上内容。").setCancelable(false).setPositiveButton("我已阅读并同意", (d, w) -> {
+                        try {
+                            this.getSharedPreferences("dsh_settings", 0).edit().putBoolean("disclaimer_accepted_v1", true).apply();
+                            this.appendReport("  · 用户已确认首次免责声明\n");
+                        }
+                        catch (Throwable throwable) {
+                            // empty catch block
+                        }
+                        if (after != null) {
+                            after.run();
+                        }
+                    }).show();
+                }
+                catch (Throwable t) {
+                    Log.w((String)TAG, (String)"免责声明弹窗失败", (Throwable)t);
+                    if (after == null) break block2;
+                    after.run();
+                }
+            }
+        });
+    }
+
+    private void maybeShowChangelog() {
+        if (sChangelogShown) {
+            return;
+        }
+        if (!this.disclaimerAccepted()) {
+            this.showDisclaimerOnce(this::maybeShowChangelog);
+            return;
+        }
         try {
-            return android.net.Uri.parse(u).getPort();
-        } catch (Throwable t) {
+            int now = this.appVersionCode();
+            if (now <= 0) {
+                return;
+            }
+            SharedPreferences p = this.getSharedPreferences("dsh_settings", 0);
+            int seen = p.getInt("seen_version_code", 0);
+            if (seen >= now) {
+                sChangelogShown = true;
+                return;
+            }
+            List<Changelog.Entry> notes = Changelog.since(seen);
+            Changelog.Entry cur = Changelog.current();
+            if (notes.isEmpty() || cur == null) {
+                sChangelogShown = true;
+                return;
+            }
+            if (this.isFinishing()) {
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 17 && this.isDestroyed()) {
+                return;
+            }
+            sChangelogShown = true;
+            p.edit().putInt("seen_version_code", now).apply();
+            StringBuilder sb = new StringBuilder();
+            for (Changelog.Entry e : notes) {
+                if (notes.size() > 1) {
+                    sb.append("v").append(e.version).append('\n');
+                }
+                for (String item : e.items) {
+                    sb.append("· ").append(item.replace("**", SIMULATE_OLD_WEBVIEW)).append('\n');
+                }
+                sb.append('\n');
+            }
+            sb.append(seen <= 0 ? "（这条提示只出现一次，以后可在「设置 → 手机权限 → 更新日志」里翻）" : "（从第 " + seen + " 版升上来的，这条提示只出现一次）");
+            this.appendReport("  · 首次进入 v" + cur.version + "（第 " + now + " 版，上次 " + (seen <= 0 ? "未记录" : String.valueOf(seen)) + "），已展示更新内容\n");
+            Log.i((String)TAG, (String)("展示更新日志 v" + cur.version + " seen=" + seen));
+            new AlertDialog.Builder(this).setTitle((seen <= 0 ? "欢迎使用 · v" + cur.version : "已更新到 v" + cur.version)).setMessage(sb.toString()).setPositiveButton("知道了", null).setNeutralButton("全部更新日志", (d, w) -> {
+                try {
+                    this.startActivity(new Intent(this, ChangelogActivity.class));
+                }
+                catch (Throwable t) {
+                    Log.w((String)TAG, (String)"打开更新日志页失败", (Throwable)t);
+                }
+            }).show();
+        }
+        catch (Throwable t) {
+            Log.w((String)TAG, (String)"maybeShowChangelog failed", (Throwable)t);
+        }
+    }
+
+    private static boolean didCrashCompat(RenderProcessGoneDetail d) {
+        if (d == null || Build.VERSION.SDK_INT < 26) {
+            return false;
+        }
+        return d.didCrash();
+    }
+
+    private void onProvisionStarted() {
+        this.sLastFailure = null;
+        this.runOnUiThread(() -> {
+            if (this.retryButton != null) {
+                this.retryButton.setVisibility(8);
+            }
+            this.output.setVisibility(0);
+        });
+    }
+
+    public void onBackPressed() {
+        if (this.webView == null) {
+            super.onBackPressed();
+            return;
+        }
+        String cur = null;
+        try {
+            cur = this.webView.getUrl();
+        }
+        catch (Throwable throwable) {
+            // empty catch block
+        }
+        if (!this.isDshAppUrl(cur)) {
+            String home;
+            this.appendReport("  · 返回键：界面停在非 DSH 的文档上（" + cur + "），已拉回 DSH\n");
+            Log.w((String)TAG, (String)("返回键发现界面停在非 DSH 文档，拉回 DSH: " + cur));
+            String string = home = DshService.getUrl() != null ? DshService.getUrl() : this.dshUrl;
+            if (home != null) {
+                this.webView.loadUrl(home);
+                Toast.makeText(this, "已回到 DSH", Toast.LENGTH_SHORT).show();
+                return;
+            }
+        }
+        this.webView.evaluateJavascript("(function(){try{return window.__dshHandleBack?window.__dshHandleBack():'false';}catch(e){return 'false';}})()", value -> {
+            if (value != null && value.contains("true")) {
+                return;
+            }
+            this.confirmExit();
+        });
+    }
+
+    private void confirmExit() {
+        long now = System.currentTimeMillis();
+        if (now - this.lastBackAt < 2000L) {
+            super.onBackPressed();
+            return;
+        }
+        this.lastBackAt = now;
+        Toast.makeText(this, "再按一次返回退出", Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean isLocalOrigin(Uri origin) {
+        if (origin == null) {
+            return false;
+        }
+        String host = origin.getHost();
+        if (host == null) {
+            return false;
+        }
+        return "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host);
+    }
+
+    private boolean isDshDocument(String url) {
+        if (url == null || url.isEmpty() || url.startsWith("about:")) {
+            return true;
+        }
+        if (url.startsWith("blob:") || url.startsWith("data:") || url.startsWith("file:")) {
+            return false;
+        }
+        try {
+            return this.isLocalOrigin(Uri.parse((String)url));
+        }
+        catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private boolean isDshAppUrl(String url) {
+        if (!this.isDshDocument(url)) {
+            return false;
+        }
+        int want = this.dshPort();
+        if (want <= 0) {
+            return true;
+        }
+        try {
+            int got = Uri.parse((String)url).getPort();
+            return got <= 0 || got == want;
+        }
+        catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private int dshPort() {
+        String u;
+        String string = u = DshService.getUrl() != null ? DshService.getUrl() : this.dshUrl;
+        if (u == null) {
+            return -1;
+        }
+        try {
+            return Uri.parse((String)u).getPort();
+        }
+        catch (Throwable t) {
             return -1;
         }
     }
 
-    /**
-     * 老 WebView 的 JS 资源改写入口。返回 null = 交回 WebView 自己加载（原样）。
-     *
-     * <h3>为什么要拦、拦什么</h3>
-     * 只有 {@code .js} 资源，而且只在本机回环上、只在
-     * {@link #jsCompatRewrite} 打开时（WebView &lt; Chrome 94）。
-     * 刻意**不拦**主文档（它的鉴权 token 在 URL 上、而且不需要改写）和
-     * 大文件（超过 {@link #MAX_REWRITE_BYTES}，例如 10MB 的插件合并包：
-     * 那里面已经确认没有 static block，为了内存不值得缓冲）。
-     *
-     * <h3>为什么可以自己取回来</h3>
-     * DSH 的本地服务用 HttpOnly Cookie 鉴权。JS 子资源是在主文档之后才请求的，
-     * 那时 Cookie 已经种下；{@code CookieManager.getCookie()} **能读到 HttpOnly 的
-     * Cookie**（HttpOnly 只挡页面里的 JS，不挡宿主 App），所以这里带着 Cookie
-     * 自己取一份是通的。取回来之后**直接把这份交给 WebView**，避免它再取一次
-     * （那才是老机器上白白的双份下载）。
+    /*
+     * WARNING - Removed try catching itself - possible behaviour change.
+     * Loose catch block
      */
-    private android.webkit.WebResourceResponse maybeServeRewrittenJs(
-            android.webkit.WebResourceRequest request) {
+    /**
+     * 老 WebView 的兜底：把从 DSH 拿到的 JS 过一遍 {@link JsCompat}，提前改写它不认识的语法。
+     *
+     * <p>【2026-11-01 重写】上一版这段是从反编译回来的（源码被脚本误删后恢复），
+     * CFR 把 try/finally 拆成了 block 标签 + 松散 catch，编译不过。这里按原逻辑重写成
+     * 干净的 try/catch/finally —— 行为与 0.4.9.19 一致：
+     * 取不到 / 非 200 / 超大 / 有歧义 → 一律返回 null 交回 WebView 自己加载。
+     */
+    private WebResourceResponse maybeServeRewrittenJs(WebResourceRequest request) {
         if (!jsCompatRewrite || request == null) return null;
-        android.net.Uri uri = request.getUrl();
+        Uri uri = request.getUrl();
         if (uri == null || !isLocalOrigin(uri)) return null;
         String path = uri.getPath();
         if (path == null || !path.endsWith(".js")) return null;
         String method = request.getMethod();
         if (method != null && !"GET".equalsIgnoreCase(method)) return null;
 
-        java.net.HttpURLConnection conn = null;
+        HttpURLConnection conn = null;
         try {
-            conn = (java.net.HttpURLConnection) new java.net.URL(uri.toString()).openConnection();
-            conn.setConnectTimeout(15_000);
-            conn.setReadTimeout(30_000);
-            // 自己解压：WebResourceResponse 只能给"已经是明文"的内容
+            conn = (HttpURLConnection) new URL(uri.toString()).openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(30000);
             conn.setRequestProperty("Accept-Encoding", "identity");
-            String cookie = android.webkit.CookieManager.getInstance().getCookie(uri.toString());
-            if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+            String cookie = CookieManager.getInstance().getCookie(uri.toString());
+            if (cookie != null && !cookie.isEmpty()) {
+                conn.setRequestProperty("Cookie", cookie);
+            }
             int code = conn.getResponseCode();
             if (code != 200) {
                 appendReport("  [旧WebView兼容] " + path + " 取回 HTTP " + code + "，本次不改写\n");
                 return null;
             }
-            byte[] raw = readCapped(conn.getInputStream(), MAX_REWRITE_BYTES);
+            byte[] raw = readCapped(conn.getInputStream(), 0x300000);
             if (raw == null) {
-                appendReport("  [旧WebView兼容] " + path + " 超过 "
-                        + (MAX_REWRITE_BYTES / 1024 / 1024) + "MB，跳过改写\n");
+                appendReport("  [旧WebView兼容] " + path + " 超过 3MB，跳过改写\n");
                 return null;
             }
             String js = new String(raw, StandardCharsets.UTF_8);
             JsCompat.Result r = JsCompat.rewrite(js);
             if (r.ambiguous) {
-                appendReport("  [旧WebView兼容] " + path + " 扫描遇到歧义，"
-                        + "为安全起见原样加载（界面可能仍然空白）\n");
+                appendReport("  [旧WebView兼容] " + path
+                        + " 扫描遇到歧义，为安全起见原样加载（界面可能仍然空白）\n");
                 return null;
             }
             byte[] body;
             if (r.count > 0) {
                 body = r.code.getBytes(StandardCharsets.UTF_8);
-                appendReport("  [旧WebView兼容] " + path + " 已改写 static block "
-                        + r.count + " 处（本机 WebView Chrome/" + currentWebViewMajorText()
-                        + " 不认识这个语法）\n");
+                appendReport("  [旧WebView兼容] " + path + " 已改写 static block " + r.count
+                        + " 处（本机 WebView Chrome/" + currentWebViewMajorText() + " 不认识这个语法）\n");
                 Log.i(TAG, "JsCompat: " + path + " 改写 " + r.count + " 处");
             } else {
-                body = raw;                       // 不需要改写，也用这份，省一次下载
+                body = raw;
             }
-            android.webkit.WebResourceResponse resp = new android.webkit.WebResourceResponse(
-                    "application/javascript", "utf-8", new java.io.ByteArrayInputStream(body));
+            WebResourceResponse resp = new WebResourceResponse(
+                    "application/javascript", "utf-8", new ByteArrayInputStream(body));
             if (Build.VERSION.SDK_INT >= 21) {
-                java.util.Map<String, String> h = new java.util.HashMap<>();
-                /*
-                 * 允许缓存一天。
-                 *
-                 * 为什么敢缓存：DSH 的这些资源地址本身带内容指纹
-                 * （`index-5SrrfWpU.js` 的文件名、插件包的 `&rev=` 查询串），
-                 * 内容一变地址就变 —— 和我们自己写的补丁完全一样"地址即版本"。
-                 * 反之如果不给缓存头（最早写的是 no-store），每次进页面都要重新
-                 * 经过 Java 取一遍（主 bundle 600KB、插件包更大）——
-                 * 在本来就走降级路径的老机器上，这是白白的等待。
-                 */
+                HashMap<String, String> h = new HashMap<>();
                 h.put("Cache-Control", "max-age=86400");
                 resp.setResponseHeaders(h);
             }
             return resp;
         } catch (Throwable t) {
             Log.w(TAG, "改写 JS 资源失败，交回 WebView 自己加载: " + uri, t);
-            appendReport("  [旧WebView兼容] " + path + " 改写失败（" + t.getClass().getSimpleName()
-                    + "），交回系统加载\n");
+            appendReport("  [旧WebView兼容] " + path + " 改写失败（"
+                    + t.getClass().getSimpleName() + "），交回系统加载\n");
             return null;
         } finally {
             if (conn != null) {
@@ -2241,276 +3321,401 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 缓冲上限；超过就返回 null（调用方放弃改写）。 */
-    private static final int MAX_REWRITE_BYTES = 3 * 1024 * 1024;
-
-    /** 读到上限为止；超限返回 null。 */
-    private byte[] readCapped(java.io.InputStream in, int cap) throws java.io.IOException {
+    /*
+     * WARNING - Removed try catching itself - possible behaviour change.
+     */
+    private byte[] readCapped(InputStream in, int cap) throws IOException {
         try {
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(64 * 1024);
-            byte[] buf = new byte[32 * 1024];
             int n;
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(65536);
+            byte[] buf = new byte[32768];
             while ((n = in.read(buf)) > 0) {
-                if (bos.size() + n > cap) return null;
+                if (bos.size() + n > cap) {
+                    byte[] byArray = null;
+                    return byArray;
+                }
                 bos.write(buf, 0, n);
             }
-            return bos.toByteArray();
-        } finally {
-            try { in.close(); } catch (Throwable ignore) { }
+            byte[] byArray = bos.toByteArray();
+            return byArray;
+        }
+        finally {
+            try {
+                in.close();
+            }
+            catch (Throwable throwable) {}
         }
     }
 
-    /**
-     * 读系统 WebView 的 Chrome 主版本（页面还没加载时就能拿到）。
-     *
-     * <p>用 {@code WebSettings.getUserAgentString()} 而不是
-     * {@code WebView.getDefaultUserAgent()} —— 后者在 API 36 的 android.jar 里
-     * **已经没有了**（javap 查过），编译期就找不到符号。
-     */
     private int detectWebViewMajor() {
         try {
+            Matcher m;
             String ua = null;
-            if (webView != null) ua = webView.getSettings().getUserAgentString();
-            if (ua == null || ua.isEmpty()) {
-                ua = android.webkit.WebSettings.getDefaultUserAgent(this);
+            if (this.webView != null) {
+                ua = this.webView.getSettings().getUserAgentString();
             }
-            java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("Chrome/([0-9]+)").matcher(ua == null ? "" : ua);
-            if (m.find()) return Integer.parseInt(m.group(1));
-        } catch (Throwable t) {
-            Log.w(TAG, "读 WebView UA 失败", t);
+            if (ua == null || ua.isEmpty()) {
+                ua = WebSettings.getDefaultUserAgent(this);
+            }
+            if ((m = Pattern.compile("Chrome/([0-9]+)").matcher(ua == null ? SIMULATE_OLD_WEBVIEW : ua)).find()) {
+                return Integer.parseInt(m.group(1));
+            }
+        }
+        catch (Throwable t) {
+            Log.w((String)TAG, (String)"读 WebView UA 失败", (Throwable)t);
         }
         return -1;
     }
 
-    /** 报告里用的 WebView 版本：优先用页面回填的，回填之前用 onCreate 读到的。 */
     private String currentWebViewMajorText() {
-        int v = webViewMajor > 0 ? webViewMajor : webViewMajorFromUa;
+        int v = this.webViewMajor > 0 ? this.webViewMajor : this.webViewMajorFromUa;
         return v > 0 ? String.valueOf(v) : "?";
     }
 
-    /**
-     * 拦下"界面要离开本机 DSH"的导航，改用系统浏览器打开。
-     *
-     * <p>拦两种：
-     * <ol>
-     *   <li>真正的外部网址（http/https 非回环）；</li>
-     *   <li>**回环但不是 DSH 端口**的地址 —— 典型是第三方插件的面板服务
-     *       （用户那台是 127.0.0.1:18787）。这类地址进了 WebView 就等于把 DSH 界面
-     *       整个顶掉，而且那页面上没有地址栏也没有后退键。交系统浏览器打开，
-     *       用户想看插件面板照样能看，但 DSH 界面留在原地。</li>
-     * </ol>
-     *
-     * @return true 表示这次导航已经由我们处理（WebView 不要再加载）
-     */
-    private boolean handleExternalNavigation(android.net.Uri uri, boolean isMainFrame) {
-        if (uri == null) return false;
-        String scheme = uri.getScheme();
-        if (scheme == null) return false;
-        scheme = scheme.toLowerCase();
-        // 只拦 http/https：blob:/data:/about:/file: 都得留给页面自己用
-        if (!"http".equals(scheme) && !"https".equals(scheme)) return false;
-        // 回环 + 就是 DSH 那个端口 → 是自家的导航，放行
-        if (isLocalOrigin(uri) && isDshAppUrl(uri.toString())) return false;
-        /*
-         * 子框架（iframe）不拦：页面里嵌的外部内容不是"用户点开的网页"，
-         * 把它扔进浏览器反而会把界面顶掉。真正困住用户的是主框架被替换。
-         */
-        if (!isMainFrame) return false;
-
-        boolean foreignLocal = isLocalOrigin(uri);
-        Log.i(TAG, (foreignLocal ? "本机其它服务（非 DSH）" : "外部链接")
-                + "交给系统浏览器: " + uri);
-        appendReport("  · " + (foreignLocal ? "本机其它服务（不是 DSH）" : "外部链接")
-                + "交给系统浏览器打开：" + uri + "\n");
-        try {
-            Intent view = new Intent(Intent.ACTION_VIEW, uri);
-            view.addCategory(Intent.CATEGORY_BROWSABLE);
-            startActivity(view);
-        } catch (Throwable t) {
-            Log.w(TAG, "没有浏览器能打开这个链接", t);
-            android.widget.Toast.makeText(this, "这台设备上没有能打开该链接的浏览器",
-                    android.widget.Toast.LENGTH_LONG).show();
+    private boolean handleExternalNavigation(Uri uri, boolean isMainFrame) {
+        if (uri == null) {
+            return false;
         }
-        // 无论浏览器开没开成，都**不要**让 WebView 导航过去 ——
-        // 界面留在 DSH 上是这个修复的核心
+        String scheme = uri.getScheme();
+        if (scheme == null) {
+            return false;
+        }
+        if (!"http".equals(scheme = scheme.toLowerCase()) && !"https".equals(scheme)) {
+            return false;
+        }
+        if (this.isLocalOrigin(uri) && this.isDshAppUrl(uri.toString())) {
+            return false;
+        }
+        if (!isMainFrame) {
+            return false;
+        }
+        boolean foreignLocal = this.isLocalOrigin(uri);
+        Log.i((String)TAG, (String)((foreignLocal ? "本机其它服务（非 DSH）" : "外部链接") + "交给系统浏览器: " + uri));
+        this.appendReport("  · " + (foreignLocal ? "本机其它服务（不是 DSH）" : "外部链接") + "交给系统浏览器打开：" + uri + "\n");
+        try {
+            Intent view = new Intent("android.intent.action.VIEW", uri);
+            view.addCategory("android.intent.category.BROWSABLE");
+            this.startActivity(view);
+        }
+        catch (Throwable t) {
+            Log.w((String)TAG, (String)"没有浏览器能打开这个链接", (Throwable)t);
+            Toast.makeText(this, "这台设备上没有能打开该链接的浏览器", Toast.LENGTH_LONG).show();
+        }
         return true;
     }
 
-    /** 系统权限框的结果：把挂起的网页请求答复掉，否则网页会一直卡在 pending。 */
-    @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode != REQ_MIC) return;
-        boolean ok = grantResults != null && grantResults.length > 0
-                && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
-        android.webkit.PermissionRequest req = pendingMicRequest;
-        pendingMicRequest = null;
-        if (req == null) return;
+        if (requestCode == REQ_CAMERA_PERM) {
+            boolean camOk = grantResults != null && grantResults.length > 0 && grantResults[0] == 0;
+            ValueCallback<Uri[]> camCb = this.pendingFileChooser;
+            if (camOk) {
+                // 授权后拉起相机；拉不起来就退回普通选择器，回调仍由选择器的结果去答复
+                if (camCb != null && !launchCamera()) {
+                    try {
+                        startActivityForResult(Attach.buildIntent(null), REQ_FILE);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "相机与文件选择器都拉不起来", t);
+                        this.pendingFileChooser = null;
+                        camCb.onReceiveValue(null);
+                    }
+                }
+            } else {
+                this.pendingFileChooser = null;
+                if (camCb != null) {
+                    camCb.onReceiveValue(null);
+                }
+                Toast.makeText(this, "没有相机权限，请在系统设置里授权后再拍照", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if (requestCode != 1003) {
+            return;
+        }
+        boolean ok = grantResults != null && grantResults.length > 0 && grantResults[0] == 0;
+        PermissionRequest req = this.pendingMicRequest;
+        this.pendingMicRequest = null;
+        if (req == null) {
+            return;
+        }
         try {
             if (ok) {
-                req.grant(new String[]{android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                req.grant(new String[]{"android.webkit.resource.AUDIO_CAPTURE"});
             } else {
                 req.deny();
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "答复麦克风请求失败", t);
+        }
+        catch (Throwable t) {
+            Log.w((String)TAG, (String)"答复麦克风请求失败", (Throwable)t);
         }
     }
 
-    /**
-     * 接住系统文件管理器返回的选择结果，并交回给 WebView 里的 <input type="file">。
-     *
-     * parseResult 会正确处理单选、多选（ClipData）以及取消（返回 null），
-     * 不要自己拼 Uri[]，否则多选会丢文件。
-     */
-    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        if (requestCode == REQ_FILE) {
-            android.webkit.ValueCallback<android.net.Uri[]> cb = pendingFileChooser;
-            pendingFileChooser = null;
-            if (cb == null) return;
-            /*
-             * 解析 + 兜底 + 拷贝全在 Attach 里。
-             *
-             * 这里曾经只调用一次 parseResult：对文件管理器够用，但**从「相册」选的图片
-             * 会静默丢失**（用户反馈"无法添加图片"）。原因见 Attach 的类注释。
-             * 用户取消时结果仍是 null —— 必须回给 WebView，否则页面会一直等。
-             *
-             * ⚠️ 拷贝要**放到后台线程**：Attach 现在会把选中的内容整个复制一份
-             * （这是绕开"渲染进程读不到"的必要代价），几十 MB 的文件在主线程上拷
-             * 会直接把界面卡住甚至 ANR。回调本身允许在别的线程触发，但为了稳妥，
-             * 回到主线程再交给 WebView。
-             */
+        if (requestCode == REQ_CAMERA) {
+            // 先把 pending 状态取出并清空，再答复：保证 pendingFileChooser 的回调只会被调用一次
+            ValueCallback<Uri[]> camCb = this.pendingFileChooser;
+            this.pendingFileChooser = null;
+            File camFile = this.pendingCameraFile;
+            Uri camUri = this.pendingCameraUri;
+            this.pendingCameraFile = null;
+            this.pendingCameraUri = null;
+            if (camCb == null) {
+                return;
+            }
+            Uri[] camResult = null;
+            try {
+                if (resultCode == RESULT_OK && camFile != null && camUri != null
+                        && camFile.exists() && camFile.length() > 0) {
+                    camResult = new Uri[]{camUri};
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "读取拍照结果失败", t);
+            }
+            camCb.onReceiveValue(camResult);
+            return;
+        }
+        if (requestCode == 1002) {
+            ValueCallback<Uri[]> cb = this.pendingFileChooser;
+            this.pendingFileChooser = null;
+            if (cb == null) {
+                return;
+            }
             new Thread(() -> {
-                android.net.Uri[] results = null;
+                Uri[] results = null;
                 try {
                     results = Attach.stageForWebView(this, Attach.collect(this, resultCode, data));
-                } catch (Throwable t) {
-                    Log.w(TAG, "处理文件选择结果失败", t);
                 }
-                final android.net.Uri[] done = results;
-                runOnUiThread(() -> cb.onReceiveValue(done));
+                catch (Throwable t) {
+                    Log.w((String)TAG, (String)"处理文件选择结果失败", (Throwable)t);
+                }
+                Uri[] done = results;
+                this.runOnUiThread(() -> cb.onReceiveValue(done));
             }, "attach-stage").start();
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
     }
 
-    /**
-     * 申请共享存储读写权限。
-     *
-     * 这是"DSH 能读手机文件"的前提：容器靠 proot 把 /storage/emulated/0
-     * 绑进来自，但如果 App 自己都没有存储权限，绑定过去也是空的。
-     * 本 App targetSdk = 28，配合这两个权限即可获得旧版存储模型的完整读写能力。
-     */
     private void requestStoragePermissions() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
-        if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{
-                    android.Manifest.permission.READ_EXTERNAL_STORAGE,
-                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
+        if (Build.VERSION.SDK_INT < 23) {
+            return;
+        }
+        if (this.checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE") != 0) {
+            this.requestPermissions(new String[]{"android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE"}, 1001);
         }
     }
 
-    /**
-     * 初始化入口：**互斥 + 顶层兜底**。
-     *
-     * 原来直接 `new Thread(this::runAllTests)`，有两个问题：
-     *   1. 没有任何互斥 —— 初始化途中切后台再回来（Activity 重建）
-     *      会再起一个线程，两个线程同时解压 rootfs / 装 npm，互相踩踏；
-     *   2. runAllTests 没有顶层 try/catch —— 任何意外异常都会让线程静默死掉，
-     *      界面永久停在一句话上，用户只能卸载重装。
-     * 现在统一从这里进：失败一定会被接住并变成"看得见的错误 + 重试入口"。
-     */
     private void startProvisioning(String trigger) {
         if (!sProvisioning.compareAndSet(false, true)) {
-            appendReport("  [跳过] 已有初始化流程在跑（触发源: " + trigger + "）\n");
+            this.appendReport("  [跳过] 已有初始化流程在跑（触发源: " + trigger + "）\n");
             return;
         }
-        // reportFile 必须先就绪：下面的 appendReport 与看门狗的心跳都会用它，
-        // 而它原本是在 runAllTests() 里才初始化的 —— 首次运行会 NPE。
+        Surface.emit(this, "app", "开始初始化（触发源：" + trigger + "）");
         try {
-            File base = new File(getFilesDir(), "probe");
-            //noinspection ResultOfMethodCallIgnored
+            File base = new File(this.getFilesDir(), "probe");
             base.mkdirs();
-            if (reportFile == null) reportFile = new File(base, "report.txt");
-            sReportFile = reportFile;
-        } catch (Throwable ignore) { }
+            if (this.reportFile == null) {
+                this.reportFile = new File(base, "report.txt");
+            }
+            sReportFile = this.reportFile;
+        }
+        catch (Throwable base) {
+            // empty catch block
+        }
         mark("开始初始化（" + trigger + "）");
-        appendReport("\n--- 开始初始化（触发源: " + trigger + "）---\n");
-        onProvisionStarted();
-        startElapsedTicker();
+        this.appendReport("\n--- 开始初始化（触发源: " + trigger + "）---\n");
+        if (!this.sForceFullTest && DshService.isAlive() && DshService.getUrl() != null
+                && this.isContainerReady() && this.stampValid()
+                && !KernelUpgrade.bundledNewer(this)
+                && KernelUpgrade.missingNestedPackages(this).isEmpty()
+                && portReachable(DshService.getUrl())) {
+            String u = DshService.getUrl();
+            this.appendReport("  ? 秒开：dsh 已在运行（" + u + "），跳过自检与起服务\n");
+            this.bootSelfTestMs = this.bootEl();
+            this.bootUrlMs = this.bootEl();
+            Surface.emit(this, "app", "秒开启动（dsh 已在运行，跳过初始化）");
+            this.splashProgress(0.85f);
+            this.runOnUiThread(() -> this.onServerReady(u));
+            sProvisioning.set(false);
+            return;
+        }
+        this.onProvisionStarted();
+        this.startElapsedTicker();
         new Thread(() -> {
             try {
-                runAllTests();
-            } catch (Throwable t) {
-                onProvisionFailed(t);
-            } finally {
-                stopElapsedTicker();
+                this.runAllTests();
+            }
+            catch (Throwable t) {
+                this.onProvisionFailed(t);
+            }
+            finally {
+                this.stopElapsedTicker();
                 sProvisioning.set(false);
             }
         }, "dsh-provision").start();
     }
 
-    /**
-     * 清空容器（rootfs / Node / 半成品归档）后重新初始化。
-     * 对应"解压到一半的 rootfs 救不回来"这种情况。
-     */
     private void wipeContainerAndRetry() {
         if (sProvisioning.get()) {
-            android.widget.Toast.makeText(this, "初始化正在进行中，请稍候",
-                    android.widget.Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "初始化正在进行中，请稍候", Toast.LENGTH_SHORT).show();
             return;
         }
         new Thread(() -> {
             try {
+                String bak;
+                try {
+                    SessionBackup.Result r = SessionBackup.run(this, "pre-wipe");
+                    bak = "已先备份 " + r.sessions + " 个会话 / " + r.archived + " 个归档 → " + r.dir.getAbsolutePath();
+                }
+                catch (Throwable t) {
+                    bak = "?? 备份失败（" + t + "），本次历史将无法恢复";
+                }
+                this.appendReport("  [重置] " + bak + "\n");
+                Surface.emitAndFlush(this, "app", "清空容器重新初始化（" + bak + "）");
                 File base = Env.base(this);
                 Env.deleteRecursively(new File(base, "rootfs"));
                 Env.deleteRecursively(new File(base, "staticroot"));
                 Env.deleteRecursively(new File(base, "ubuntu-base-arm64.tar.gz"));
                 Env.deleteRecursively(new File(base, "ubuntu-base-arm64.tar.gz.part"));
                 for (File f : new File(base, "opt").listFiles()) {
-                    if (f.getName().startsWith("node-")) Env.deleteRecursively(f);
+                    if (!f.getName().startsWith("node-")) continue;
+                    Env.deleteRecursively(f);
                 }
-                appendReport("  [重置] 已清空容器，准备重新下载\n");
-            } catch (Throwable t) {
-                Log.w(TAG, "wipe failed", t);
+                this.appendReport("  [重置] 已清空容器，准备重新下载\n");
             }
-            runOnUiThread(() -> {
-                output.setText("已清空容器，正在重新初始化…\n");
-                startProvisioning("清空后重来");
+            catch (Throwable t) {
+                Log.w((String)TAG, (String)"wipe failed", (Throwable)t);
+            }
+            this.runOnUiThread(() -> {
+                this.output.setText("已清空容器，正在重新初始化…\n");
+                this.startProvisioning("清空后重来");
             });
         }, "wipe-container").start();
     }
 
-    /*
-     * 这里原来有一份自己的 deleteRecursively（清空容器用），但它**会跟进符号链接**：
-     * 容器里任何一个指向 /sdcard/... 的链接都会让删除顺着爬到用户手机上。
-     * 现在统一用 Env.deleteRecursively —— 它先用 Os.lstat 判断"这一项本身是不是链接"，
-     * 是链接就只摘链接本身。全 App 只有这一份实现，免得两处行为不一致。
-     */
-
-    /** 手动「重试」时置 true：强制走完整自检，别用上次的标记糊弄过去。 */
-    private volatile boolean sForceFullTest = false;
-
-    /**
-     * 启动 dsh web 并等它就绪。
-     *
-     * 冷启动（跑完 11 项探针）和快速路径共用这一段 —— 抽出来是为了让
-     * "跳过自检"不会连"启动服务"一起跳过。
-     */
     private String startWebAndWait() {
         StringBuilder t10 = new StringBuilder();
         mark("开始启动 dsh web");
-        progress(t10, "  启动前台服务（App 退到后台也能存活）…\n");
-        startDshService();
-        runOnUiThread(() -> statusBar.setText("Tdsh · 正在启动 dsh web…"));
-        awaitUrl();
+        this.bootSelfTestMs = this.bootEl();
+        this.progress(t10, "  启动前台服务（App 退到后台也能存活）…\n");
+        this.startDshService();
+        this.runOnUiThread(() -> this.statusBar.setText("Tdsh · 正在启动 dsh web…"));
+        this.awaitUrl();
+        this.bootUrlMs = this.bootEl();
         mark("dsh web 就绪（awaitUrl 返回）");
-        appendReport("Phase 2 · 前台服务启动\n" + t10 + "\n");
+        this.appendReport("Phase 2 · 前台服务启动\n" + t10 + "\n");
         return t10.append('\n').toString();
+    }
+
+
+    /**
+     * 启动 dsh **之前**的内核体检（0.4.9.20 起：只体检 + 离线修复，**绝不自动联网重装**）。
+     *
+     * <h3>为什么不再自动跑 npm</h3>
+     * 2026-10-31 真机事故：启动时自动调 {@link KernelUpgrade#repairKernel}，
+     * 它在容器里先 {@code rm -rf} 旧内核树，而 proot 对部分文件报 ENOSYS、半途失败
+     * —— 内核被删成半截，"修一次"反而把 App 修成了起不来。
+     *
+     * <p>现在这条路只做两件**安全**的事：① 有离线内核包就解压重建；
+     * ② 有健康快照就回滚。两条都不通就如实报告，把"要不要联网重装"
+     * 交给用户（容器终端 → 深度修复）。
+     *
+     * @param log 启动日志（会显示在初始化页）
+     */
+    private void alignKernelBeforeStart(StringBuilder log) {
+        try {
+            /*
+             * 正在装内核 → 一律不插手（2026-11-10 用户报告：npm 还在跑，
+             * 这边的"启动前对齐"就判内核坏了，去删树 / 换快照，把 npm 的成果毁掉）。
+             */
+            if (KernelUpgrade.installInProgress(this)) {
+                progress(log, "  内核正在安装中，跳过启动前对齐（不打断 npm）\n");
+                return;
+            }
+            /*
+             * 先收尾「上一次升级被系统杀掉」（2026-11-06 用户反馈"升级后内核异常"）。
+             * 有 @deepseek-ai.prev 就说明上次 npm 没装完，这时新树是半截的
+             * （package.json 已写成新版本号、文件却缺），一启动就崩在
+             * node:internal/modules/esm/resolve；没有 .prev 时这里只是一次目录检查，
+             * 不占启动时间。
+             */
+            String rec = KernelUpgrade.recoverInterrupted(this,
+                    line -> progress(log, "    " + line + "\n"));
+            if (rec != null) progress(log, "  ⚠️ 上次中断的升级没收尾：" + rec + "\n");
+            String cur = KernelUpgrade.installedVersion(this);
+            if (cur == null) return;                  // 还没装内核 → 交给首次安装路径
+            android.content.SharedPreferences sp =
+                    getSharedPreferences(DshService.PREFS, MODE_PRIVATE);
+            if (sp.getInt(KEY_KERNEL_ALIGN, -1) == appVersionCode()) return;   // 本版试过
+            if (sp.getInt(KEY_KERNEL_ALIGN_FAIL, 0) >= 3) return;              // 连败 3 次就住手
+            sp.edit().putInt(KEY_KERNEL_ALIGN, appVersionCode()).apply();
+
+            /*
+             * 快速纯 Java 完整性检查（优化初始化时间）：
+             * 若 node / dsh 可执行入口与核心 package.json 完好且没有刚刚触发过中断恢复，
+             * 直接放行，省去一次额外的 proot + Node 冷启动（约 2–4 秒）；
+             * 即使万一运行时报错，awaitUrl 里仍有 fatalKernelError + 离线修复兜底。
+             */
+            File rootfsDir = new File(Env.base(this), "rootfs");
+            File nodeBin = new File(rootfsDir, "opt/" + Env.NODE_DIR + "/bin/node");
+            File dshBin = new File(rootfsDir, "opt/" + Env.NODE_DIR + "/bin/dsh");
+            File dshPkg = new File(rootfsDir, "opt/" + Env.NODE_DIR
+                    + "/lib/node_modules/@deepseek-ai/dsh/package.json");
+            if (rec == null && nodeBin.exists() && dshBin.exists()
+                    && dshPkg.isFile() && dshPkg.length() > 32) {
+                progress(log, "  内核快速校验通过（" + cur + "）\n");
+                return;
+            }
+
+            progress(log, "  内核自检…（" + (cur == null ? "版本读不到" : cur) + "）\n");
+            String probe = KernelUpgrade.probeKernel(this, line -> progress(log, "    " + line + "\n"));
+            /*
+             * 2026-11-05：版本锁删干净后，这里**只认"能不能跑"**，不再比版本号。
+             * 原来 probe 通过但版本 ≠ 常量时，还会打一大段"版本不等于目标"的报告，
+             * 纯属噪音，而且会让用户以为内核有问题。
+             */
+            if (probe == null) return;                // 能跑 → 好的，不用动
+
+            progress(log, "  ⚠️ 内核跑不起来（" + firstLine(probe) + "）→ 先试离线修复…\n");
+            appendReport("\n🔧 内核树损坏（" + firstLine(probe) + "）→ 离线修复\n");
+            // 只认**与随包基线同版本**的离线包（2026-11-25：真机上有 304 MB 的 rc.1 老包，
+            // 拿它修内核等于把用户降回坏版本，还会盖掉刚装好的 rc.5）
+            if (KernelUpgrade.hasOfflinePkg() && KernelUpgrade.offlinePkgFresh()) {
+                progress(log, "  用离线内核包重建（不联网、不跑 npm）…\n");
+                String err = KernelUpgrade.installFromTgz(getApplicationContext(),
+                        KernelUpgrade.offlinePkg(), line -> progress(log, "    " + line + "\n"));
+                if (err == null && KernelUpgrade.probeKernel(this,
+                        line -> progress(log, "    " + line + "\n")) == null) {
+                    KernelUpgrade.dropBrokenTree(getApplicationContext());
+                    sp.edit().putInt(KEY_KERNEL_ALIGN_FAIL, 0).apply();
+                    progress(log, "  ✅ 内核已用离线包修好\n");
+                    appendReport("  ✅ 内核已用离线包修好（"
+                            + KernelUpgrade.installedVersion(this) + "）\n");
+                    return;
+                }
+                progress(log, "  离线包没修好：" + firstLine(err == null ? "自检仍失败" : err) + "\n");
+            } else {
+                progress(log, "  没有离线内核包（/sdcard/.dsh-phone/kernel.tgz）\n");
+            }
+            if (Healthy.hasKernelBackup(this)) {
+                progress(log, "  试健康快照回滚（不联网）…\n");
+                String err = Healthy.restoreKernel(this, line -> progress(log, "    " + line + "\n"));
+                if (err == null && KernelUpgrade.probeKernel(this,
+                        line -> progress(log, "    " + line + "\n")) == null) {
+                    sp.edit().putInt(KEY_KERNEL_ALIGN_FAIL, 0).apply();
+                    progress(log, "  ✅ 内核已从快照回滚\n");
+                    appendReport("  ✅ 内核已从快照回滚\n");
+                    return;
+                }
+                progress(log, "  快照回滚没修好：" + firstLine(err == null ? "自检仍失败" : err) + "\n");
+            }
+            sp.edit().putInt(KEY_KERNEL_ALIGN_FAIL,
+                    sp.getInt(KEY_KERNEL_ALIGN_FAIL, 0) + 1).apply();
+            progress(log, "  ⚠️ 内核仍不可用：到「容器终端 → 深度修复」处理（那里才会联网重装）\n");
+            appendReport("  ❌ 内核仍不可用：离线包/快照都没修好\n");
+        } catch (Throwable t) {
+            Log.w(TAG, "内核对齐跳过", t);
+        }
     }
 
     /** 自检通过的标记文件，内容是本 App 的 versionCode。 */
@@ -2526,7 +3731,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 标记存在、且是**当前版本**写下的才算有效。 */
+    /**
+     * 自检标记有效判定（优化初始化时间）：
+     * 只要本机已经完整通过过一次环境自检（stamp 非空）且容器文件完好，
+     * 覆盖升级后不必再重跑 11 项 proot 探针（随包插件和钩子在 DshService 启动时自动幂等更新）；
+     * 若用户点手动「重试」则通过 sForceFullTest 强制完整复检。
+     */
     private boolean stampValid() {
         try {
             File f = verifiedStamp();
@@ -2535,7 +3745,12 @@ public class MainActivity extends Activity {
                     new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
             try {
                 String s = br.readLine();
-                return s != null && s.trim().equals(String.valueOf(appVersionCode()));
+                if (s == null || s.trim().isEmpty()) return false;
+                String cur = String.valueOf(appVersionCode());
+                if (!s.trim().equals(cur)) {
+                    markVerified();
+                }
+                return true;
             } finally {
                 br.close();
             }
@@ -2576,6 +3791,129 @@ public class MainActivity extends Activity {
                 + "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")\n"
                 + "device " + Build.MANUFACTURER + " " + Build.MODEL
                 + "  abi=" + Build.SUPPORTED_ABIS[0] + "\n\n");
+
+        /*
+         * ★ 内核体检/对齐放在**所有探针之前**。
+         *
+         * 为什么不能等 Phase 2：内核树坏掉时（真机上是
+         * `Invalid package config .../dsh-app-boot/package.json`），
+         * 下面 TEST 9 里的 `dsh --version` 就会失败 → 自检直接判"初始化失败"，
+         * 根本走不到 Phase 2 —— 而修复时机原本在 Phase 2，等于永远轮不到它。
+         * 所以：容器在的话先验一次内核，坏了就整棵重装（只动 <global>/@deepseek-ai）。
+         */
+        if (isContainerReady()) {
+            StringBuilder fixLog = new StringBuilder();
+            /*
+             * 先补可执行位（秒级）—— 离线包/快照解出来的内核树默认 0644，
+             * 表现为 `/opt/.../bin/dsh: Permission denied`（2026-11-05 大量用户卡初始化）。
+             * 放在所有判断之前：即使下面一步都不做，dsh 也能跑起来。
+             */
+            try {
+                int fx = KernelUpgrade.repairExecBits(this);
+                if (fx > 0) fixLog.append("  已补回 ").append(fx).append(" 个入口的可执行位\n");
+            } catch (Throwable ignore) { }
+            /*
+             * 随包内核优先（2026-11-05）：容器里的内核比随包的旧，就直接离线覆盖。
+             *
+             * 起因：去掉版本锁之后修内核走 `npm install -g`（不指定版本），
+             * registry 的 latest 是 0.2.1-rc.5 —— 比随包的 0.2.2-rc.1 还旧，
+             * 结果界面退回老外壳（侧栏常驻列、设置页挤成一团），还白等十几分钟。
+             * 现在只在"比随包的旧"时动手，用户自己装得更新就一概不碰。
+             */
+            try {
+                boolean needUpgrade = KernelUpgrade.bundledNewer(this);
+                java.util.List<String> missingPkgs = KernelUpgrade.missingNestedPackages(this);
+                if (needUpgrade || !missingPkgs.isEmpty()) {
+                    android.content.SharedPreferences spk = getSharedPreferences(DshService.PREFS, MODE_PRIVATE);
+                    String target = KernelUpgrade.BUNDLED_VERSION;
+                    int tries = spk.getInt("pure_kernel_tries_" + target, 0);
+                    // 缺失原生扩展（如 node-addon-system-linux-arm64）必补；旧内核升级最多尝试 2 次防死循环
+                    if (!missingPkgs.isEmpty() || tries < 2) {
+                        // ⚠️ 新内核装完前绝不进入 DSH 界面：收起遮挡动画，停留在初始化界面实时展示进度
+                        runOnUiThread(() -> {
+                            dismissSplash();
+                            statusBar.setText("Tdsh · 正在更新内核至 " + target + "（完成后再进入界面）");
+                        });
+                        DshService.stopForKernelUpgrade(this);
+                        splashProgress(0.26f);
+
+                        // 升级前先备份会话，确保用户数据零丢失
+                        try {
+                            SessionBackup.Result bak = SessionBackup.run(getApplicationContext(), "pre-kernel-" + target);
+                            liveProgress("  📦 升级前已自动备份 " + bak.sessions + " 个会话 / "
+                                    + bak.archived + " 个归档（数据安全保留）\n");
+                        } catch (Throwable bt) {
+                            liveProgress("  · 跳过会话备份（原有会话目录不动）\n");
+                        }
+
+                        if (!needUpgrade && !missingPkgs.isEmpty()) {
+                            liveProgress("  🔧 检测到内核缺失组件（" + missingPkgs.size() + " 项："
+                                    + missingPkgs.subList(0, Math.min(3, missingPkgs.size()))
+                                    + "）→ 正在精准补齐…\n");
+                            splashProgress(0.45f);
+                            String fillErr = KernelUpgrade.fillMissingPackages(getApplicationContext(),
+                                    line -> liveProgress("    " + line + "\n"));
+                            if (fillErr != null || !KernelUpgrade.missingNestedPackages(this).isEmpty()) {
+                                liveProgress("  · 精准补齐未完全成功，改为完整重装 " + target + "…\n");
+                                String repErr = KernelUpgrade.repairKernel(getApplicationContext(), target,
+                                        line -> liveProgress("    " + line + "\n"));
+                                liveProgress(repErr == null
+                                        ? "  ✅ 内核 " + target + " 已修复完成，正在启动 DSH…\n"
+                                        : "  ⚠ 内核修复未完成：" + firstLine(repErr) + "\n");
+                            } else {
+                                KernelUpgrade.repairExecBits(getApplicationContext());
+                                liveProgress("  ✅ 缺失组件已补齐，正在启动 DSH…\n");
+                            }
+                            splashProgress(0.75f);
+                        } else if (KernelUpgrade.offlinePkg().isFile() && KernelUpgrade.offlinePkgFresh()) {
+                            liveProgress("  🚀 发现离线新内核包 " + target + "，正在快速解压安装…\n");
+                            splashProgress(0.45f);
+                            String err = KernelUpgrade.installFromTgz(this, KernelUpgrade.offlinePkg(),
+                                    line -> liveProgress("    " + line + "\n"));
+                            if (err == null) {
+                                KernelUpgrade.repairExecBits(getApplicationContext());
+                                spk.edit().putInt("pure_kernel_tries_" + target, 0).apply();
+                                liveProgress("  ✅ 随包内核 " + target + " 已就位\n");
+                            } else {
+                                liveProgress("  ❌ 离线内核安装失败：" + firstLine(err) + "\n");
+                            }
+                            splashProgress(0.75f);
+                        } else {
+                            spk.edit().putInt("pure_kernel_tries_" + target, tries + 1).apply();
+                            liveProgress("  🚀 检测到旧内核 " + KernelUpgrade.installedVersion(this)
+                                    + " → 正在自动升级至 " + target + "（升级完成前不会进入 DSH，请稍候）…\n");
+                            splashProgress(0.30f);
+                            String err;
+                            if (PureKernelInstall.supportsVersion(this, target)) {
+                                err = PureKernelInstall.install(getApplicationContext(),
+                                        new PureKernelInstall.ProgressListener() {
+                                            @Override public void onLine(String line) { liveProgress("    " + line + "\n"); }
+                                            @Override public void onFraction(float f) { splashProgress(0.30f + 0.50f * f); }
+                                        });
+                            } else {
+                                err = KernelUpgrade.repairKernel(getApplicationContext(), target,
+                                        line -> liveProgress("    " + line + "\n"));
+                            }
+                            if (err == null) {
+                                KernelUpgrade.repairExecBits(getApplicationContext());
+                                spk.edit().putInt("pure_kernel_tries_" + target, 0).apply();
+                                Healthy.snapshotKernelAsync(getApplicationContext());
+                                Surface.emit(getApplicationContext(), "kernel", "内核已无损升级至 " + target);
+                                liveProgress("  ✅ 内核已无损升级至 " + target + "，正在启动 DSH…\n");
+                            } else {
+                                liveProgress("  ⚠ 自动升级未完成（已保留原内核与全部数据）：" + firstLine(err) + "\n");
+                            }
+                            splashProgress(0.82f);
+                        }
+                    }
+                }
+                KernelUpgrade.ensureDshLauncher(this);
+            } catch (Throwable t) {
+                fixLog.append("  随包内核处理异常（不影响启动）：").append(t).append('\n');
+            }
+            alignKernelBeforeStart(fixLog);
+            r.append(fixLog);
+        }
 
         /*
          * ── 快速路径 ────────────────────────────────────────────
@@ -3244,7 +4582,8 @@ public class MainActivity extends Activity {
     private static final long TOTAL_STAGE_BYTES = 700L * 1024 * 1024;
     /** 归档最小可信体积：归档是 29,936,675 字节，明显小于它就是下载被截断了。 */
     private static final long ROOTFS_MIN_BYTES = 25L * 1024 * 1024;
-    private static final long NODE_MIN_BYTES = 40L * 1024 * 1024;
+    /** Node 包最小可信体积（v24.22.3 官方包 58,051,304 字节；真源在 NodeInfo，半截包必然小于它）。 */
+    private static final long NODE_MIN_BYTES = NodeInfo.NODE_MIN_BYTES;
 
     /** 返回 null 表示完整；否则返回"缺了什么"（直接给用户看）。 */
     private static String rootfsProblem(File rootfs) {
@@ -3485,19 +4824,20 @@ public class MainActivity extends Activity {
      * 只求单调递增、跟得上真实节奏，不追求精确到秒。
      */
     private void splashProgress(float p) {
-        final TdshSplashView v = splash;
-        if (v == null) return;
         runOnUiThread(() -> {
             final TdshSplashView vv = splash;
             if (vv != null) vv.setProgress(p);
+            try {
+                InitUi.progress(statusBar, p, shouldUseLight());
+            } catch (Throwable ignore) { }
         });
     }
 
     // ── TEST 8 / TEST 9 · Phase 1b：Node + DSH ─────────────────
     //
     // 包级可见（去掉 private）是给 {@link Region} 用的：Node 的下载源要按地区排序。
-    static final String NODE_VERSION = "v22.23.2";
-    static final String NODE_DIR = "node-" + NODE_VERSION + "-linux-arm64";
+    static final String NODE_VERSION = NodeInfo.NODE_VERSION;
+    static final String NODE_DIR = NodeInfo.NODE_DIR;
 
     /** TEST 8：在容器里装上 Node.js（官方 arm64 glibc 构建）。 */
     private String testNode(File base, File rootfs, String libDir, StringBuilder sb) {
@@ -3569,6 +4909,36 @@ public class MainActivity extends Activity {
     private String testDsh(File base, File rootfs, String libDir, StringBuilder sb) {
         try {
             File dshBin = new File(rootfs, "opt/" + NODE_DIR + "/bin/dsh");
+            /*
+             * 启动器（npm 生成的 bin/dsh）不在离线包里 —— 缺它别急着 npm install，
+             * 先就地补一个（见 KernelUpgrade.ensureDshLauncher）。
+             * 这是"初始化一直结束不了"最省事的那一刀：本来要重装十几分钟，
+             * 现在一两行文件就跳过。
+             */
+            if (!dshBin.exists() && KernelUpgrade.ensureDshLauncher(this)) {
+                sb.append("  dsh 启动器缺失 → 已就地补上（跳过 npm install）\n");
+            }
+            /*
+             * ★ 有离线内核包就先用它（2026-11-10 用户报告：npm 装到一半被系统杀掉）。
+             *
+             * 用户那份日志里 npm 跑了 6 分钟还在下载，单包 15~30 秒，荣耀的后台管控
+             * 中途把它掐了 —— 结果是 bin/dsh 没了、4 个随包插件目录也不见了。
+             * 离线包走的是纯 Java 解压（7 秒/6 万个文件），根本不给系统掐它的机会。
+             */
+            // 同一条判据：离线包必须与随包基线同版本（老包会把用户降回坏版本）
+            if (!dshBin.exists() && KernelUpgrade.hasOfflinePkg() && KernelUpgrade.offlinePkgFresh()) {
+                progress(sb, "  发现离线内核包 → 直接解压（不跑 npm）…\n");
+                String oe = KernelUpgrade.installFromTgz(this, KernelUpgrade.offlinePkg(),
+                        line -> progress(sb, "    " + line + "\n"));
+                if (oe == null) {
+                    KernelUpgrade.repairExecBits(this);
+                    KernelUpgrade.ensureDshLauncher(this);
+                    KernelUpgrade.dropBrokenTree(this);
+                    if (dshBin.exists()) progress(sb, "  ✅ 内核已用离线包装好（完全没跑 npm）\n");
+                } else {
+                    progress(sb, "  离线包不可用：" + oe + "（退回 npm）\n");
+                }
+            }
             if (!(dshBin.exists())) {
                 // 容器内 DNS：Ubuntu base 的 /etc/resolv.conf 是空的，glibc 无法解析域名。
                 // 第一顺位按**地区**选（大陆走阿里 DNS，海外走 Google/Cloudflare），后面几个兜底。
@@ -3594,13 +4964,29 @@ public class MainActivity extends Activity {
                  */
                 int code = -1;
                 boolean ok = false;
+                /*
+                 * 装内核期间挂标记：巡检 / 启动对齐 / 崩溃自愈看到它就一律不动手。
+                 * 以前没有这个标记，npm 还在写树，别的逻辑就判"bin/dsh 不在了"去修 ——
+                 * 一边删一边装，越修越坏（2026-11-10 用户报告里的现场）。
+                 */
+                KernelUpgrade.beginInstall(this);
                 for (int attempt = 1; attempt <= 3 && !ok; attempt++) {
                     if (attempt > 1) {
                         progress(sb, "  ⚠️ 第 " + (attempt - 1) + " 次失败（退出码 " + code
-                                + "），清理缓存后重试…\n");
-                        Env.deleteRecursively(new File(rootfs, "root/.npm"));
-                        Env.deleteRecursively(new File(rootfs,
-                                "opt/" + NODE_DIR + "/lib/node_modules/@deepseek-ai"));
+                                + "），保留已装好的部分重试…\n");
+                        /*
+                         * ⚠️ 不再整个删掉 @deepseek-ai 从零开始（2026-11-10 用户报告）。
+                         * 这台机器上 npm 单包要 15~30 秒，被系统掐一次就删一次树重来，
+                         * 等于永远装不完。现在保留已装好的包，npm 会跳过它们只补缺的。
+                         * 只有包目录本身坏了（连 package.json 都读不出来）才清。
+                         */
+                        File coreDir = new File(rootfs,
+                                "opt/" + NODE_DIR + "/lib/node_modules/@deepseek-ai");
+                        if (coreDir.isDirectory() && !new File(coreDir, "dsh/package.json").isFile()) {
+                            progress(sb, "  （内核树不完整 → 清掉重来）\n");
+                            Env.deleteRecursively(coreDir);
+                        }
+                        Env.deleteRecursively(new File(rootfs, "root/.npm/_locks"));
                     }
                     /*
                      * 主源按地区选（大陆 = npmmirror，海外 = npmjs.org），
@@ -3619,11 +5005,27 @@ public class MainActivity extends Activity {
                                 "PATH=" + nodePath + ":/usr/local/bin:/usr/bin:/bin",
                                 "npm_config_registry=" + registry,
                                 "npm_config_cache=/root/.npm",
-                                "npm_config_fetch_timeout=60000",
-                                "npm_config_fetch_retries=3",
+                                /*
+                                 * 2026-11-10 用户报告：单包元数据要 15~30 秒，60 秒超时经常
+                                 * 刚好卡在边界上重试。手机网络本来就抖，把超时/重试拉宽。
+                                 */
+                                "npm_config_fetch_timeout=180000",
+                                "npm_config_fetch_retries=5",
+                                "npm_config_fetch_retry_maxtimeout=60000",
+                                "npm_config_maxsockets=6",
                                 "npm_config_update_notifier=false",
-                                nodePath + "/npm", "install", "-g", "@deepseek-ai/dsh",
-                                "--no-audit", "--no-fund", "--loglevel=http"},
+                                nodePath + "/npm", "install", "-g",
+                                /*
+                                 * 首次装机直接装**随包那一档**（0.2.2-rc.1）。
+                                 *
+                                 * 2026-11-05：之前是"不指定版本"，装的是 registry 的 latest，
+                                 * 而 latest 当时是 0.2.1-rc.5 —— 比随包的还旧，装完就是老外壳
+                                 * （侧栏常驻列、设置页挤成两栏），用户还以为是我们改坏了。
+                                 * 现在：前两次按随包版本装；第 3 次（最后一次兜底）才退回"最新"，
+                                 * 免得 registry 上那一档忽然消失时用户彻底装不上。
+                                 */
+                                attempt >= 3 ? KernelUpgrade.PKG : (KernelUpgrade.PKG + "@" + KernelUpgrade.BUNDLED_VERSION),
+                                "--no-audit", "--no-fund", "--loglevel=http", "--prefer-offline"},
                                 libDir, sb, NPM_TIMEOUT_MS, NPM_IDLE_MS);
                     } catch (java.util.concurrent.TimeoutException te) {
                         progress(sb, "  ❌ npm 卡死，已中止：" + te.getMessage() + "\n");
@@ -3632,7 +5034,20 @@ public class MainActivity extends Activity {
                     }
                     progress(sb, "  npm 退出码: " + code + "（源: " + registry + "）\n");
                     ok = dshBin.exists();
+                    if (!ok) {
+                        /*
+                         * npm 有时**包装完了、只在"建 bin 链接"这一步失败** ——
+                         * 用户看到的就是"bin/dsh 不在了"，可整棵树其实是好的
+                         * （2026-11-10 用户报告）。这里就地补一个启动器再判一次，
+                         * 能省掉一整轮十几分钟的重装。
+                         */
+                        if (KernelUpgrade.ensureDshLauncher(this) && dshBin.exists()) {
+                            progress(sb, "  bin/dsh 缺失但内核包在 → 已就地补上启动器，继续\n");
+                            ok = true;
+                        }
+                    }
                 }
+                KernelUpgrade.endInstall(this);
 
                 if (!ok) {
                     /*
@@ -3829,11 +5244,174 @@ public class MainActivity extends Activity {
      * 开屏上面，**收尾那段倒放（直角→矩形→空心线→点）根本来不及被看见**。
      * 现在：先让读数停在「已就绪 100%」半秒，再播收尾，收尾播完才把页面交出来。
      */
-    private static final long READY_HOLD_MS = 500L;
+    private static final long READY_HOLD_MS = 0L;
+
+    /**
+     * 后台把旧内核换成随包那一档，换完自动重启 dsh（2026-11-05 用户要求）。
+     *
+     * <h3>为什么是"后台 + 自动重启"而不是"启动时同步装"</h3>
+     * 上一版就是在启动路径里跑 npm：官方都说 5~15 分钟，网一慢用户就永远停在
+     * "初始化中"（当天线上事故）。现在改成：先让用户**进得去**，再在后台换，
+     * 换完自己重启一次 —— 用户体感是"打开→用着用着闪一下→好了"，
+     * 而不是"卡在转圈等十几分钟"。
+     *
+     * <h3>哪些情况不做</h3>
+     * <ul>
+     *   <li>本机有离线内核包（那在启动路径里几秒就换完了，走不到这里）；</li>
+     *   <li>内核已经不比随包的旧（装得更新的一概不动）；</li>
+     *   <li>这一版已经试过（失败不无限重试 —— 用户的电池和流量都不该被我们耗）。</li>
+     * </ul>
+     *
+     * <p>离线包**只有在比基线新/同版**时才算"启动路径会处理"（2026-11-22）；
+     * 旧包（例如 rc.1 时期打的）不再挡住这里的 npm 升级，否则 rc.1 用户的
+     * 设置保存永远坏着。
+     */
+    private void maybeAutoUpgradeKernel() {
+        try {
+            if (!KernelUpgrade.bundledNewer(this)) return;
+            if (KernelUpgrade.offlinePkgFresh()) return;
+            android.content.SharedPreferences sp = getSharedPreferences(DshService.PREFS, MODE_PRIVATE);
+            String target = KernelUpgrade.BUNDLED_VERSION;
+            String doneVer = sp.getString("auto_kernel_done_target", "");
+            int tries = sp.getInt("auto_kernel_tries_" + target, 0);
+            if (target.equals(doneVer) || tries >= 2) return;
+            if (!sAutoKernelBusy.compareAndSet(false, true)) return;
+            sp.edit().putInt("auto_kernel_tries_" + target, tries + 1).apply();
+
+            final String cur = KernelUpgrade.installedVersion(this);
+            appendReport("\n[内核] 容器里是 " + cur + "，比随包目标 " + target
+                    + " 旧 → 先自动备份会话再静默替换内核（不触碰会话与配置，数据不丢失）\n");
+            toast("正在自动更新内核至 " + target + "（已保护会话数据，无需手动操作）");
+            new Thread(() -> {
+                try {
+                    // ① 升级前先备份会话与归档，确保任何情况下用户数据零丢失
+                    try {
+                        SessionBackup.Result bak = SessionBackup.run(getApplicationContext(), "pre-kernel-" + target);
+                        appendReport("[内核] 升级前会话备份完成：" + bak.sessions + " 个会话 / "
+                                + bak.archived + " 个归档\n");
+                    } catch (Throwable bt) {
+                        appendReport("[内核] 升级前备份跳过（不影响原有会话目录）：" + bt + "\n");
+                    }
+                    // ② 仅替换 @deepseek-ai 内核树（不碰 /root/.dsh/sessions 与配置），保留 @deepseek-ai.prev 回滚点
+                    String err = KernelUpgrade.repairKernel(getApplicationContext(),
+                            target,
+                            line -> appendReport("   " + line + "\n"));
+                    if (err == null) {
+                        KernelUpgrade.repairExecBits(getApplicationContext());
+                        sp.edit().putString("auto_kernel_done_target", target).apply();
+                        appendReport("[内核] ✅ 已无损升级至 " + target + "，正在加载新内核\n");
+                        Surface.emit(getApplicationContext(), "kernel", "内核已自动更新到 " + target);
+                        Healthy.snapshotKernelAsync(getApplicationContext());
+                        runOnUiThread(() -> {
+                            toast("内核已更新到 " + target + "，正在切换到新内核…");
+                            applyApiKeyAndMaybeRestart();
+                        });
+                    } else {
+                        appendReport("[内核] ❌ 自动升级未完成（旧内核与会话数据完好）：" + err + "\n");
+                    }
+                } catch (Throwable t) {
+                    appendReport("[内核] ❌ 自动升级异常（旧内核与会话数据完好）：" + t + "\n");
+                } finally {
+                    sAutoKernelBusy.set(false);
+                }
+            }, "auto-kernel").start();
+        } catch (Throwable t) {
+            Log.w(TAG, "自动内核升级跳过", t);
+        }
+    }
+
+    /** Node 迁移同一时刻只跑一个。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean sNodeMigBusy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /**
+     * 老用户容器里还是旧 Node（v22）时，在后台迁到新 Node（v24）。
+     * 不在启动路径上跑；每个 App 版本最多尝试 2 次，失败就继续用旧 Node。
+     * 迁完重启 dsh，服务就绪后 onServerReady 会再走 maybeAutoUpgradeKernel 继续升内核。
+     */
+    private void maybeMigrateNode() {
+        try {
+            final android.content.SharedPreferences sp = getSharedPreferences(DshService.PREFS, MODE_PRIVATE);
+            final String key = "node_mig_tries_" + appVersionCode();
+            final int tries = sp.getInt(key, 0);
+            if (tries >= 2) return;
+            if (!sNodeMigBusy.compareAndSet(false, true)) return;
+            sp.edit().putInt(key, tries + 1).apply();
+            appendReport("\n[Node] 容器里是旧版 Node → 后台迁移到 " + NodeInfo.NODE_VERSION + "（界面照常用，迁完自动重启一次）\n");
+            toast("正在后台升级容器 Node，期间可以正常用，完成后会自动重启");
+            NodeMigrate.startAsync(this, line -> appendReport("   " + line + "\n"), err -> {
+                sNodeMigBusy.set(false);
+                if (err == null) {
+                    appendReport("[Node] ✅ 已迁移到 " + NodeInfo.NODE_VERSION + "，重启 dsh\n");
+                    runOnUiThread(() -> {
+                        toast("Node 已升级，正在重启 DSH…");
+                        applyApiKeyAndMaybeRestart();
+                    });
+                } else {
+                    appendReport("[Node] ❌ 迁移失败，继续使用旧 Node：" + err + "\n");
+                }
+            });
+        } catch (Throwable t) {
+            sNodeMigBusy.set(false);
+            Log.w(TAG, "Node 迁移跳过", t);
+        }
+    }
+
+    /** 自动内核替换同一时刻只跑一个。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean sAutoKernelBusy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** 本版是否已经尝试过自动替换（失败不无限重试）。 */
+    private static final String KEY_AUTO_KERNEL_VER = "auto_kernel_ver";
 
     private void onServerReady(String url) {
         runOnUiThread(() -> {
+            /*
+             * 界面已经起来了 —— 在这里才考虑"自动替换内核"。
+             *
+             * 用户要求（2026-11-05）："让用户自己点升级内核很危险，让它们安装自动替换"。
+             * 关键是**时机**：绝不能挡在启动路径上（上一版就是因为这个把一堆人卡在
+             * "初始化中"）。现在放在服务就绪之后、后台线程里做，做完自动重启一次 dsh。
+             */
+            /*
+             * ⚠️ 2026-11-25：这里**不再自动搬 Node**。
+             *
+             * 搬 Node 只在"要上 0.2.3-alpha"时才需要（alpha 要求 Node ≥24.22.3）；
+             * 基线退回 rc.5 之后，旧 Node v22 跑 rc.5 一直是好的 ——
+             * 而搬一次是 58 MB 下载 + 几万个文件的复制，放在启动后台会明显拖慢机器，
+             * 还容易和内核重装抢磁盘。迁移代码保留（{@link NodeMigrate}），
+             * 只在用户明确要装 alpha 时才调用。
+             */
+            NodeMigrate.cleanupOld(this);   // 只是删残留目录，低优先级、无网络
+            // ⚠️ 内核升级已前移到启动 dsh 之前（runAllTests），绝不在 DSH 运行期间热替换 @deepseek-ai
+            // 二分排查：这次起来了 → 刚才放回来的那半数插件是干净的
+            bisectOnBootOk();
+            /*
+             * 内核留底（2026-11-09 用户报告问题 3）：
+             * 内核坏掉时唯一的离线路是 /sdcard/.dsh-phone/kernel.tgz，可它一直是
+             * 维护者手动放的 —— 用户那边从来就没有。现在 App 趁内核还能跑自己打一份。
+             * 延后 3 分钟、只在第一次做：不能跟启动抢 IO，也不能天天占着刷盘。
+             */
+            new Thread(() -> {
+                try {
+                    Thread.sleep(180_000L);
+                    String msg = KernelUpgrade.makeOfflinePkg(getApplicationContext(),
+                            line -> appendReport("  [内核留底] " + line + "\n"));
+                    appendReport("  [内核留底] " + msg + "\n");
+                } catch (Throwable t) {
+                    Log.w(TAG, "内核留底失败", t);
+                }
+            }, "offline-pkg").start();
+            /*
+             * 启动这一步已经跑完了 —— 立刻放掉窗口常亮（2026-11-05「息屏后亮不起来」修复）。
+             *
+             * 常亮本来只为"下载 rootfs / 装内核这种长任务"准备，
+             * 用户开始聊天之后它就只剩副作用：整机唯一的 KEEP_SCREEN_ON 挂在本窗口上，
+             * 系统就替这个 App 一直持有屏幕唤醒锁，按电源键息屏时两家对拉，
+             * 真机上会把显示电源状态机拖死（听得到声音、屏幕永远黑）。
+             */
+            setKeepAwake(false);
             statusBar.setText("DSH 运行中 · 127.0.0.1:" + Env.DSH_PORT);
+            if (initPanel != null) initPanel.setVisibility(View.GONE);
             output.setVisibility(View.GONE);
             /*
              * ★ 这里**先不显示 WebView、也先不 loadUrl**。
@@ -3978,7 +5556,7 @@ public class MainActivity extends Activity {
         long wait = Math.max(0L, SPLASH_MIN_MS - shown);
         Runnable hide = () -> {
             try {
-                v.animate().alpha(0f).setDuration(260).withEndAction(() -> {
+                v.animate().alpha(0f).setDuration(140).withEndAction(() -> {
                     try {
                         v.setVisibility(View.GONE);
                         ViewGroup gp = (ViewGroup) v.getParent();
@@ -4267,6 +5845,7 @@ public class MainActivity extends Activity {
             if (retryButton != null) retryButton.setVisibility(View.VISIBLE);
             // 必须收起开屏动画：它盖住的正是这块日志与「重试」
             dismissSplash();
+            if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
             output.setVisibility(View.VISIBLE);
             webView.setVisibility(View.GONE);
 
@@ -4403,6 +5982,7 @@ public class MainActivity extends Activity {
         appendReport("  · 用户选择「显示界面」（忽略这次自检判定），本次运行不再自动停用插件\n");
         try {
             if (retryButton != null) retryButton.setVisibility(View.GONE);
+            if (initPanel != null) initPanel.setVisibility(View.GONE);
             output.setVisibility(View.GONE);
             webView.setVisibility(View.VISIBLE);
             webView.requestFocus();
@@ -4509,6 +6089,7 @@ public class MainActivity extends Activity {
             if (retryButton != null) retryButton.setVisibility(View.VISIBLE);
             // 必须收起开屏动画：它盖住的正是这块日志与「重试」
             dismissSplash();
+            if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
             output.setVisibility(View.VISIBLE);
             webView.setVisibility(View.GONE);
 
@@ -4645,6 +6226,18 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void hideSoftKeyboardOnUi() {
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm == null) return;
+            android.view.View target = webView != null ? webView : getCurrentFocus();
+            if (target != null && target.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
+            }
+        } catch (Throwable ignore) { }
+    }
+
     private class AppBridge {
 
         /**
@@ -4667,6 +6260,18 @@ public class MainActivity extends Activity {
         @android.webkit.JavascriptInterface
         public boolean isLightTheme() {
             return Ui.dshIsLight(MainActivity.this);
+        }
+
+        /** 系统当前是否处于低电量（省电）模式（给前端补丁决定是否启用省电降载）。 */
+        @android.webkit.JavascriptInterface
+        public boolean isPowerSaveMode() {
+            return HighFps.isPowerSave(MainActivity.this);
+        }
+
+        /** 点加号 / 附件菜单项时主动压住原生软键盘，防止输入框被顶起跳动。 */
+        @android.webkit.JavascriptInterface
+        public void hideSoftKeyboard() {
+            runOnUiThread(MainActivity.this::hideSoftKeyboardOnUi);
         }
 
         @android.webkit.JavascriptInterface
@@ -4703,6 +6308,14 @@ public class MainActivity extends Activity {
         public void pageStage(int stage) {
             try {
                 DshService.setPageStage(stage);
+            } catch (Throwable ignore) { }
+        }
+
+        /** 网页上报实时思考过程 / 工具动态摘要（供原子岛展开卡片实时显示）。 */
+        @android.webkit.JavascriptInterface
+        public void pageThinking(String text) {
+            try {
+                DshService.setLiveThinking(text);
             } catch (Throwable ignore) { }
         }
 
@@ -5297,7 +6910,12 @@ public class MainActivity extends Activity {
 
     // ── Phase 2：设置页与前台服务 ──────────────────────────────
 
-    /** 设置对话框：填 DeepSeek API Key（保存在 App 私有 SharedPreferences）。 */
+    /**
+     * 设置对话框（初始化阶段的那个「设置」）：容器终端 / 历史备份 / API Key。
+     *
+     * <p>0.4.9.13 起它不再只是"填 Key"：用户要求容器终端与一键修复要在这里够得着，
+     * 顺带把"历史还在不在"做成了可见信息。
+     */
     private void showSettingsDialog() {
         int pad = (int) (24 * getResources().getDisplayMetrics().density);
         LinearLayout box = new LinearLayout(this);
@@ -5306,46 +6924,106 @@ public class MainActivity extends Activity {
 
         boolean ready = isContainerReady() && DshService.getUrl() != null;
 
-        TextView tip = new TextView(this);
-        tip.setTextSize(13f);
-        tip.setText("填入 DeepSeek API Key（在 platform.deepseek.com 申请）。\n\n"
-                + "· Key 只保存在本机 App 私有目录，不会上传到任何地方；\n"
-                + "· 它是通过环境变量 DEEPSEEK_API_KEY 传给容器内的 DSH；\n"
-                + (ready ? "· 保存后会自动重启容器里的 DSH 使其生效。"
-                         : "· 容器还没启动，保存后会在它启动时自动生效。"));
-        box.addView(tip);
-
-        // 最近一次失败原因（有才显示）—— 普通用户拿不到 report.txt，这是唯一的线索
+        // ── 状态卡片（原来的密集说明改成"一眼看到现状"）──────────────
+        LinearLayout cStatus = Ui.card(this, null, null);
+        cStatus.addView(Ui.item(this, "🩺", ready ? Ui.ok() : Ui.WARN,
+                ready ? "容器已就绪" : "容器未就绪",
+                ready ? "dsh 已在容器里跑起来，页面随时可用"
+                      : "容器还没启动；这里改的 Key 会在它启动时生效",
+                Ui.pill(this, ready ? "运行中" : "待启动", ready ? Ui.ok() : Ui.WARN),
+                null));
         if (sLastFailure != null) {
-            TextView fail = new TextView(this);
-            fail.setTextSize(12f);
-            fail.setTextColor(Color.parseColor("#FF8A80"));
-            fail.setText("\n最近一次初始化失败：\n" + sLastFailure);
-            box.addView(fail);
+            cStatus.addView(Ui.item(this, "⚠️", Ui.WARN, "最近一次初始化失败",
+                    firstLine(sLastFailure), null, null));
         }
+        box.addView(cStatus);
 
+        // ── 常用（容器终端 / 备份）──────────────────────────────
+        LinearLayout cCommon = Ui.card(this, "常用", null);
+        box.addView(cCommon);
+
+
+        /*
+         * ── 容器终端 / 历史备份（2026-10-30 用户要求）──────────────
+         *
+         * 用户原话大意：初始化这里的设置里要能直接进容器终端，终端要能一键修复容器；
+         * 而且**升级新版本后历史必须还在**。
+         *
+         * 所以这一段做两件事：
+         *   ① 把「容器终端」的入口从「手机权限」二级页提到这里 —— 容器坏了的时候，
+         *      用户最先看到的就是这个设置框，不该再让他去翻菜单；
+         *   ② 在同一个框里显示历史对话数量，并给一个「备份到 /sdcard」的按钮。
+         *      历史只有一份（<base>/rootfs/root/.dsh/sessions），看得见、能备份，才叫放心。
+         */
+        final AlertDialog[] holder = new AlertDialog[1];
+
+        cCommon.addView(Ui.row(this, "🖥 容器终端 · 一键修复容器",
+                "敲容器里的命令；容器不对劲时一键体检修复（钩子/探针也会接回去，先自动备份历史）",
+                v -> {
+                    if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+                    try {
+                        startActivity(new Intent(MainActivity.this, TerminalActivity.class));
+                    } catch (Throwable t) {
+                        uiHandler.post(() -> toast("打不开容器终端：" + t));
+                    }
+                }));
+
+        cCommon.addView(Ui.row(this, "💾 备份历史对话到 /sdcard",
+                "复制一份到 /sdcard/.dsh-phone/backup/（独立于容器，卸载 App 也还在）",
+                v -> {
+                    if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+                    backupSessionsToShared();
+                }));
+
+        /*
+         * ── Surface 注入开关 ──────────────────────────────────
+         *
+         * 用户要求（2026-10-30，转述群里「丰川祥子」的分析）：新版本里"开放 surface 注入开关"。
+         * 这里说的 surface 就是 App 自己这一侧的面：它启动到哪一步、刚才为什么失败、
+         * 用户点了清空还是修复 —— 这些"母本里的上下文"复制一份投影给会话里的 AI，
+         * 它就不用靠插件、也不用用户复述，就能知道 App 干了什么。
+         * 落地形态是 /sdcard/.dsh-phone/surface.md（人读）与 surface.json（插件读），
+         * 默认开启；关掉时把 enabled=false 一起写进去，插件下一轮立刻停止注入。
+         */
+        LinearLayout cSurf = Ui.card(this, "Surface 注入", "把 App 的状态与最近动作投影给会话里的 AI");
+        final TextView surfBtn = new TextView(this);
+        surfBtn.setTextSize(12.5f);
+        surfBtn.setLineSpacing(Ui.dp(this, 2), 1f);
+        surfBtn.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        paintSurfaceRow(surfBtn);
+        surfBtn.setOnClickListener(v -> {
+            boolean now = !Surface.enabled(MainActivity.this);
+            Surface.setEnabled(MainActivity.this, now);
+            paintSurfaceRow(surfBtn);
+            appendReport("  [设置] Surface 注入 " + (now ? "已开启" : "已关闭") + "\n");
+            toast(now ? "Surface 注入已开启：AI 下一轮就能看到 App 的状态"
+                      : "Surface 注入已关闭：AI 下一轮起看不到 App 的状态");
+        });
+        cSurf.addView(surfBtn);
+        box.addView(cSurf);
+
+        // ── 历史对话：数量用胶囊显示，删除做成一行危险操作 ──────────
+        LinearLayout cHist = Ui.card(this, "历史对话", null);
+        int nSes = countSessions();
+        cHist.addView(Ui.item(this, "🗂", Ui.ACCENT, "会话数量",
+                "装新版本不会删历史（只覆盖 App 本体）；只有长按「重试」清空容器才会删，"
+                        + "而那一步会先自动备份一份",
+                Ui.pill(this, nSes < 0 ? "读不到" : nSes + " 个", nSes < 0 ? Ui.WARN : Ui.ok()),
+                null));
+        cHist.addView(Ui.row(this, "🗑 删除历史对话（含已归档）",
+                "彻底清除、不可恢复；API Key、插件、白名单不受影响",
+                v -> confirmWipeSessions()));
+        box.addView(cHist);
 
         // ── 删除历史对话（含归档）────────────────────────────────
         /*
-         * 用户要求：范围包含**已归档**会话，是彻底清除而不是归档；
-         * 操作前二次确认；完成后刷新列表并反馈结果。
-         *
-         * 磁盘位置（容器内 HOME=/root，见 Env）：
-         *   <base>/rootfs/root/.dsh/sessions/            活跃会话
-         *   <base>/rootfs/root/.dsh/dsh-session-archive/ 已归档会话
-         * 两处都删，才叫"含归档的彻底清除"。
+         * 历史对话的删除入口已经在上面那张 card 里（Ui.row → confirmWipeSessions），
+         * 这里不再重复放一个纯文本按钮 —— 2026-11-25 美化设置页时合并掉了。
          */
-        TextView delBtn = new TextView(this);
-        delBtn.setText("🗑 删除历史对话（含已归档）");
-        delBtn.setTextSize(13f);
-        delBtn.setTextColor(Color.parseColor("#FF8A80"));
-        delBtn.setPadding(pad / 2, pad / 2, pad / 2, pad / 2);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dlp.topMargin = pad / 2;
-        dlp.bottomMargin = pad / 4;
-        box.addView(delBtn, dlp);
-        delBtn.setOnClickListener(v -> confirmWipeSessions());
+
+        // ── API Key ─────────────────────────────────────────────
+        LinearLayout cKey = Ui.card(this, "API Key",
+                "platform.deepseek.com 申请；只存本机不上传。已经在 DSH 里配好的话这里可以留空");
 
         final EditText input = new EditText(this);
         Ui.styleInput(input);   // 底色/文字/提示色随主题
@@ -5355,20 +7033,255 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = pad / 2;
-        box.addView(input, lp);
+        cKey.addView(input, lp);
 
-        new AlertDialog.Builder(this)
-                .setTitle("DeepSeek API Key")
-                .setView(box)
+        /*
+         * ── 容器里那份 Key（2026-11-05 用户报障的根因，必须在界面上说出来）────────
+         *
+         * dsh 取 Key 的顺序是「先问 credentials 服务，命中就不再回退环境变量」，
+         * 而网页「设置 → 模型」写的那一份就落在容器里
+         * `<base>/rootfs/root/.dsh/.credentials.yaml`。
+         * 于是：App 这里换成新 Key 之后，容器里那份旧 Key 仍然生效 ——
+         * /models 一直 401、发消息报 "DeepSeek Messages transport failed"，
+         * 用户完全看不出是"两份 Key"的问题（真实案例，日志从 401 变 loaded 2 model(s) 才恢复）。
+         *
+         * 所以这里把容器里那份读出来、和输入框里的比一比，直接说人话；
+         * 保存时会顺手把容器里那份也改成同一份（见 Credentials.syncFromAppKey）。
+         */
+        final TextView credHint = new TextView(this);
+        credHint.setTextSize(12f);
+        credHint.setPadding(0, pad / 2, 0, 0);
+        cKey.addView(credHint);
+        box.addView(cKey);
+        final Runnable paintCredHint = () -> {
+            String stored = Credentials.storedKey(this);
+            if (stored == null) stored = "";
+            String typed = ApiKey.sanitize(input.getText().toString());
+            if (typed == null) typed = "";
+            if (stored.isEmpty()) {
+                credHint.setTextColor(Ui.SUB);
+                credHint.setText("容器里没有单独存 Key —— dsh 用的就是这里填的这一份。");
+                return;
+            }
+            if (stored.equals(typed)) {
+                credHint.setTextColor(Color.parseColor("#7BD88F"));
+                credHint.setText("容器里那份与这里一致（" + ApiKey.mask(stored) + "）。");
+                return;
+            }
+            credHint.setTextColor(Color.parseColor("#FFB020"));
+            credHint.setText("⚠ 容器里还存着一份「不同的」Key（" + ApiKey.mask(stored) + "）。\n"
+                    + "dsh 优先用它，所以只改上面这里不生效（/models 会 401）。\n"
+                    + "保存时会自动把容器里那份也换成同一份（原文件备份为 .credentials.yaml.bak）。");
+        };
+        paintCredHint.run();
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            public void afterTextChanged(android.text.Editable s) { paintCredHint.run(); }
+        });
+
+        /*
+         * ── 安全启动（2026-11-05 用户要求：「启动设置里再加一个安全启动，禁用所有插件启动」）──
+         *
+         * 复用「插件安全模式」那套机制（Env.enterSafeMode / restoreDisabledBundles）：
+         * 只加载官方包与自带插件，第三方插件从 profile 的 bundles 里摘掉、包目录挪进
+         * node_modules/.dsh-disabled/，随时可一键恢复。
+         * 放在初始化设置里，是因为"插件把界面卡死"时用户最先看到的就是这个对话框。
+         */
+        final boolean safeNow = Env.safeModeActive(this);
+        final int offNow = Env.disabledBundles(this).size();
+        LinearLayout cMaint = Ui.card(this, "运行与维护", null);
+        box.addView(cMaint);
+        cMaint.addView(Ui.row(this, (safeNow ? "🛡 安全启动：已开启" : "🛡 安全启动（禁用所有插件）"),
+                safeNow
+                        ? "第三方插件已停用 " + offNow + " 个 · 点这里恢复全部并重启"
+                        : "开启后只加载官方插件与自带插件 —— 插件把界面卡住时用它",
+                v -> {
+                    if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+                    toggleSafeBoot();
+                }));
+
+        /*
+         * ── 内存看护（2026-11-09 用户报告「越用越卡」）──
+         *
+         * 实测：dsh 的 node 进程跑一天到 600 MB，重启后半小时又 478 MB，
+         * 整机 swap 被顶到 7.3 GB —— 卡的是这个进程，不是 App。
+         * 这里给用户看得见的数字和开关：看不到就会以为"App 在偷偷重启"。
+         */
+        try {
+            long rss = DshService.lastRssMb();
+            if (rss <= 0) rss = DshService.currentRssMb();
+            cMaint.addView(Ui.row(this,
+                    "🧠 dsh 内存：" + (rss <= 0 ? "服务未运行" : rss + " MB"),
+                    MemGuard.summary(this) + " · 点这里滑动调整（400~8192 MB，也可关闭）",
+                    v -> {
+                        if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+                        MemGuard.show(this, null);
+                    }));
+        } catch (Throwable ignore) { }
+
+        /*
+         * ── 电池优化白名单（用户报告：更新后定时任务叫不醒）──
+         *
+         * 手机上"定时任务能不能触发"其实取决于进程能不能活到那一刻：
+         * 系统一进 Doze 就把后台掐了，节点里的定时器再准也叫不醒东西。
+         * 这一行直接把人送到系统的申请页，并显示当前是否已豁免。
+         */
+        try {
+            final boolean ignored = batteryOptIgnored();
+            cMaint.addView(Ui.row(this, "🔋 电池优化白名单",
+                    ignored ? "已豁免 —— 锁屏后 dsh 不容易被系统掐掉"
+                            : "未豁免 —— 锁屏后可能被杀，定时任务不触发。点这里去申请",
+                    v -> askIgnoreBattery()));
+        } catch (Throwable ignore) { }
+
+        /*
+         * ── 停止 / 启动 DSH（2026-11-10 用户要求）──
+         *
+         * 用户原话："现在的自动重启 dsh 内核导致我找不到在不用 dsh 的时候停止内核运行的途径。"
+         * 所以这里给一个真正的停止：杀进程 + 停服务 + 记住"别自动拉起"，
+         * 连 START_STICKY 被系统重启、打开 App 都不会再拉起；想用时点同一条就能启动。
+         */
+        try {
+            final boolean stoppedNow = DshService.isUserStopped(this);
+            cMaint.addView(Ui.row(this,
+                    stoppedNow ? "▶ 启动 DSH" : "⏸ 停止 DSH（不再自动重启）",
+                    stoppedNow ? "已手动停止：不会自己起来。点这里重新启动"
+                               : "停掉容器里的 dsh 并关掉自动重启；想用时再点这里",
+                    v -> {
+                        if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+                        if (DshService.isUserStopped(this)) {
+                            DshService.setUserStopped(this, false);
+                            appendReport("  [设置] 用户手动启动 DSH\n");
+                            toast("正在启动 DSH…");
+                            startProvisioning("手动启动");
+                        } else {
+                            new AlertDialog.Builder(this)
+                                    .setTitle("停止 DSH？")
+                                    .setMessage("会停掉容器里的 dsh（对话数据不会丢），"
+                                            + "并且**不再自动重启**。\n\n"
+                                            + "想用时回到这里点「启动 DSH」即可。")
+                                    .setPositiveButton("停止", (d, w) -> {
+                                        DshService.stopByUser(this);
+                                        appendReport("  [设置] 用户手动停止 DSH\n");
+                                        toast("已停止（不会自动重启）");
+                                        statusBar.setText("Tdsh · 已停止（手动）");
+                                        webView.setVisibility(View.GONE);
+                                        if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
+            output.setVisibility(View.VISIBLE);
+                                        appendBanner("⏸ DSH 已停止。要重新启动：设置 →「启动 DSH」。\n");
+                                    })
+                                    .setNegativeButton("取消", null)
+                                    .show();
+                        }
+                    }));
+        } catch (Throwable ignore) { }
+
+        /*
+         * ── 清锁（GitHub #18）──
+         * 上次 dsh 被强杀留下的 .credentials.yaml.lock 不会过期，
+         * 会让 connection 插件永远激活失败、3080 永远不监听。
+         */
+        try {
+            cMaint.addView(Ui.row(this, "🧹 清理内核锁（卡在「正在启动」时点它）",
+                    "上次被强杀会留下 .credentials.yaml.lock；启动时其实已自动清，这个按钮随时可用",
+                    v -> {
+                        String r = cleanKernelLocksNow();
+                        toast(r);
+                    }));
+        } catch (Throwable ignore) { }
+
+        // 内容变多了（终端/备份/历史/Key），套一层滚动：小屏和横屏都不会顶出屏幕
+        ScrollView sc = new ScrollView(this);
+        sc.addView(box);
+        holder[0] = new AlertDialog.Builder(this)
+                .setTitle("设置")
+                .setView(sc)
                 .setPositiveButton(ready ? "保存并重启 DSH" : "保存", (d, w) -> {
-                    String k = input.getText().toString().trim();
+                    // 洗一遍再存：手机上的 Key 几乎都是复制来的，夹着零宽空格是常态
+                    String k = ApiKey.sanitize(input.getText().toString());
                     DshService.setApiKey(this, k);
-                    appendReport("  [设置] API Key " + (k.isEmpty() ? "已清空" : "已更新") + "\n");
+                    appendReport("  [设置] API Key " + (k.isEmpty() ? "已清空" : "已更新（" + ApiKey.mask(k) + "）") + "\n");
+                    /*
+                     * 只写 App 这一份是不够的 —— 容器里那份（网页「设置 → 模型」写的）
+                     * 优先级更高，留着旧 Key 就永远 401。这里顺手统一成同一份。
+                     */
+                    if (!k.isEmpty()) {
+                        final String syncMsg = Credentials.syncFromAppKey(this, k);
+                        appendReport("  [设置] 容器凭据：" + syncMsg + "\n");
+                        toast(syncMsg);
+                    }
                     applyApiKeyAndMaybeRestart();
                 })
                 .setNeutralButton("复制日志", (d, w) -> copyLogToClipboard())
-                .setNegativeButton("取消", null)
-                .show();
+                .setNegativeButton("关闭", null)
+                .create();
+        holder[0].create();
+        /*
+         * 弹窗底色跟主题走（2026-11-25 用户截图：白色卡片贴在黑色对话框上）。
+         *
+         * 卡片颜色来自 Ui.CARD（跟随 DSH 主题），而 AlertDialog 自带的是系统深色底 ——
+         * 浅色主题下就成了"白卡片 + 黑底"的割裂感。这里把窗口底色改成 Ui.BG，两边一致。
+         */
+        try {
+            if (holder[0].getWindow() != null) {
+                holder[0].getWindow().setBackgroundDrawable(
+                        new android.graphics.drawable.ColorDrawable(Ui.BG));
+                holder[0].getWindow().setDimAmount(0.6f);
+            }
+        } catch (Throwable ignore) { }
+        holder[0].show();
+    }
+
+    /**
+     * 设置里那一行「Surface 注入」的文案与配色（开 = 绿、关 = 黄）。
+     *
+     * <p>写成独立方法是因为切换后要**原地重绘**：这一行没有 Switch 控件，
+     * 状态就写在文字与颜色里，重绘逻辑不能散两处。
+     */
+    private void paintSurfaceRow(TextView tv) {
+        boolean on = Surface.enabled(this);
+        tv.setTextColor(on ? Color.parseColor("#7BD88F") : Color.parseColor("#FFB020"));
+        tv.setText("🔌 Surface 注入：" + (on ? "已开启" : "已关闭") + "（点一下切换）\n"
+                + "· 把 App 的状态与最近动作投影给会话里的 AI ——\n"
+                + "  /sdcard/.dsh-phone/surface.md（人读）/ surface.json（插件读）；\n"
+                + "· 关掉之后插件不再注入，AI 就只看得到容器里的东西。");
+    }
+
+    /**
+     * 手动把历史对话备份到共享存储（设置里那个「备份」入口）。
+     *
+     * <p>为什么要暴露给用户手动点：自动备份只在"动手之前"发生，
+     * 而"我想先存一份再折腾"是完全正常的诉求。
+     */
+    private void backupSessionsToShared() {
+        toast("正在备份历史对话…");
+        new Thread(() -> {
+            String msg;
+            try {
+                SessionBackup.Result r = SessionBackup.run(this, "manual");
+                msg = "已备份 " + r.sessions + " 个会话 / " + r.archived + " 个归档（"
+                        + (r.bytes / 1024) + " KB）\n→ " + r.dir.getAbsolutePath();
+            } catch (Throwable t) {
+                msg = "备份失败：" + t;
+            }
+            final String m = msg;
+            runOnUiThread(() -> {
+                appendReport("  [备份] " + m.replace('\n', ' ') + "\n");
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle(m.startsWith("备份失败") ? "备份失败" : "已备份")
+                        .setMessage(m)
+                        .setPositiveButton("知道了", null)
+                        .show();
+            });
+        }, "backup-sessions").start();
+    }
+
+    /** 轻量 Toast（壳里到处都在用，抽一行免得每次都写全名）。 */
+    private void toast(String s) {
+        try {
+            android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_LONG).show();
+        } catch (Throwable ignore) { }
     }
 
     /** 把 report.txt 末尾若干行复制到剪贴板，方便用户直接发给开发者。 */
@@ -5419,13 +7332,18 @@ public class MainActivity extends Activity {
     }
 
     /** 统计会话目录数（只用于提示，失败时返回 -1 表示读不到）。 */
+    /**
+     * 会话数（真机验证口径修正，0.4.9.18）。
+     *
+     * <p>原来数的是 sessions 目录下的一级项，而真机结构是
+     * {@code sessions/<工作区分组>/<会话ID>/…} —— 数出来是"工作区个数"，
+     * 设置里显示 6 个、历史备份页显示 43 个，同一台手机两个数字对不上。
+     * 现在两处都用 {@link HistoryArchive#leafSessions}（按真实会话目录数）。
+     */
     private int countSessions() {
         try {
-            int n = 0;
-            File[] a = sessionsDir().listFiles();
-            if (a != null) n += a.length;
-            File[] b = sessionArchiveDir().listFiles();
-            if (b != null) n += b.length;
+            int n = HistoryArchive.leafSessions(sessionsDir());
+            n += HistoryArchive.leafSessions(sessionArchiveDir());
             return n;
         } catch (Throwable t) {
             return -1;
@@ -5509,6 +7427,183 @@ public class MainActivity extends Activity {
      *  · 即使停掉，旧 proot 的 tracee（node/dsh）会变成占着 3080 端口的孤儿进程。
      * 改为给前台服务置一个"重启标记"，由它自己的监督循环完成清理与重启。
      */
+    /**
+     * 初始化设置里的「安全启动」开关（2026-11-05 用户要求）。
+     *
+     * <p>它做的事就是「插件安全模式」那一套：
+     * 开 = {@link Env#enterSafeMode}（只留官方包 + 自带插件，其余从 profile 的 bundles
+     * 摘掉、包目录挪进 {@code node_modules/.dsh-disabled/}）；
+     * 关 = {@link Env#restoreDisabledBundles}（原样挪回、依赖声明写回）。
+     *
+     * <p>为什么放在**启动设置**里：插件把界面卡死时，用户能看到的往往只有这个对话框
+     * （主界面白屏），从这里一键进安全启动再重启，是最短的一条自救路径。
+     */
+    private void toggleSafeBoot() {
+        final boolean safe = Env.safeModeActive(this);
+        if (safe) {
+            /*
+             * 恢复也分两种（2026-11-09 用户报告问题 2）：
+             *   全部恢复 = 原来的做法；先恢复一半 = 二分排查，崩了会自动收回这半。
+             * 用户被"一次停 13 个、只能全恢复、全恢复又崩"坑过，所以把两步都摆在明面上。
+             */
+            int total = Env.disabledBundles(this).size();
+            new AlertDialog.Builder(this)
+                    .setTitle("关闭安全启动")
+                    .setMessage("现在有 " + total + " 个第三方插件处于停用状态。\n\n"
+                            + "· **全部恢复**：一次放回全部，快；但如果里面有问题插件，界面会再崩一次。\n"
+                            + "· **先恢复一半**：二分排查。这次启动成功就说明这半数干净；"
+                            + "如果又崩，下次进来自动把这半收回去，再试另一半。")
+                    .setPositiveButton("全部恢复", (d, w) -> {
+                        int n = Env.restoreDisabledBundles(this);
+                        appendReport("  [安全启动] 已恢复 " + n + " 个插件\n");
+                        toast("已关闭安全启动，恢复 " + n + " 个插件 —— 正在重启 DSH");
+                        applyApiKeyAndMaybeRestart();
+                    })
+                    .setNeutralButton("先恢复一半", (d, w) -> restoreHalfBundles())
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("开启安全启动？")
+                .setMessage("会把**所有第三方插件**停掉，只保留官方插件与 App 自带插件，然后重启 DSH。\n\n"
+                        + "· 插件文件只是被挪到 node_modules/.dsh-disabled/，**没有删除**；\n"
+                        + "· 想恢复：设置 → 安全启动（或「手机权限 → 插件安全模式」）一键恢复全部；\n"
+                        + "· 适合「装完插件就白屏 / 一直转圈」的时候。")
+                .setPositiveButton("开启并重启", (d, w) -> {
+                    int n = Env.enterSafeMode(this);
+                    appendReport("  [安全启动] 已停用 " + n + " 个第三方插件\n");
+                    toast(n == 0 ? "没有需要停用的第三方插件，直接重启"
+                                 : "已停用 " + n + " 个第三方插件 —— 正在重启 DSH");
+                    applyApiKeyAndMaybeRestart();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 手动清一次内核锁 + 轮转日志（设置页的按钮调它）。 */
+    private String cleanKernelLocksNow() {
+        try {
+            if (DshService.isAlive()) {
+                return "dsh 正在运行，先停止再清（正在用的锁不能删）";
+            }
+            File base = new File(getFilesDir(), "probe");
+            int locks = Env.cleanStaleLocks(base);
+            int logs = Env.rotateDshLogs(base);
+            appendReport("  [设置] 清理内核锁 " + locks + " 个、日志 " + logs + " 个\n");
+            if (locks == 0 && logs == 0) return "没有需要清理的锁或旧日志";
+            return "已清理 " + locks + " 个过期锁" + (logs > 0 ? "、" + logs + " 个旧日志" : "");
+        } catch (Throwable t) {
+            return "清理失败：" + t;
+        }
+    }
+
+    /**
+     * 内存自动重启的档位循环：关 → 800 → 1200 → 关。
+     *
+     * <p>为什么给档位而不是滑动条：手机上没人愿意调数值，三个选项足够，
+     * 而且"关掉"必须是可达状态 —— 用户报告里说得很明白：看不见、关不掉的自动重启
+     * 会让人以为 App 在偷偷搞事。
+     */
+    private void cycleMemLimit() {
+        int now = DshService.memLimitMb(this);
+        int next = now <= 0 ? 800 : (now < 1000 ? 1200 : 0);
+        DshService.setMemLimitMb(this, next);
+        appendReport("  [设置] 内存自动重启阈值 = " + (next <= 0 ? "关闭" : next + " MB") + "\n");
+        toast(next <= 0 ? "已关闭「内存超限自动重启」"
+                        : "dsh 占用超过 " + next + " MB 时自动重启一次（十几秒）");
+    }
+
+    /** 本应用是否已被系统豁免电池优化（免 Doze 掐后台）。 */
+    private boolean batteryOptIgnored() {
+        try {
+            android.os.PowerManager pm =
+                    (android.os.PowerManager) getSystemService(android.content.Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 把用户送到系统的「忽略电池优化」申请页；没有这个页面的 ROM 退回电池优化列表。 */
+    private void askIgnoreBattery() {
+        try {
+            android.content.Intent i = new android.content.Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            i.setData(android.net.Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+            appendReport("  [设置] 已打开电池优化申请页\n");
+        } catch (Throwable t) {
+            try {
+                startActivity(new android.content.Intent(
+                        android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Throwable t2) {
+                toast("这台手机没有这个设置页：去「设置 → 应用 → Tdsh → 电池」选「不受限制」");
+            }
+        }
+    }
+
+    /*
+     * ── 插件二分排查（2026-11-09 用户报告问题 2）──────────────────
+     *
+     * 报告现场的代价：一次停用 13 个插件，只能"一键全恢复"；
+     * 全恢复又崩 → 用户只能一个个手动加回来，每加一个重启一次。
+     * 这里的做法：先放回**一半**，下一次启动如果成功就算这一半干净；
+     * 如果又失败，进来自动把这一半收回去，并提示"换另一半再试"。
+     * 每次只动一半、失败自动回退 —— 最坏结果仍然是现在这个"全停用"的安全状态。
+     */
+    private static final String KEY_BISECT_NAMES = "bisect_names";
+
+    /** 取一批"先试着恢复"的插件（最多一半），并记下标记以便下次判断成败。 */
+    private void restoreHalfBundles() {
+        java.util.List<String> dis = Env.disabledBundles(this);
+        if (dis.isEmpty()) {
+            toast("没有处于停用状态的插件");
+            return;
+        }
+        int half = Math.max(1, (dis.size() + 1) / 2);
+        java.util.List<String> pick = new java.util.ArrayList<>(dis.subList(0, half));
+        int n = Env.restoreBundles(this, pick);
+        try {
+            org.json.JSONArray a = new org.json.JSONArray();
+            for (String s : pick) a.put(s);
+            getSharedPreferences(DshService.PREFS, MODE_PRIVATE).edit()
+                    .putString(KEY_BISECT_NAMES, a.toString()).apply();
+        } catch (Throwable ignore) { }
+        appendReport("  [二分排查] 先恢复 " + n + " 个：" + pick + "\n");
+        toast("已恢复 " + n + " 个插件，正在重启验证…");
+        applyApiKeyAndMaybeRestart();
+    }
+
+    /** 启动成功：这一半是干净的，清掉标记。 */
+    private void bisectOnBootOk() {
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences(DshService.PREFS, MODE_PRIVATE);
+            String s = sp.getString(KEY_BISECT_NAMES, null);
+            if (s == null || s.isEmpty()) return;
+            sp.edit().remove(KEY_BISECT_NAMES).apply();
+            int left = Env.disabledBundles(this).size();
+            appendReport("  [二分排查] ✅ 这一半没问题，还剩 " + left + " 个停用中\n");
+            toast(left > 0 ? "这一半插件没问题（还剩 " + left + " 个停用中，可再点一次继续）"
+                           : "插件已全部恢复");
+        } catch (Throwable ignore) { }
+    }
+
+    /** 启动失败：把刚才放回来的那一半收回去，别让它继续挡路。 */
+    private void bisectOnBootFail() {
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences(DshService.PREFS, MODE_PRIVATE);
+            String s = sp.getString(KEY_BISECT_NAMES, null);
+            if (s == null || s.isEmpty()) return;
+            sp.edit().remove(KEY_BISECT_NAMES).apply();
+            java.util.List<String> names = new java.util.ArrayList<>();
+            org.json.JSONArray a = new org.json.JSONArray(s);
+            for (int i = 0; i < a.length(); i++) names.add(a.optString(i));
+            int n = Env.disableBundles(this, names);
+            appendReport("  [二分排查] ❌ 这一半有问题 → 已自动停回 " + n + " 个：" + names + "\n");
+        } catch (Throwable ignore) { }
+    }
+
     private void applyApiKeyAndMaybeRestart() {
         boolean running = DshService.isAlive() || DshService.getUrl() != null;
         if (!running) {
@@ -5523,6 +7618,8 @@ public class MainActivity extends Activity {
         dshUrl = null;
         runOnUiThread(() -> {
             webView.setVisibility(View.GONE);
+            if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
+            if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
             output.setVisibility(View.VISIBLE);
             // 用 append 而不是 setText —— 否则会把已有的进度/日志全擦掉
             output.append("\n已保存设置，正在重启容器内的 DSH…\n");
@@ -5532,7 +7629,72 @@ public class MainActivity extends Activity {
         new Thread(() -> awaitUrl(oldUrl), "await-restart").start();
     }
 
+    /** 手动重启 DSH（由初始化界面「手动重启」/ 顶栏「重启」按钮触发）。 */
+    private void manualRestartDsh() {
+        final String oldUrl = dshUrl;
+        dshUrl = null;
+        webFailStreak = 0;
+        uiHandler.removeCallbacks(reloadRetry);
+        runOnUiThread(() -> {
+            if (webView != null) webView.setVisibility(View.GONE);
+            if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
+            if (output != null) {
+                if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
+            output.setVisibility(View.VISIBLE);
+                output.append("\n🔄 正在手动重启 DSH…\n");
+                if (outputScroll != null) outputScroll.post(() -> outputScroll.fullScroll(View.FOCUS_DOWN));
+            }
+            if (topBar != null) {
+                topBar.animate().cancel();
+                topBar.setVisibility(View.VISIBLE);
+                topBar.setAlpha(1f);
+            }
+            if (statusBar != null) statusBar.setText("Tdsh · 手动重启中…");
+        });
+        DshService.requestManualRestart(this);
+        new Thread(() -> awaitUrl(oldUrl), "await-manual-restart").start();
+    }
+
     /** 轮询前台服务解析出的 URL，就绪后交给 WebView。 */
+    /** 本进程内是否已经为"dsh 起不来"做过一次离线内核自救（防止无限重装）。 */
+    private static volatile boolean sKernelRecoveryTried;
+
+    /**
+     * dsh 起不来时，用 {@code /sdcard/.dsh-phone/kernel.tgz} 整棵重装内核自救一次。
+     *
+     * <h3>为什么需要它（2026-11-05 真机事故）</h3>
+     * 换内核版本后，{@code dsh --version} **照样能跑**（探针全绿），
+     * 但真正启动 web 时在 host preparation 阶段就崩了：
+     * <pre>
+     *   dsh: fatal uncaught exception: ... No usable native binding found for
+     *   node-addon-require-builtin-linux-arm64-gnu (auto)
+     * </pre>
+     * 这种"探针通过、服务起不来"的状态，{@link #alignKernelBeforeStart} 是看不见的，
+     * 于是界面只能干等 4 分钟然后叫用户重装 —— 实际上离线包里就有能跑的整棵内核。
+     *
+     * <p>全程不联网、不跑 npm（纯 Java 解压），装完让前台服务重启 dsh。
+     */
+    private boolean tryOfflineKernelRecovery(String why) {
+        if (sKernelRecoveryTried) return false;
+        if (!KernelUpgrade.hasOfflinePkg() || !KernelUpgrade.offlinePkgFresh()) {
+            liveProgress("  ⚠️ " + why + "，且没有与随包同版本的离线内核包"
+                    + "（/sdcard/.dsh-phone/kernel.tgz）\n");
+            return false;
+        }
+        sKernelRecoveryTried = true;
+        liveProgress("\n🔧 " + why + " → 用离线内核包整棵重装内核再试一次（不联网、不跑 npm）…\n");
+        String err = KernelUpgrade.installFromTgz(getApplicationContext(),
+                KernelUpgrade.offlinePkg(),
+                line -> liveProgress("    " + line + "\n"));
+        if (err != null) {
+            liveProgress("  ❌ 离线包重装失败：" + err + "\n");
+            return false;
+        }
+        liveProgress("  ✅ 内核已重装（" + KernelUpgrade.installedVersion(this) + "），正在重启 dsh…\n");
+        try { DshService.requestRestart(); } catch (Throwable ignore) { }
+        return true;
+    }
+
     private void awaitUrl() {
         awaitUrl(null);
     }
@@ -5543,7 +7705,9 @@ public class MainActivity extends Activity {
      */
     private void awaitUrl(String previousUrl) {
         long t0 = System.currentTimeMillis();
-        for (int i = 0; i < 240; i++) {
+        final String[] fatalWhy = {null};
+        // 200ms 轮询（总超时仍为 240 秒），dsh 一吐出 URL 立即响应，减少无谓空等
+        for (int i = 0; i < 1200; i++) {
             String u = DshService.getUrl();
             if (u != null && !u.equals(previousUrl)) {
                 dshUrl = u;
@@ -5551,34 +7715,32 @@ public class MainActivity extends Activity {
                 appendReport("  ✅ 服务就绪（前台服务）: " + u + "\n");
                 return;
             }
-            /*
-             * 20 秒还没看到前台服务被创建，就不用再等 4 分钟了 ——
-             * 这说明 startForegroundService 根本没生效（被系统拦截），
-             * 直接给出确切原因，比笼统的"超时"有用得多。
-             */
-            if (i == 20 && !DshService.isCreated()) {
+            if (i == 100 && !DshService.isCreated()) {
                 onProvisionFailed(new IllegalStateException(
                         "前台服务没有启动起来（系统可能拦截了后台服务）。\n"
                       + "   · 请到系统设置里允许本应用「自启动 / 后台运行」后点「重试」"));
                 return;
             }
-            /*
-             * ★ 每一圈都要上报进度（不能只在 i%5==4 时上报）。
-             *
-             * 踩过的坑：进度原来放在 `if (i % 5 == 4)` 里 —— 也就是**每 5 秒才更新一次**。
-             * 帧号由进度算出，于是画面每 5 秒才跳一格，中间几秒完全静止，用户看到的就是
-             * 「动画完全卡住了」（真机日志确认：帧号连续 3~4 秒不变）。
-             * 现在每圈（1 秒）都报，并且把总跨度按最坏等待时间（240 秒）来分配，
-             * 让它**平滑推进**而不是几步跳完。
-             */
-            splashProgress(0.35f + 0.64f * Math.min(1f, (i + 1) / 240f));
-            if (i % 5 == 4) {
+            if (i % 5 == 0) {
+                splashProgress(0.35f + 0.64f * Math.min(1f, (i + 5) / 1200f));
+            }
+            if (i % 25 == 24) {
                 final String st = DshService.getState();
                 final long el = System.currentTimeMillis() - t0;
                 runOnUiThread(() -> statusBar.setText(
                         "Tdsh · " + st + "（已 " + fmtDuration(el) + "）"));
+                String f = fatalKernelError(DshService.getRecentOutput());
+                if (f != null) { fatalWhy[0] = f; break; }
             }
-            try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+            try {
+                String woke = DshService.awaitUrlChange(previousUrl, 200L);
+                if (woke != null && !woke.equals(previousUrl)) {
+                    dshUrl = woke;
+                    onServerReady(woke);
+                    appendReport("  ✅ 服务就绪（前台服务）: " + woke + "\n");
+                    return;
+                }
+            } catch (InterruptedException e) { return; }
         }
         /*
          * 超时不能是死胡同。
@@ -5590,14 +7752,67 @@ public class MainActivity extends Activity {
          * 并且把 dsh 自己最后的输出一起带出来 —— 这才是真正能定位问题的信息
          * （端口占用 / 依赖缺失 / 启动异常都会体现在那里）。
          */
+        if (fatalWhy[0] != null) {
+            appendReport("\n  ❌ dsh 启动即报错：" + fatalWhy[0] + "\n");
+        }
+        /*
+         * 自救（2026-11-05）：先试离线内核包整棵重装，再等一轮。
+         * 这一步**不占用户操作** —— 换内核版本之后"探针通过但服务起不来"是常见坑，
+         * 以前只能让用户卸载重装，现在几秒钟自己就回来了。
+         */
+        if (tryOfflineKernelRecovery(fatalWhy[0] != null ? "dsh 启动即报错" : "等待 dsh web 超时")) {
+            appendReport("  · 内核已重装，重新等待 dsh…\n");
+            awaitUrl(previousUrl);
+            return;
+        }
         onProvisionFailed(new java.util.concurrent.TimeoutException(
-                "等待 dsh web 超时（4 分钟）\n"
+                (fatalWhy[0] != null ? "dsh 启动即报错：" + fatalWhy[0] + "\n" : "")
+              + "等待 dsh web 超时（4 分钟）\n"
               + "   · 服务状态: " + DshService.getState() + "\n"
               + "   · 端口: 127.0.0.1:" + Env.port() + "\n"
               + "   · dsh 最后输出:\n" + DshService.getRecentOutput()));
     }
 
+    /**
+     * 从 dsh 输出里认"内核级致命错误"（null = 没认出来）。
+     *
+     * <p>只认这几句，刻意不从宽 —— 认错一次就会白白重装一遍内核：
+     * 它们都是"内核树和当前 Node/运行环境不匹配"才会出现的话。
+     */
+    private static String fatalKernelError(String out) {
+        if (out == null || out.isEmpty()) return null;
+        String[] keys = {
+                "host preparation failed",
+                "No usable native binding found",
+                "Cannot find package '@deepseek-ai/dsh",
+                "ERR_MODULE_NOT_FOUND",
+        };
+        for (String k : keys) {
+            int i = out.indexOf(k);
+            if (i < 0) continue;
+            int a = out.lastIndexOf('\n', Math.max(0, i - 1));
+            int b = out.indexOf('\n', i);
+            String line = out.substring(a < 0 ? 0 : a + 1, b < 0 ? out.length() : b).trim();
+            return line.isEmpty() ? k : line;
+        }
+        return null;
+    }
+
     private void startDshService() {
+        // 用户手动停过 → 打开 App 也不要偷偷拉起来（2026-11-10 用户要求）
+        if (DshService.isUserStopped(this)) {
+            appendReport("  [启动] 用户已手动停止 DSH，跳过起服务\n");
+            runOnUiThread(() -> {
+                statusBar.setText("Tdsh · 已停止（手动）");
+                if (webView != null) webView.setVisibility(View.GONE);
+                if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
+                if (output != null) output.setVisibility(View.VISIBLE);
+                appendBanner("⏸ DSH 已按你的要求停止。要重新启动：设置 →「启动 DSH」。\n");
+            });
+            return;
+        }
+        bootServiceMs = bootEl();
+        DshService.markStartNeeded();
         Intent it = new Intent(this, DshService.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(it);
         else startService(it);
@@ -5606,6 +7821,21 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        /*
+         * 回到前台再要一次高刷：息屏/切后台时我们在 onPause 里降回了 60Hz
+         * （省电、控热），回来必须重新要，否则用户会发现"用一会儿变回 60 帧"。
+         */
+        HighFps.request(this, HighFps.WANT_Hz);
+        syncLowPowerToWeb();
+        /*
+         * 钩子巡检（0.4.9.20）：回到前台顺手看一眼"容器 ↔ 工作区 ↔ App"那几根线。
+         *
+         * 用户报"用着用着手机功能就没了，一键修复也救不回"——根因是 DSH 里的 agent
+         * 改坏了 profile / 插件 / AGENTS.md，而 App 只在启动那一刻检查，之后就再也不看。
+         * 这里补上"回到前台就看一眼"，Hooks 自己按 3 分钟节流，不会变成负担；
+         * 断了就地接回去，用户甚至不会察觉到发生过。
+         */
+        Hooks.ensureAsync(this, "回到前台巡检");
         /*
          * 前台服务发现"容器未安装完成"时会置位 sNeedsProvision。
          *
@@ -5642,6 +7872,21 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        /*
+         * 退到后台 = 用户看不见这个窗口了，常亮没有任何意义，必须立刻放掉
+         * （2026-11-05「息屏后亮不起来」修复的第二道闸）。
+         *
+         * 顺带把 WebView 自身的 keepScreenOn 也清一遍：视频/音频播放时
+         * WebView 会自己 setKeepScreenOn(true)，那是**视图级**标志，
+         * 不受窗口标志影响，遇到息屏同样会跟系统对着拉。
+         */
+        setKeepAwake(false);
+        try {
+            if (webView != null) webView.setKeepScreenOn(false);
+        } catch (Throwable ignore) { }
+        // 退回后台（以及弹出文件选择器/相册）时降回 60Hz：后台没必要为高刷耗电，
+        // 这也是 0.4.9「发热控制」的延续 —— 看不见的时候一帧都不该白画。
+        HighFps.request(this, 60f);
         // 退回后台（以及弹出文件选择器/相册）时停掉心跳：既省电，
         // 也避免"用户正在选文件时页面被自动重载"。
         stopHeartbeat();
@@ -5657,6 +7902,8 @@ public class MainActivity extends Activity {
         // 注意：这里**不能**杀 dsh 进程 —— 它属于前台服务。
         // 早先的版本在 onDestroy 里 destroy() 它，会导致一退出 App 容器就死。
         // 需要真正停止时用 stopService()。
+        setKeepAwake(false);
+        try { unregisterReceiver(screenOffReceiver); } catch (Throwable ignore) { }
         stopHeartbeat();
         super.onDestroy();
     }

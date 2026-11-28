@@ -24,14 +24,11 @@ public class ChangelogActivity extends Activity {
         // 否则会拿到上一个页面留下的颜色。
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
-        LinearLayout root = Ui.page(this, "更新日志", v -> finish());
-
         Changelog.Entry cur = Changelog.current();
-        TextView sub = Ui.status(this,
+        LinearLayout root = Ui.scaffold(this, "更新日志",
                 (cur == null ? "" : "当前版本 v" + cur.version + "（第 " + cur.code + " 版）· ")
-                + "同签名覆盖安装，不清容器、API Key 与白名单。",
-                Ui.SUB);
-        root.addView(sub);
+                + "同签名覆盖安装，不清容器、API Key 与白名单",
+                v -> finish());
 
         List<Changelog.Entry> all = Changelog.all();
         for (int i = 0; i < all.size(); i++) {

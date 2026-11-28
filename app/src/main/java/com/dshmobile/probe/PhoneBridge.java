@@ -39,6 +39,31 @@ public final class PhoneBridge {
     private static final String KEY_TOKEN = "token";
 
     private static volatile boolean sRunning = false;
+    /** 当前在监听的 socket —— 重启时要先关掉它，否则新线程 bind 会报端口占用。 */
+    private static volatile ServerSocket sServer;
+
+    /** 控制桥的 accept 循环还活着吗（给「修复连接」判断用）。 */
+    public static boolean isRunning() {
+        return sRunning;
+    }
+
+    /**
+     * 把控制桥**重启**一次（先停后起）。
+     *
+     * <p>为什么要这个：{@code sRunning} 只是个标志位 —— accept 循环因为端口被占、
+     * 或线程被系统回收而死掉时，标志位可能还停在 true，于是 {@link #start} 直接
+     * 返回、桥再也起不来。用户看到的就是"手机控制/工作区突然全失灵，
+     * 只能划掉 App 重开"。这里先把标志位按下去，再重新起一个。
+     */
+    public static synchronized void restart(final Context ctx) {
+        Log.w(TAG, "控制桥重启");
+        sRunning = false;
+        ServerSocket old = sServer;
+        sServer = null;
+        try { if (old != null) old.close(); } catch (Throwable ignore) { }
+        try { Thread.sleep(200); } catch (InterruptedException ignore) { }
+        start(ctx);
+    }
 
     /**
      * 单个请求最多等多久。
@@ -142,6 +167,7 @@ public final class PhoneBridge {
                 // backlog 从 16 提到 64：16 太小，几个卡住的请求就能把队列占满，
                 // 导致连"读状态"都连不上（出过一次，现象是整个手机控制失灵）
                 ss = new ServerSocket(PORT, 64, InetAddress.getByName("127.0.0.1"));
+                sServer = ss;
                 Log.i(TAG, "控制桥已启动 127.0.0.1:" + PORT);
                 while (sRunning) {
                     final Socket s = ss.accept();
@@ -171,6 +197,7 @@ public final class PhoneBridge {
                 sRunning = false;
             } finally {
                 try { if (ss != null) ss.close(); } catch (Throwable ignore) { }
+                if (sServer == ss) sServer = null;
             }
         }, "phone-bridge");
         t.setDaemon(true);
@@ -1252,6 +1279,11 @@ public final class PhoneBridge {
             return VScreen.bridge(ctx, p);
         }
 
+        // 手机感知（身体读数）即时查询：复用现有 token 鉴权，不新开端口
+        if ("/body/now".equals(path)) {
+            return PhoneBodySensor.snapshotJson(ctx) + "\n";
+        }
+
         /*
          * 实时进度悬浮条（灵动岛）开关：/hud?on=1 开 / on=0 关 / 无参查状态。
          * 它只读容器写出来的 hud.json，不含任何手机操作，所以**不套白名单**。
@@ -1534,6 +1566,30 @@ public final class PhoneBridge {
                       .append(v.id).append("  ").append(v.label).append('\n');
                 }
                 return sb.toString();
+            }
+            /*
+             * 视觉模块要的两个端点（2026-11-15 用户需求）。
+             *
+             * 容器里的"眼睛"脚本现在能拉虚拟屏的帧，但"拍一张真实世界的照片"只能
+             * 打开相机 App 点快门 —— 每一步都在抢前台。这里让 App 直接在后台拍：
+             *   GET /cam?facing=back|front[&max=2000]  → {"ok":true,"path":"..."}
+             *   GET /mic?seconds=8                     → {"ok":true,"path":"..."}
+             * 文件都落在 /sdcard/.dsh-phone/vision/，容器里同一个路径就能读。
+             */
+            case "/cam": {
+                String facing = p.getOrDefault("facing", "back");
+                int maxW = 0;
+                try {
+                    maxW = Integer.parseInt(p.getOrDefault("max", "0").trim());
+                } catch (Throwable ignore) { }
+                return CamMic.capture(ctx, facing, maxW) + "\n";
+            }
+            case "/mic": {
+                int sec = 8;
+                try {
+                    sec = Integer.parseInt(p.getOrDefault("seconds", "8").trim());
+                } catch (Throwable ignore) { }
+                return CamMic.recordMic(ctx, sec) + "\n";
             }
             case "/mictest": {
                 /*

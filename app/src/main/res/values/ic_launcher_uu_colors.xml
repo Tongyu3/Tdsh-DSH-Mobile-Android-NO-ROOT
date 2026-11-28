@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  用户投稿图标的自适应图标背景色（取自每张图的边缘平均色）。
+  由 tools/make-user-icons.ps1 生成，不要手改。
+-->
+<resources>
+    <color name="icon_bg_uu01">#EAEBED</color>
+    <color name="icon_bg_uu02">#2D518A</color>
+    <color name="icon_bg_uu03">#6B534A</color>
+    <color name="icon_bg_uu04">#FEFEFE</color>
+    <color name="icon_bg_uu05">#E8ECF3</color>
+    <color name="icon_bg_uu06">#A6B2D2</color>
+    <color name="icon_bg_uu07">#FFFEFC</color>
+    <color name="icon_bg_uu08">#A3A4B1</color>
+    <color name="icon_bg_uu09">#FEFEFE</color>
+    <color name="icon_bg_uu10">#D8DAE3</color>
+    <color name="icon_bg_uu11">#2C2C66</color>
+    <color name="icon_bg_uu12">#F4F5F8</color>
+    <color name="icon_bg_uu13">#D5DBE7</color>
+    <color name="icon_bg_uu14">#DCDFE4</color>
+    <color name="icon_bg_uu15">#0F0F10</color>
+    <color name="icon_bg_uu16">#090909</color>
+    <color name="icon_bg_uu17">#B78C54</color>
+    <color name="icon_bg_uu18">#FEFEFE</color>
+    <color name="icon_bg_uu19">#FDFDFD</color>
+    <color name="icon_bg_uu20">#FDFDFD</color>
+    <color name="icon_bg_uu21">#FDFDFD</color>
+    <color name="icon_bg_uu22">#FDFDFE</color>
+    <color name="icon_bg_uu23">#FDFDFD</color>
+    <color name="icon_bg_uu24">#FDFDFD</color>
+    <color name="icon_bg_uu25">#FEFEFE</color>
+    <color name="icon_bg_uu26">#FEFEFE</color>
+    <color name="icon_bg_uu27">#54616F</color>
+    <color name="icon_bg_uu28">#C6CDDD</color>
+    <color name="icon_bg_uu29">#5A88B8</color>
+    <color name="icon_bg_uu30">#050505</color>
+</resources>

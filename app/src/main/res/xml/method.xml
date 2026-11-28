@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  DSH 内置输入法的声明。
+
+  它的存在只为一件事：**把文字"用键盘的方式"送进目标输入框**。
+  微信会拦截 ACTION_SET_TEXT 和 `input text`，但拦不住输入法 ——
+  因为输入法本来就是系统认可的合法输入通道，微信分不出它和真键盘。
+
+  所以这个输入法**故意做得很简陋**：没有九宫格、没有候选词、没有联想。
+  它平时不该被用户选中；只有 agent 需要往微信这类应用里打字时，
+  App 才会临时把默认输入法切到它（靠 WRITE_SECURE_SETTINGS），用完再切回去。
+-->
+<input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="com.dshmobile.probe.MainActivity"
+    android:supportsSwitchingToNextInputMethod="true" />

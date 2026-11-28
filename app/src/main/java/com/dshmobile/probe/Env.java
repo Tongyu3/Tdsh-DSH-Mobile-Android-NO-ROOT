@@ -123,6 +123,12 @@ public final class Env {
         File f = new File(c.getFilesDir(), "probe");
         //noinspection ResultOfMethodCallIgnored
         f.mkdirs();
+        /*
+         * 老用户容器里只有旧 Node 目录：在这里（每进程一次、毫秒级）补一条
+         * opt/<新目录名> -> <旧目录名> 的相对符号链接，让全仓库 40 多处 Env.NODE_DIR 引用
+         * 在新 Node 迁完之前继续指到能跑的旧 Node（见 NodeMigrate）。
+         */
+        NodeMigrate.ensureCompat(f);
         return f;
     }
 
@@ -201,7 +207,8 @@ public final class Env {
             if (pid == myPid) continue;
             String cmd = readSmall(new File(e, "cmdline"));
             if (cmd == null) continue;
-            boolean isDsh = cmd.contains("/bin/dsh") && cmd.contains("--profile");
+            boolean isDsh = (cmd.contains("/bin/dsh") || cmd.contains("@deepseek-ai/dsh"))
+                    && cmd.contains("--profile");
             boolean isOurProot = cmd.contains("proot") && cmd.contains(rootfsPath);
             if (isDsh || isOurProot) {
                 try {
@@ -211,6 +218,79 @@ public final class Env {
             }
         }
         return killed;
+    }
+
+    /**
+     * 清掉容器里**过期的原子写锁**（2026-11-10 用户报告 GitHub #18）。
+     *
+     * <h3>现场</h3>
+     * <pre>
+     *   dsh: startup failed: 1 required plugin did not activate
+     *   Package: @deepseek-ai/dsh-client-connection
+     *   Error: atomic-write: timed out waiting for the writer lock
+     *          at /root/.dsh/.credentials.yaml.lock
+     * </pre>
+     * 上一次 dsh 被强杀（用户上滑清后台 / 系统省电清理）时，锁文件留在磁盘上
+     * 而持有它的进程已经没了 —— 这个锁**不会自己过期**，于是之后每次启动都卡在
+     * 同一个地方，重启手机也没用（锁在容器里，不随系统重启消失）。
+     *
+     * <p>策略：只在**没有 dsh 进程在跑**的时候清，并且只清超过 30 秒没被动过的
+     * （正在写的锁 mtime 是新的，不会被误删）。
+     *
+     * @return 清掉了几个
+     */
+    public static int cleanStaleLocks(File base) {
+        int n = 0;
+        try {
+            File dshDir = new File(base, "rootfs/root/.dsh");
+            File[] list = dshDir.listFiles();
+            if (list == null) return 0;
+            long now = System.currentTimeMillis();
+            for (File f : list) {
+                if (!f.isFile() || !f.getName().endsWith(".lock")) continue;
+                if (now - f.lastModified() < 30_000L) continue;   // 可能是真的在用
+                if (f.delete()) n++;
+            }
+            if (n > 0) android.util.Log.i("DSH_ENV", "清掉过期内核锁 " + n + " 个");
+        } catch (Throwable t) {
+            android.util.Log.w("DSH_ENV", "清锁失败", t);
+        }
+        return n;
+    }
+
+    /**
+     * 启动日志轮转：{@code /root/.dsh/logs} 只留最近 50 个、总量 20 MB。
+     *
+     * <p>用户报告（2026-11-10）：1041 个文件 / 74 MB，全部堆在容器里，
+     * 既占空间（proot 下每一次读写都贵），也让内核每次启动都要扫目录。
+     * 启动前做一次，纯 Java，毫秒级。
+     *
+     * @return 删掉了几个
+     */
+    public static int rotateDshLogs(File base) {
+        int n = 0;
+        try {
+            File dir = new File(base, "rootfs/root/.dsh/logs");
+            File[] list = dir.listFiles();
+            if (list == null || list.length <= 50) return 0;
+            java.util.Arrays.sort(list, new java.util.Comparator<File>() {
+                public int compare(File a, File b) {
+                    return Long.compare(b.lastModified(), a.lastModified());   // 新的在前
+                }
+            });
+            long total = 0;
+            for (int i = 0; i < list.length; i++) {
+                File f = list[i];
+                if (!f.isFile()) continue;
+                total += f.length();
+                if (i < 50 && total < 20L * 1024 * 1024) continue;
+                if (f.delete()) n++;
+            }
+            if (n > 0) android.util.Log.i("DSH_ENV", "轮转启动日志，删掉 " + n + " 个");
+        } catch (Throwable t) {
+            android.util.Log.w("DSH_ENV", "日志轮转失败", t);
+        }
+        return n;
     }
 
     private static String readSmall(File f) {
@@ -241,17 +321,33 @@ public final class Env {
         //noinspection ResultOfMethodCallIgnored
         libexec.mkdirs();
 
-        installAsset(c, "proot", new File(base, "proot"));
+        File prootBin = new File(base, "proot");
+        File loaderBin = new File(libexec, "loader");
+        File stamp = new File(base, "proot.stamp");
+        String wantStamp = "v1";
+        try {
+            wantStamp = String.valueOf(c.getPackageManager()
+                    .getPackageInfo(c.getPackageName(), 0).versionCode);
+        } catch (Throwable ignore) { }
+        if (prootBin.isFile() && prootBin.length() > 0
+                && loaderBin.isFile() && loaderBin.length() > 0
+                && new File(libDir, "libtalloc.so.2").isFile()
+                && wantStamp.equals(readFileText(stamp).trim())) {
+            return libDir.getAbsolutePath();
+        }
+
+        installAsset(c, "proot", prootBin);
         String[] libs = c.getAssets().list("libs");
         if (libs != null) {
             for (String n : libs) installAsset(c, "libs/" + n, new File(libDir, n));
         }
-        installAsset(c, "loader", new File(libexec, "loader"));
+        installAsset(c, "loader", loaderBin);
         try {
             installAsset(c, "loader32", new File(libexec, "loader32"));
         } catch (Throwable ignore) {
             /* 32 位 loader 可选 */
         }
+        try { writeText(stamp, wantStamp); } catch (Throwable ignore) { }
         return libDir.getAbsolutePath();
     }
 
@@ -294,12 +390,50 @@ public final class Env {
     }
 
     /** 同上，外加自定义提供方（中转站）的环境变量（见 containerCommand 的说明）。 */
+    /** 按机器内存计算 V8 old-space 上限（MB），防止 Node 堆无限膨胀顶满 ZRAM swap 导致卡顿。 */
+    private static int recommendedNodeHeapMb() {
+        try {
+            long totalKb = 0;
+            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(
+                            new java.io.FileInputStream("/proc/meminfo"), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith("MemTotal:")) {
+                        String[] p = line.trim().split("\\s+");
+                        totalKb = Long.parseLong(p[1]);
+                        break;
+                    }
+                }
+            }
+            if (totalKb <= 0) return 768;
+            long mb = (totalKb / 1024L) * 18L / 100L;
+            if (mb < 512) mb = 512;
+            if (mb > 1536) mb = 1536;
+            return (int) mb;
+        } catch (Throwable t) {
+            return 768;
+        }
+    }
+
     public static String[] dshWebCommand(File base, String apiKey, String phoneTokenDir,
                                         java.util.List<String> extraEnv) {
         java.util.List<String> extra = new java.util.ArrayList<>();
         extra.add("--no-open");
         extra.add("--port"); extra.add(String.valueOf(sPort));
-        return dshCommand(base, apiKey, phoneTokenDir, extra, extraEnv);
+        /*
+         * 非密钥运行时优化参数直接进 env -i（不走 .env-launch + /usr/bin/bash -c 包装），
+         * 同时跳过 --max-semi-space-size=32（实测该参数会拖慢 V8 冷启动约 10 秒）：
+         *   · --max-old-space-size 按内存动态封顶，防止 Node 堆无限膨胀顶满 ZRAM swap；
+         *   · --dns-result-order=ipv4first 消除国内网络 IPv6 DNS 回退等待；
+         *   · UV_THREADPOOL_SIZE=4 降低 proot ptrace 多线程竞争与发热。
+         */
+        java.util.List<String> runtimeEnv = new java.util.ArrayList<>();
+        runtimeEnv.add("NODE_OPTIONS=--max-old-space-size=" + recommendedNodeHeapMb()
+                + " --dns-result-order=ipv4first");
+        runtimeEnv.add("UV_THREADPOOL_SIZE=4");
+        runtimeEnv.add("NO_UPDATE_NOTIFIER=1");
+        return dshCommand(base, apiKey, phoneTokenDir, extra, extraEnv, runtimeEnv);
     }
 
     /**
@@ -335,11 +469,31 @@ public final class Env {
     public static String[] dshCommand(File base, String apiKey, String phoneTokenDir,
                                       java.util.List<String> extra,
                                       java.util.List<String> extraEnv) {
+        return dshCommand(base, apiKey, phoneTokenDir, extra, extraEnv, null);
+    }
+
+    /**
+     * 启动 DSH 主入口：若容器内 lib/bin.js 存在，直接由 node 启动，
+     * 省去 /bin/dsh shebang → /usr/bin/env → node 的两次 proot execve 跳转。
+     */
+    public static String[] dshCommand(File base, String apiKey, String phoneTokenDir,
+                                      java.util.List<String> extra,
+                                      java.util.List<String> extraEnv,
+                                      java.util.List<String> publicEnv) {
+        String binJsGuest = "/opt/" + NODE_DIR + "/lib/node_modules/@deepseek-ai/dsh/lib/bin.js";
+        File binJsHost = new File(base, "rootfs" + binJsGuest);
+        File nodeHost = new File(base, "rootfs/opt/" + NODE_DIR + "/bin/node");
         java.util.List<String> args = new java.util.ArrayList<>();
+        String exe;
+        if (binJsHost.isFile() && nodeHost.exists()) {
+            exe = "/opt/" + NODE_DIR + "/bin/node";
+            args.add(binJsGuest);
+        } else {
+            exe = "/opt/" + NODE_DIR + "/bin/dsh";
+        }
         args.add("--profile"); args.add("web");
         args.addAll(extra);
-        return containerCommand(base, apiKey, phoneTokenDir,
-                "/opt/" + NODE_DIR + "/bin/dsh", args, extraEnv);
+        return containerCommand(base, apiKey, phoneTokenDir, exe, args, extraEnv, publicEnv);
     }
 
     /**
@@ -372,6 +526,13 @@ public final class Env {
     public static String[] containerCommand(File base, String apiKey, String phoneTokenDir,
                                             String exe, java.util.List<String> args,
                                             java.util.List<String> extraEnv) {
+        return containerCommand(base, apiKey, phoneTokenDir, exe, args, extraEnv, null);
+    }
+
+    public static String[] containerCommand(File base, String apiKey, String phoneTokenDir,
+                                            String exe, java.util.List<String> args,
+                                            java.util.List<String> extraEnv,
+                                            java.util.List<String> publicEnv) {
         String nodePath = "/opt/" + NODE_DIR + "/bin";
         java.util.ArrayList<String> a = new java.util.ArrayList<>();
         a.add(new File(base, "proot").getAbsolutePath());
@@ -416,6 +577,30 @@ public final class Env {
         a.add("LANG=C.UTF-8");
         a.add("TERM=xterm-256color");
         /*
+         * Node 22 的模块编译缓存（0.4.9.19 起）。
+         *
+         * 实测冷启动：proot 0.65s → 拉起 dsh 0.7s → dsh 就绪 14.7s，
+         * 那 14 秒几乎全在容器里解析/编译几十 MB 插件 JS，proot 的 ptrace 翻译
+         * 又把它放大一截。NODE_COMPILE_CACHE 把 V8 编译结果落盘复用，
+         * 同一份 A/B 测到 14.7s → 13.4s（Node 22.1+ 支持，低版本静默忽略）。
+         */
+        // 确保 V8 编译缓存目录已就绪（避免 Node 首次写缓存目录失败或反复建目录）
+        try {
+            File cacheDir = new File(base, "rootfs/root/.dsh/.node-compile-cache");
+            if (!cacheDir.isDirectory()) {
+                //noinspection ResultOfMethodCallIgnored
+                cacheDir.mkdirs();
+                try { Os.chmod(cacheDir.getAbsolutePath(), 0755); } catch (Throwable ignore) { }
+            }
+        } catch (Throwable ignore) { }
+        a.add("NODE_COMPILE_CACHE=/root/.dsh/.node-compile-cache");
+        if (publicEnv != null) {
+            for (String kv : publicEnv) {
+                if (kv == null || kv.trim().isEmpty()) continue;
+                a.add(kv.trim());
+            }
+        }
+        /*
          * ★ 必须用 danger-full-access：
          *   DSH 的 bash 工具默认（workspace-write）要求宿主机有可用的沙箱后端
          *   （bubblewrap 或 Landlock）。容器里两者都没有 —— Ubuntu base 不含
@@ -433,19 +618,98 @@ public final class Env {
          *   与其他应用私有数据）。
          */
         a.add("DSH_PERMISSION_MODE=danger-full-access");
+        /*
+         * ★ 密钥不进 argv（2026-11-09 用户报告 P0-1）。
+         *
+         * 原来把 DEEPSEEK_API_KEY=sk-... 直接写成 `env -i` 的参数 —— 于是容器里
+         * 随便 `ps -eo args` 就能看到明文 key，报告里贴出的启动命令行就是证据。
+         * 现在先把这些 KEY=VALUE 写进 App 私有目录里的 /root/.dsh/.env-launch
+         * （只在 rootfs 内，别的应用读不到），再让容器自己 source：
+         *   bash -lc '. /root/.dsh/.env-launch; exec "$0" "$@"' <exe> <args...>
+         * argv 里只剩这个文件名，没有密钥。
+         *
+         * 写文件失败时**退回老写法**：宁可这一版仍暴露在 argv 里，也不能让容器起不来。
+         */
+        java.util.List<String> envPairs = new java.util.ArrayList<>();
         if (apiKey != null && !apiKey.trim().isEmpty()) {
-            a.add("DEEPSEEK_API_KEY=" + apiKey.trim());
+            envPairs.add("DEEPSEEK_API_KEY=" + apiKey.trim());
         }
-        // 中转站的密钥（见上面那段说明）：同样作为环境变量进容器，不写进任何文件
+        // 中转站的密钥（见上面那段说明）：同样走这个文件
         if (extraEnv != null) {
             for (String kv : extraEnv) {
                 if (kv == null || kv.trim().isEmpty()) continue;
-                a.add(kv.trim());
+                envPairs.add(kv.trim());
             }
         }
-        a.add(exe);
-        a.addAll(args);
+        boolean wrapped = !envPairs.isEmpty() && writeLaunchEnv(base, envPairs);
+        if (wrapped) {
+            a.add("/usr/bin/bash");
+            a.add("-c");
+            a.add(". " + LAUNCH_ENV_GUEST + " 2>/dev/null; exec \"$0\" \"$@\"");
+            a.add(exe);
+            a.addAll(args);
+        } else {
+            for (String kv : envPairs) a.add(kv);
+            a.add(exe);
+            a.addAll(args);
+        }
         return a.toArray(new String[0]);
+    }
+
+    /** 容器里那份"密钥环境文件"的路径（rootfs 内路径，宿主机同样能直接写）。 */
+    public static final String LAUNCH_ENV_GUEST = "/root/.dsh/.env-launch";
+
+    /**
+     * 把 KEY=VALUE 写进容器可见的文件 —— 让密钥离开命令行。
+     *
+     * @return false = 没写成（调用方退回 argv 注入）
+     */
+    static boolean writeLaunchEnv(File base, java.util.List<String> pairs) {
+        try {
+            File f = new File(base, "rootfs" + LAUNCH_ENV_GUEST);
+            File dir = f.getParentFile();
+            if (dir != null && !dir.isDirectory()) dir.mkdirs();
+            StringBuilder sb = new StringBuilder();
+            for (String kv : pairs) {
+                int e = kv.indexOf('=');
+                if (e <= 0) continue;
+                String name = kv.substring(0, e).trim();
+                String val = kv.substring(e + 1);
+                if (!name.matches("[A-Za-z_][A-Za-z0-9_]*")) continue;
+                sb.append("export ").append(name).append('=')
+                  .append('\'').append(val.replace("'", "'\\''")).append('\'').append('\n');
+            }
+            if (sb.length() == 0) return false;
+            /*
+             * 先写 .tmp 再 rename：同一个文件会被多条容器命令并发覆盖写，
+             * 直接覆盖可能被正在启动的容器读到半截（少一行 export → 没 key → 401）。
+             * rename 在同一个目录里是原子的。
+             */
+            File tmp = new File(f.getAbsolutePath() + ".tmp");
+            java.io.FileOutputStream os = new java.io.FileOutputStream(tmp, false);
+            try {
+                os.write(sb.toString().getBytes("UTF-8"));
+                os.flush();
+            } finally {
+                os.close();
+            }
+            if (!tmp.renameTo(f)) {
+                // 极少数文件系统不允许覆盖式 rename：退回直接写
+                java.io.FileOutputStream os2 = new java.io.FileOutputStream(f, false);
+                try {
+                    os2.write(sb.toString().getBytes("UTF-8"));
+                } finally {
+                    os2.close();
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            try { android.system.Os.chmod(f.getAbsolutePath(), 0600); } catch (Throwable ignore) { }
+            return true;
+        } catch (Throwable t) {
+            android.util.Log.w("DSH_ENV", "写密钥环境文件失败，退回 argv 注入", t);
+            return false;
+        }
     }
 
     /**
@@ -489,7 +753,7 @@ public final class Env {
             java.util.List<String> args = new java.util.ArrayList<>();
             args.add("-lc");
             args.add(script);
-            String[] cmd = containerCommandDetached(base, apiKey, tokenDir, "/bin/bash", args);
+            String[] cmd = containerCommandDetached(base, apiKey, tokenDir, "/usr/bin/bash", args);
             ProcessBuilder pb = buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
             final Process p = pb.start();
             final StringBuilder sb = new StringBuilder();
@@ -548,6 +812,114 @@ public final class Env {
     /** 我们写的那份 AGENTS.md 的固定标题，用来识别"这是我们写的"。 */
     private static final String AGENTS_MARKER = "这是手机上的工作区";
 
+    /** 追加到别人 AGENTS.md 里的那一段的起止标记（块内就是下面 asset 的全文）。 */
+    public static final String AGENTS_BLOCK_BEGIN = "<!-- tdsh:begin -->";
+    public static final String AGENTS_BLOCK_END = "<!-- tdsh:end -->";
+
+    /** 工作区里那份 AGENTS.md 的宿主路径。 */
+    public static File workspaceAgents() {
+        return new File(SDCARD_HOST + "/" + TEST_DIR_NAME, "AGENTS.md");
+    }
+
+    /** 容器里那份全局 AGENTS.md（$DSH_HOME/AGENTS.md）的宿主路径。 */
+    public static File globalAgents(File base) {
+        return new File(base, "rootfs/root/.dsh/AGENTS.md");
+    }
+
+    /**
+     * 写工作区的 AGENTS.md —— **这块是"容器 ↔ 工作区"最重要的钩子之一**。
+     *
+     * <h3>0.4.9.20 改成四种情况（旧版只有"覆盖 / 不碰"两种）</h3>
+     * <ol>
+     *   <li>文件不存在 / 空的 → 直接写整份；</li>
+     *   <li>含我们的块标记 → **只替换块内内容**，块外面（用户自己写的）一个字不动；</li>
+     *   <li>整份都是我们写的（含固定标题） → 覆盖成最新版；</li>
+     *   <li>用户自己写的、且没有我们的块 → 在末尾**追加**我们的块，正文不动。</li>
+     * </ol>
+     *
+     * <p>为什么第 4 条必须存在：DSH 里的 agent 有 danger-full-access，
+     * 它写文件时会**整份覆盖** AGENTS.md（真机上就这么丢过"手机操作说明书"），
+     * 之后 agent 再也不知道有 phone 这套工具 —— 而且没有任何报错。
+     * 光"不覆盖用户文件"救不了这种情况，必须能把我们那段重新长回去。
+     */
+    public static void writeWorkspaceAgents(Context c) {
+        String asset = assetText(c, "AGENTS.md");
+        if (asset == null || asset.trim().isEmpty()) return;
+        File f = workspaceAgents();
+        try {
+            String cur = f.exists() ? readText(f) : null;
+            if (cur == null || cur.trim().isEmpty()) {
+                writeText(f, asset);
+                return;
+            }
+            int a = cur.indexOf(AGENTS_BLOCK_BEGIN);
+            int b = cur.indexOf(AGENTS_BLOCK_END);
+            if (a >= 0 && b > a) {
+                String next = cur.substring(0, a) + agentBlock(asset)
+                        + cur.substring(b + AGENTS_BLOCK_END.length());
+                if (!next.equals(cur)) writeText(f, next);
+                return;
+            }
+            if (cur.contains(AGENTS_MARKER)) {
+                if (!cur.equals(asset)) writeText(f, asset);
+                return;
+            }
+            writeText(f, cur + "\n\n" + agentBlock(asset) + "\n");
+        } catch (Throwable t) {
+            android.util.Log.w("DSH_ENV", "写工作区 AGENTS.md 失败", t);
+        }
+    }
+
+    /** 把说明书包成一段可替换的块。 */
+    public static String agentBlock(String asset) {
+        return AGENTS_BLOCK_BEGIN + "\n" + asset.trim() + "\n" + AGENTS_BLOCK_END;
+    }
+
+    /** 工作区/全局 AGENTS.md 里"我们的那段"还在不在（Hooks 体检用，只读）。 */
+    public static boolean hasAgentsHook(File f, boolean requireMarker) {
+        try {
+            if (!f.isFile() || f.length() == 0) return false;
+            String s = readText(f);
+            if (s.contains(AGENTS_BLOCK_BEGIN) && s.contains(AGENTS_BLOCK_END)) return true;
+            return requireMarker && s.contains(AGENTS_MARKER);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 把 assets 里的文本读成字符串（读不到返回 null）。 */
+    public static String assetText(Context c, String name) {
+        try (InputStream in = c.getAssets().open(name)) {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return new String(bos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 整份写一个文本文件（自动建父目录）。 */
+    public static void writeText(File f, String s) throws Exception {
+        File p = f.getParentFile();
+        if (p != null) //noinspection ResultOfMethodCallIgnored
+            p.mkdirs();
+        try (OutputStream os = new FileOutputStream(f)) {
+            os.write(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+    }
+
+    /** 读一个小文本文件（读不到返回空串）。 */
+    public static String readFileText(File f) {
+        try {
+            return readText(f);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+
     /** 我们自带的 DSH 插件（tgz 打进 assets，首次启动自动装进 profile）。 */
     public static final String PHONE_PLUGIN_NAME = "dsh-phone";
     /*
@@ -578,7 +950,7 @@ public final class Env {
      * <p>解决的是"模型以为自己在服务器上"这类反复出现的错（用 systemctl、
      * 以为有 GUI、以为 apt 能拿到真 root、不知道 phone_* 工具存在）。
      */
-    public static final String ANDROID_ENV_TGZ = "dsh-android-env-1.0.0.tgz";
+    public static final String ANDROID_ENV_TGZ = "dsh-android-env-1.0.2.tgz";
     public static final String ANDROID_ENV_NAME = "dsh-android-env";
 
     /**
@@ -599,6 +971,21 @@ public final class Env {
     public static final String TTS_TGZ = "dsh-tts-1.1.0.tgz";
     public static final String TTS_NAME = "dsh-tts";
     /**
+     * 手机界面适配插件（2026-11-26）：把 App 的手机补丁 tools/patch.js 做成 DSH 客户端插件。
+     *
+     * <p>为什么值得单独一个包：界面问题以后**改插件就能修**，不用重装 39 MB 的 APK，
+     * 也不用跟着内核/Node 一起升级。DSH 的客户端模块系统按启动图加载它
+     * （{@code dsh.client} 声明 + {@code ./client} 入口），属官方机制。
+     *
+     * <p>包内容由 {@code plugin\build-tgz.ps1} 从 {@code tools/patch.js} 生成 ——
+     * 不要手改 {@code plugin\dsh-mobile-ui\lib\client.js}。
+     *
+     * <p>兜底：插件没装/没加载时，App 仍会在 onPageFinished 里注入同一份补丁；
+     * 两条路以 {@code window.__dshMobileUiActive} 互斥，不会重复注册监听器。
+     */
+    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.2.tgz";
+    public static final String MOBILE_UI_NAME = "dsh-mobile-ui";
+    /**
      * 随 APK 内置的插件：{tarball 名, 包名}。
      * 加新插件只要在这里追加一行 + 跑 plugin\build-tgz.ps1。
      */
@@ -610,6 +997,7 @@ public final class Env {
             { ANDROID_ENV_TGZ, ANDROID_ENV_NAME },
             { THINKING_TGZ, THINKING_NAME },
             { TTS_TGZ, TTS_NAME },
+            { MOBILE_UI_TGZ, MOBILE_UI_NAME },
     };
 
     /**
@@ -636,131 +1024,374 @@ public final class Env {
         if (!pkgJson.exists()) {
             return "profile 还没建好，本次跳过（下次启动再装）";
         }
+
         /*
-         * ── 快速跳过（2026-10-21，用户报"插件装多了启动特别慢"）──
+         * ── 判定方式换成**逐项 JSON 校验**（0.4.9.20）──────────────────
          *
-         * 判据改成**三样同时成立**才跳过：本版已装过 + 目录都在 + package.json 里
-         * 那几条 file: 依赖也都在。这样既不会重复解包（几十个文件写盘），
-         * 也不会因为 DSH 自己把 package.json 改写掉而误判成"已装好"。
+         * 旧实现用 {@code pkgText.contains("<tgz 文件名>")} 判断"装过了"。
+         * 问题是那个文件名**同时**出现在 {@code dependencies}（{@code file:./x.tgz}）里：
+         * 只要 DSH 把 {@code dsh.profile.bundles} 里那一行删掉（它自己重写
+         * package.json 时真的会这么干），App 依然认为"已安装" → 跳过 →
+         * 插件从此不加载。用户看到的是"手机功能突然全没了，重装 App 才好"。
          *
-         * 为什么值得单独做：`readText(pkgJson)` 原来在循环里被调了 6 次，
-         * 而且**每次启动**都会跑一遍；插件一多，光这一项就是几百毫秒的启动时间。
+         * 现在三件事分开验：① 目录在不在（package.json / main / patch 文件齐全）；
+         * ② bundles 里有没有它；③ dependencies 里有没有它。缺哪个补哪个，
+         * 三件都齐才跳过。代价是每次启动多读 7 个小 JSON（实测 &lt; 20ms），
+         * 换来的是**钩子坏了能自己长回来**。
          */
-        String pkgText = null;
+        org.json.JSONObject o;
         try {
-            pkgText = readText(pkgJson);
-            int vc = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
-            boolean markerOk = c.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE)
-                    .getInt(KEY_BUNDLED_PLUGIN_VC, -1) == vc;
-            if (markerOk && pkgText != null) {
-                boolean all = true;
-                for (String[] spec : BUNDLED_PLUGINS) {
-                    if (!pkgText.contains(spec[0])
-                            || !new File(profileDir, "node_modules/" + spec[1]).isDirectory()) {
-                        all = false;
-                        break;
-                    }
-                }
-                if (all) return "自带插件已装（第 " + vc + " 版），本次跳过";
-            }
-        } catch (Throwable ignore) { }
+            o = new org.json.JSONObject(readText(pkgJson));
+        } catch (Throwable t) {
+            return "profile 的 package.json 已损坏（" + t.getClass().getSimpleName()
+                    + "）—— 在「容器终端 → 一键修复」里可以修";
+        }
 
-        StringBuilder log = new StringBuilder("自带插件：");
-        for (String[] spec : BUNDLED_PLUGINS) {
-            String tgzName = spec[0], pkgName = spec[1];
-            try {
-                if (readText(pkgJson).contains(tgzName)) {
-                    log.append(pkgName).append(" 已是最新；");
-                    continue;
-                }
-
-                // ① 解包到 node_modules/<包名>
-                File destDir = new File(profileDir, "node_modules/" + pkgName);
-                deleteRecursively(destDir);
-                if (!destDir.mkdirs()) { log.append(pkgName).append(" 建不了目录；"); continue; }
-
-                String destPath = destDir.getCanonicalPath();
-                int files = 0;
-                try (InputStream raw = c.getAssets().open(tgzName);
-                     java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(raw, 1 << 16);
-                     org.apache.commons.compress.archivers.tar.TarArchiveInputStream tin =
-                             new org.apache.commons.compress.archivers.tar.TarArchiveInputStream(gz)) {
-                    org.apache.commons.compress.archivers.tar.TarArchiveEntry e;
-                    byte[] buf = new byte[1 << 16];
-                    while ((e = tin.getNextEntry()) != null) {
-                        String name = e.getName();
-                        if (!name.startsWith("package/")) continue;      // npm tarball 的外层目录
-                        String rel = name.substring("package/".length());
-                        if (rel.isEmpty()) continue;
-                        File out = new File(destDir, rel);
-                        if (!out.getCanonicalPath().startsWith(destPath)) continue;   // 防目录穿越
-                        if (e.isDirectory()) {
-                            //noinspection ResultOfMethodCallIgnored
-                            out.mkdirs();
-                        } else {
-                            File parent = out.getParentFile();
-                            if (parent != null) //noinspection ResultOfMethodCallIgnored
-                                parent.mkdirs();
-                            try (OutputStream os = new FileOutputStream(out)) {
-                                int n;
-                                while ((n = tin.read(buf)) > 0) os.write(buf, 0, n);
-                            }
-                            files++;
-                        }
-                    }
-                }
-
-                // ② 把 tgz 也留一份在 profile 目录（dependencies 里的 file: 指向它）
-                File tgzCopy = new File(profileDir, tgzName);
-                try (InputStream in = c.getAssets().open(tgzName);
-                     OutputStream os = new FileOutputStream(tgzCopy)) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-                }
-
-                // ③ 写进 profile 的 package.json：bundles 才是真正决定"加载谁"的地方
-                org.json.JSONObject o = new org.json.JSONObject(readText(pkgJson));
-                org.json.JSONObject deps = o.optJSONObject("dependencies");
-                if (deps == null) { deps = new org.json.JSONObject(); o.put("dependencies", deps); }
-                deps.put(pkgName, "file:./" + tgzName);
-
-                org.json.JSONObject dsh = o.optJSONObject("dsh");
-                if (dsh == null) { dsh = new org.json.JSONObject(); o.put("dsh", dsh); }
-                org.json.JSONObject profile = dsh.optJSONObject("profile");
-                if (profile == null) { profile = new org.json.JSONObject(); dsh.put("profile", profile); }
-                org.json.JSONArray bundles = profile.optJSONArray("bundles");
-                if (bundles == null) { bundles = new org.json.JSONArray(); profile.put("bundles", bundles); }
-                boolean has = false;
-                for (int i = 0; i < bundles.length(); i++) {
-                    if (pkgName.equals(bundles.optString(i))) { has = true; break; }
-                }
-                if (!has) bundles.put(pkgName);
-
-                try (OutputStream os = new FileOutputStream(pkgJson)) {
-                    os.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
-                }
-                log.append(pkgName).append(" 已装入（").append(files).append(" 个文件）；");
-            } catch (Throwable t) {
-                log.append(pkgName).append(" 失败: ").append(t).append("；");
+        StringBuilder bad = new StringBuilder();
+        int okCount = 0, extracted = 0, registered = 0, failed = 0;
+        /*
+         * 用户自己「停用」过的插件不往回装 —— 这是 App 的插件管理里有按钮的功能，
+         * 自愈不该把它踩掉。停用名单存在 App 的 prefs 里（不写进 DSH 的配置）。
+         *
+         * ⚠️ 特例（2026-11-27 修复 dsh-mobile-ui 1.0.0 坏包遗留）：
+         * 1.0.0 因缺少 __ModuleLoader__ 包装崩溃后，许多机器的安全模式把 dsh-mobile-ui
+         * 挪进了 .dsh-disabled 并写入停用名单，但 dependencies 仍指着 dsh-mobile-ui-1.0.0.tgz，
+         * 导致升级新版后一直跳过解包、DSH 插件页永久显示「异常 / 包不可用」。
+         * 当新随包版本已更新且发现旧停用记录或旧 tgz 引用时，自动解除停用并覆盖安装新版。
+         */
+        java.util.List<String> off = new java.util.ArrayList<>(disabledBundles(c));
+        org.json.JSONObject depsObj = o.optJSONObject("dependencies");
+        if (off.contains(MOBILE_UI_NAME)) {
+            String depSpec = depsObj == null ? "" : depsObj.optString(MOBILE_UI_NAME, "");
+            boolean staleUi = depSpec.isEmpty() || !depSpec.endsWith(MOBILE_UI_TGZ);
+            if (staleUi) {
+                off.remove(MOBILE_UI_NAME);
+                setDisabled(c, off);
+                deleteRecursively(new File(profileDir, DISABLED_DIR + "/" + MOBILE_UI_NAME));
+                bad.append("已解除旧版 dsh-mobile-ui 停用并重装新版；");
             }
         }
-        /*
-         * 记下"本版本已经装过了"，下次启动直接走快速跳过。
-         * 只在**整轮没出错**时写入：某个插件装失败的话，下次还要重试。
-         */
-        try {
-            if (log.indexOf("失败") < 0) {
-                int vc = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
-                c.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE)
-                        .edit().putInt(KEY_BUNDLED_PLUGIN_VC, vc).apply();
+        for (String[] spec : BUNDLED_PLUGINS) {
+            String tgzName = spec[0], pkgName = spec[1];
+            if (off.contains(pkgName)) continue;
+            File destDir = new File(profileDir, "node_modules/" + pkgName);
+            // 清理可能残留在 .dsh-disabled 里的旧目录，避免混淆
+            deleteRecursively(new File(profileDir, DISABLED_DIR + "/" + pkgName));
+            /*
+             * 版本也要比（2026-11-26）：只验"文件齐不齐"的话，App 带了新版插件
+             * 也永远装的是旧的 —— dsh-mobile-ui 这种"更新插件即修界面"的包
+             * 就完全失效了。tgz 文件名里带版本（pkg-1.0.0.tgz），两边一比即可。
+             */
+            String wantVer = tgzVersion(tgzName);
+            String haveVer = pluginInstalledVersion(destDir);
+            boolean versionChanged = wantVer != null && !wantVer.equals(haveVer);
+            if (pluginIntegrityProblem(destDir) != null || versionChanged) {
+                try {
+                    deleteRecursively(destDir);
+                    if (!destDir.mkdirs()) throw new java.io.IOException("建不了目录");
+                    extractPluginPackage(c, tgzName, destDir);
+                    // 移除同包名的旧 tgz 文件，避免 profile 目录里同时残留 1.0.0 / 1.0.1 / 1.0.2
+                    File[] oldTgzs = profileDir.listFiles();
+                    if (oldTgzs != null) {
+                        String prefix = pkgName + "-";
+                        for (File ot : oldTgzs) {
+                            String fn = ot.getName();
+                            if (fn.startsWith(prefix) && fn.endsWith(".tgz") && !fn.equals(tgzName)) {
+                                //noinspection ResultOfMethodCallIgnored
+                                ot.delete();
+                            }
+                        }
+                    }
+                    if (versionChanged) {
+                        bad.append(pkgName).append(' ').append(haveVer)
+                           .append(" → ").append(wantVer).append(" 已重装；");
+                    }
+                    File tgzCopy = new File(profileDir, tgzName);
+                    if (!tgzCopy.isFile() || tgzCopy.length() == 0) {
+                        try (InputStream in = c.getAssets().open(tgzName);
+                             OutputStream os = new FileOutputStream(tgzCopy)) {
+                            byte[] buf = new byte[8192];
+                            int n;
+                            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                        }
+                    }
+                    extracted++;
+                } catch (Throwable t) {
+                    failed++;
+                    bad.append(pkgName).append(" 解包失败（").append(t).append("）；");
+                    continue;
+                }
             }
-        } catch (Throwable ignore) { }
-        return log.toString();
+            try {
+                if (registerBundle(o, pkgName, tgzName)) registered++;
+            } catch (Throwable t) {
+                failed++;
+                bad.append(pkgName).append(" 注册失败（").append(t).append("）；");
+            }
+            /*
+             * ★ 每条 file: 依赖都必须真的有那个文件（2026-11-09 用户报告 P1-2）。
+             *
+             * 报告现场：profile/package.json 写 `file:./dsh-phone-1.0.4.tgz`，
+             * 而目录里只有 1.0.2 —— 于是 `dsh plugin add <任何插件>` 全部报
+             * "Could not install from ... as it does not exist"，所有插件操作被卡死，
+             * 用户只能自己手改 JSON。根因是"目录完好时不补 tgz"这条捷径。
+             * 现在无论如何都保证 tgz 在（从 assets 补，几 KB~几十 KB，很快）。
+             */
+            try {
+                if (copyTgzIfMissing(c, profileDir, tgzName)) extracted++;
+            } catch (Throwable t) {
+                bad.append(tgzName).append(" 补拷失败（").append(t).append("）；");
+            }
+            if (pluginIntegrityProblem(destDir) == null) okCount++;
+        }
+        /*
+         * 再把**所有** file: 依赖扫一遍：指向不存在文件的条目一律处理掉
+         * （我们自己的 tgz 上面已补齐；别的插件的 tgz 丢了就删掉这条依赖，
+         *  否则 npm 的依赖树永远解不开，用户装什么插件都失败）。
+         */
+        int depsFixed = fixProfileFileDeps(profileDir, o);
+        if (depsFixed > 0) {
+            registered++;
+            bad.append("清掉 ").append(depsFixed).append(" 条失效的 file: 依赖；");
+        }
+        if (registered > 0 || extracted > 0) {
+            try (OutputStream os = new FileOutputStream(pkgJson)) {
+                os.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
+            } catch (Throwable t) {
+                failed++;
+                bad.append("写 package.json 失败（").append(t).append("）；");
+            }
+        }
+        StringBuilder sb = new StringBuilder("自带插件 ").append(BUNDLED_PLUGINS.length)
+                .append(" 个：完好 ").append(okCount)
+                .append("，本次补装 ").append(extracted)
+                .append("、补注册 ").append(registered);
+        if (failed > 0) sb.append("，失败 ").append(failed);
+        if (bad.length() > 0) sb.append("（").append(bad).append("）");
+        return sb.toString();
     }
 
-    /** 自带插件的"本版本已装过"标记键（见 {@link #installPhonePlugin}）。 */
-    private static final String KEY_BUNDLED_PLUGIN_VC = "bundled_plugin_vc";
+    /** profile 目录里缺哪个随包 tgz 就从 assets 补一份；返回 true = 补了。 */
+    static boolean copyTgzIfMissing(Context c, File profileDir, String tgzName) {
+        File dst = new File(profileDir, tgzName);
+        if (dst.isFile() && dst.length() > 0) return false;
+        try (InputStream in = c.getAssets().open(tgzName);
+             OutputStream os = new FileOutputStream(dst)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            return true;
+        } catch (Throwable t) {
+            android.util.Log.w("DSH_ENV", "补拷 tgz 失败: " + tgzName, t);
+            return false;
+        }
+    }
+
+    /**
+     * 清掉 profile 里**指向不存在文件**的 {@code file:./xxx.tgz} 依赖。
+     *
+     * <p>为什么必须清（2026-11-09 用户报告 P1-2）：npm 解析依赖树时看到
+     * {@code file:./dsh-phone-1.0.4.tgz} 但文件不在，会直接抛
+     * "Could not install from ... as it does not exist"，而且这个错误**与被装的插件无关** ——
+     * 用户装任何插件都失败，只能手改 package.json。
+     *
+     * <p>被清掉的包名同时从 {@code dsh.profile.bundles} 里摘掉，
+     * 免得启动时"加载一个不存在的包"再报一轮错。
+     *
+     * @return 清掉的条数
+     */
+    static int fixProfileFileDeps(File profileDir, org.json.JSONObject o) {
+        int fixed = 0;
+        try {
+            org.json.JSONObject deps = o.optJSONObject("dependencies");
+            if (deps == null) return 0;
+            java.util.List<String> drop = new java.util.ArrayList<>();
+            java.util.Iterator<String> it = deps.keys();
+            while (it.hasNext()) {
+                String name = it.next();
+                String spec = deps.optString(name, "");
+                if (!spec.startsWith("file:")) continue;
+                String rel = spec.substring(5);
+                while (rel.startsWith("./")) rel = rel.substring(2);
+                File f = new File(profileDir, rel);
+                if (!f.isFile() || f.length() == 0) drop.add(name);
+            }
+            for (String name : drop) {
+                deps.remove(name);
+                fixed++;
+            }
+            if (!drop.isEmpty()) {
+                org.json.JSONObject dsh = o.optJSONObject("dsh");
+                org.json.JSONObject profile = dsh == null ? null : dsh.optJSONObject("profile");
+                org.json.JSONArray bundles = profile == null ? null : profile.optJSONArray("bundles");
+                if (bundles != null) {
+                    org.json.JSONArray keep = new org.json.JSONArray();
+                    for (int i = 0; i < bundles.length(); i++) {
+                        String b = bundles.optString(i);
+                        if (!drop.contains(b)) keep.put(b);
+                    }
+                    profile.put("bundles", keep);
+                }
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("DSH_ENV", "修 profile file: 依赖失败", t);
+        }
+        return fixed;
+    }
+
+    /** 随包插件清单（{tgz 文件名, 包名}）—— Hooks 体检表要用，给的是副本。 */
+    public static String[][] bundledPlugins() {
+        String[][] copy = new String[BUNDLED_PLUGINS.length][];
+        for (int i = 0; i < BUNDLED_PLUGINS.length; i++) copy[i] = BUNDLED_PLUGINS[i].clone();
+        return copy;
+    }
+
+    /**
+     * 一个插件目录"能不能被 DSH 正常加载"。
+     *
+     * @return null = 完好；否则是一句人话，说明缺什么
+     */
+    public static String pluginIntegrityProblem(File dir) {
+        if (dir == null) return "目录未知";
+        if (!dir.isDirectory()) return "目录不在了";
+        File pkg = new File(dir, "package.json");
+        if (!pkg.isFile() || pkg.length() == 0) return "package.json 丢了";
+        org.json.JSONObject o;
+        try {
+            o = new org.json.JSONObject(readText(pkg));
+        } catch (Throwable t) {
+            return "package.json 不是合法 JSON";
+        }
+        if (o.optString("name", "").isEmpty()) return "package.json 没写名字";
+        String main = o.optString("main", "index.js");
+        if (!new File(dir, main).isFile()) return main + " 不在";
+        org.json.JSONObject dsh = o.optJSONObject("dsh");
+        org.json.JSONObject bundle = dsh == null ? null : dsh.optJSONObject("bundle");
+        String patch = bundle == null ? null : bundle.optString("patch", null);
+        if (patch != null && !patch.isEmpty() && !new File(dir, patch).isFile()) return patch + " 不在";
+        return null;
+    }
+
+    /**
+     * 从 tarball 名里取版本：{@code dsh-mobile-ui-1.0.0.tgz} → {@code 1.0.0}。
+     * 取不到返回 null（那种情况退回"只看文件在不在"的旧判据）。
+     */
+    static String tgzVersion(String tgzName) {
+        if (tgzName == null) return null;
+        String s = tgzName.endsWith(".tgz") ? tgzName.substring(0, tgzName.length() - 4) : tgzName;
+        int i = s.lastIndexOf('-');
+        if (i < 0 || i == s.length() - 1) return null;
+        return s.substring(i + 1);
+    }
+
+    /** 已安装插件目录里 package.json 的版本；读不到返回空串。 */
+    static String pluginInstalledVersion(File dir) {
+        try {
+            File pkg = new File(dir, "package.json");
+            if (!pkg.isFile()) return "";
+            return new org.json.JSONObject(readText(pkg)).optString("version", "");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
+     * 解一个随包插件的 tgz 到 {@code destDir}（只认 {@code package/} 前缀，防目录穿越）。
+     *
+     * @return 解出来的文件数
+     */
+    public static int extractPluginPackage(Context c, String tgzName, File destDir) throws Exception {
+        String destPath = destDir.getCanonicalPath();
+        int files = 0;
+        try (InputStream raw = c.getAssets().open(tgzName);
+             java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(raw, 1 << 16);
+             org.apache.commons.compress.archivers.tar.TarArchiveInputStream tin =
+                     new org.apache.commons.compress.archivers.tar.TarArchiveInputStream(gz)) {
+            org.apache.commons.compress.archivers.tar.TarArchiveEntry e;
+            byte[] buf = new byte[1 << 16];
+            while ((e = tin.getNextEntry()) != null) {
+                String name = e.getName();
+                if (!name.startsWith("package/")) continue;      // npm tarball 的外层目录
+                String rel = name.substring("package/".length());
+                if (rel.isEmpty()) continue;
+                File out = new File(destDir, rel);
+                if (!out.getCanonicalPath().startsWith(destPath)) continue;
+                if (e.isDirectory()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    out.mkdirs();
+                    try { Os.chmod(out.getAbsolutePath(), 0755); } catch (Throwable ignore) { }
+                } else {
+                    File parent = out.getParentFile();
+                    if (parent != null) {
+                        //noinspection ResultOfMethodCallIgnored
+                        parent.mkdirs();
+                        try { Os.chmod(parent.getAbsolutePath(), 0755); } catch (Throwable ignore) { }
+                    }
+                    try (OutputStream os = new FileOutputStream(out)) {
+                        int n;
+                        while ((n = tin.read(buf)) > 0) os.write(buf, 0, n);
+                    }
+                    try { Os.chmod(out.getAbsolutePath(), 0644); } catch (Throwable ignore) { }
+                    files++;
+                }
+            }
+        }
+        return files;
+    }
+
+    /**
+     * 把一个随包插件登记进 profile：{@code dependencies} + {@code dsh.profile.bundles}。
+     *
+     * <p><b>只补不改</b>：已经存在的条目原样留着，别人的条目一个不碰。
+     * 这是"能自愈"和"把用户插件搞坏"之间的分界线。
+     *
+     * @return true = 这次确实补了东西（调用方据此决定要不要写回文件）
+     */
+    public static boolean registerBundle(org.json.JSONObject o, String pkgName, String tgzName)
+            throws org.json.JSONException {
+        boolean changed = false;
+        org.json.JSONObject deps = o.optJSONObject("dependencies");
+        if (deps == null) {
+            deps = new org.json.JSONObject();
+            o.put("dependencies", deps);
+            changed = true;
+        }
+        String want = "file:./" + tgzName;
+        if (!deps.has(pkgName) || !want.equals(deps.optString(pkgName))) {
+            deps.put(pkgName, want);
+            changed = true;
+        }
+        org.json.JSONObject dsh = o.optJSONObject("dsh");
+        if (dsh == null) {
+            dsh = new org.json.JSONObject();
+            o.put("dsh", dsh);
+            changed = true;
+        }
+        org.json.JSONObject profile = dsh.optJSONObject("profile");
+        if (profile == null) {
+            profile = new org.json.JSONObject();
+            dsh.put("profile", profile);
+            changed = true;
+        }
+        org.json.JSONArray bundles = profile.optJSONArray("bundles");
+        if (bundles == null) {
+            bundles = new org.json.JSONArray();
+            profile.put("bundles", bundles);
+            changed = true;
+        }
+        boolean has = false;
+        for (int i = 0; i < bundles.length(); i++) {
+            if (pkgName.equals(bundles.optString(i))) {
+                has = true;
+                break;
+            }
+        }
+        if (!has) {
+            bundles.put(pkgName);
+            changed = true;
+        }
+        return changed;
+    }
 
     /**
      * 把「桌宠」插件从容器里摘掉 —— 它的宿主已经被删了，留着只会白烧电。
@@ -1556,9 +2187,21 @@ public final class Env {
      * @return 恢复的个数
      */
     public static int restoreDisabledBundles(Context c) {
+        return restoreBundles(c, disabledBundles(c));
+    }
+
+    /**
+     * 只恢复指定的这些包 —— 二分排查用（2026-11-09 用户报告问题 2）。
+     *
+     * <p>为什么需要：一次停用 13 个插件、只能"一键全恢复"，等于没有排查手段 ——
+     * 全恢复又崩，用户只能一个个手动加回来，每加一个重启一次。
+     * 现在可以"先放回一半"：崩了就下一次进来自动把这半收回去，再试另一半。
+     *
+     * @return 恢复的个数
+     */
+    public static int restoreBundles(Context c, java.util.List<String> names) {
         try {
-            java.util.List<String> dis = disabledBundles(c);
-            if (dis.isEmpty()) return 0;
+            if (names == null || names.isEmpty()) return 0;
             org.json.JSONObject specsJson;
             try {
                 specsJson = new org.json.JSONObject(c.getSharedPreferences(PhoneBridge.PREFS, Context.MODE_PRIVATE)
@@ -1576,7 +2219,7 @@ public final class Env {
             java.util.List<String> cur = new java.util.ArrayList<>();
             for (int i = 0; i < b.length(); i++) cur.add(b.optString(i));
             int n = 0;
-            for (String x : dis) {
+            for (String x : names) {
                 if (!cur.contains(x)) { b.put(x); cur.add(x); n++; }
                 // 包目录挪回来（停用时挪到了 .dsh-disabled/），依赖声明照原样写回
                 try {
@@ -1588,9 +2231,7 @@ public final class Env {
                         if (parent != null) //noinspection ResultOfMethodCallIgnored
                             parent.mkdirs();
                         deleteRecursively(to);
-                        android.util.Log.i("DSH_SAFEMODE", "挪回包目录 " + x + " → " + from.renameTo(to)
-                                + " [坟场里还有=" + from.exists() + " 原位目录在=" + to.exists()
-                                + " 原位含package.json=" + new File(to, "package.json").exists() + "]");
+                        android.util.Log.i("DSH_SAFEMODE", "挪回包目录 " + x + " → " + from.renameTo(to));
                     }
                     String spec = specsJson.optString(x, null);
                     if (spec != null && !spec.isEmpty()) {
@@ -1603,7 +2244,9 @@ public final class Env {
             try (OutputStream os = new FileOutputStream(f)) {
                 os.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
             }
-            setDisabled(c, new java.util.ArrayList<>());
+            java.util.List<String> still = disabledBundles(c);
+            still.removeAll(names);
+            setDisabled(c, still);
             return n;
         } catch (Throwable t) {
             return 0;
@@ -1706,8 +2349,11 @@ public final class Env {
      * 后两者都会**跟进**链接，判断不出"这是个链接"。
      * 也不能用 {@code java.nio.file.Files.isSymbolicLink} —— 那是 API 26+，
      * 而本 App 的 minSdk 是 24。
+     *
+     * <p>包内可见（不是 private）：{@link HistoryArchive} 打包历史时也要判断，
+     * 各自抄一份迟早抄歪。
      */
-    private static boolean isSymlink(File f) {
+    static boolean isSymlink(File f) {
         try {
             android.system.StructStat st = android.system.Os.lstat(f.getAbsolutePath());
             return android.system.OsConstants.S_ISLNK(st.st_mode);
@@ -1795,15 +2441,7 @@ public final class Env {
              * 改法：**只覆盖我们自己写的那份**。判断依据是文件里有我们的固定标题；
              * 用户自己写的 / 改过的 AGENTS.md 不含这个标记，原样保留，绝不覆盖。
              */
-            File agents = new File(SDCARD_HOST + "/" + TEST_DIR_NAME, "AGENTS.md");
-            if (shouldWriteAgents(agents)) {
-                try (InputStream in = c.getAssets().open("AGENTS.md");
-                     OutputStream os = new FileOutputStream(agents)) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-                }
-            }
+            writeWorkspaceAgents(c);
 
             /*
              * 同时写进 DSH 的**全局**指令目录（容器里的 $DSH_HOME/AGENTS.md）。

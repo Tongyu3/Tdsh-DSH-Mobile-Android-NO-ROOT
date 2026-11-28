@@ -1,6 +1,7 @@
 package com.dshmobile.probe;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -65,7 +66,7 @@ public class TerminalActivity extends Activity {
         // 否则会拿到上一个页面留下的颜色。
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
-        LinearLayout root = Ui.page(this, "容器终端", v -> finish());
+        LinearLayout root = Ui.scaffold(this, "容器终端", "在容器里以 root 身份直接敲命令", v -> finish());
 
         // ── 说明 ──
         root.addView(Ui.card(this, null,
@@ -74,6 +75,33 @@ public class TerminalActivity extends Activity {
                         + "  否则两边同时改同一份文件；\n"
                         + "· 每条命令最多跑 " + (TIMEOUT_MS / 1000) + " 秒，到点会被杀掉（已产生的输出还会留着）；\n"
                         + "· 不支持交互式程序（vi / top 这类需要终端的），要退出请按返回键。"));
+
+        // ── 手动重启 DSH（2026-11-27 取消自动重启，由用户手动控制）──
+        LinearLayout cCtl = Ui.card(this, "🔄 DSH 容器控制",
+                "已取消后台自动重启（不会再打断长任务或反复拉起）。需要重启容器或更新配置后生效，请点下方按钮手动重启。");
+        cCtl.addView(Ui.button(this, "手动重启 DSH", true, v -> {
+            DshService.requestManualRestart(this);
+            out.append("\n$ 手动重启 DSH\n已发送手动重启指令，正在重新拉起容器（约十余秒）…\n");
+            outScroll.post(() -> outScroll.fullScroll(ScrollView.FOCUS_DOWN));
+            Toast.makeText(this, "已触发手动重启 DSH…", Toast.LENGTH_SHORT).show();
+        }));
+        root.addView(cCtl);
+
+        // ── 一键修复（放在最上面：容器真坏了的时候，用户第一眼要能看到它）──
+        LinearLayout cFix = Ui.card(this, "🛠 一键修复容器",
+                "容器不对劲（命令全失败、插件失灵、连不上、手机功能突然消失）时先点这里。\n"
+                        + "· 动手前会先自动备份历史对话到 /sdcard/.dsh-phone/backup/；\n"
+                        + "· 会检查并接回**钩子与探针**：7 个自带插件及注册、工作区/全局 AGENTS.md、"
+                        + "phone 命令、手机桥挂载点、Surface 投影、虚拟屏 token；\n"
+                        + "· 配置被写坏（package.json 解析不出）时从**健康快照**回滚；\n"
+                        + "· 「深度修复」才会动内核：先用快照整棵换回（不联网），不行才联网重装。");
+        cFix.addView(Ui.button(this, "一键修复容器（快，不联网）", true,
+                v -> confirmRepair(false)));
+        cFix.addView(Ui.button(this, "深度修复：内核也能修（不联网优先）", false,
+                v -> confirmRepair(true)));
+        cFix.addView(Ui.button(this, "只体检：看看钩子断没断（不改任何东西）", false,
+                v -> doCheck()));
+        root.addView(cFix);
 
         // ── 输出区 ──
         LinearLayout cOut = Ui.card(this, "输出", null);
@@ -121,20 +149,13 @@ public class TerminalActivity extends Activity {
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
         btns.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        blp.rightMargin = Ui.dp(this, 8);
-        TextView go = Ui.button(this, "执行", true, v -> run(input.getText().toString()));
-        go.setLayoutParams(blp);
-        btns.addView(go);
-        TextView prev = Ui.button(this, "上一条", false, v -> {
+        btns.addView(Ui.inlineButton(this, "执行", true, v -> run(input.getText().toString())));
+        TextView prev = Ui.inlineButton(this, "上一条", false, v -> {
             if (history.isEmpty()) return;
             historyPos = Math.max(0, Math.min(history.size() - 1, historyPos < 0 ? history.size() - 1 : historyPos - 1));
             input.setText(history.get(historyPos));
             input.setSelection(input.getText().length());
         });
-        prev.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         btns.addView(prev);
         cIn.addView(btns);
         root.addView(cIn);
@@ -161,6 +182,94 @@ public class TerminalActivity extends Activity {
             {"网络自检", "容器能不能连出去", "curl -s -m 8 -o /dev/null -w '%{http_code}\\n' https://registry.npmjs.org/ || echo 连不上"},
     };
 
+    // ── 一键修复 ──────────────────────────────────────────────
+
+    /**
+     * 修复前的确认框：把"会动什么、不会动什么"和盘托出。
+     *
+     * <p>这个项目的用户里有人被"更新完历史没了"伤过，所以这里必须写明：
+     * 修复**只碰环境层**，历史对话只会被**复制**一份出去，不会被删改。
+     */
+    private void confirmRepair(final boolean deep) {
+        if (busy) {
+            Toast.makeText(this, "有命令/修复正在跑，等它结束", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String msg = deep
+                ? "会做两段：\n"
+                  + "① 环境体检与修复（同「一键修复」，含钩子与探针）；\n"
+                  + "② 内核：**先用健康快照整棵换回（不联网、不跑 npm）**，"
+                  + "换不回来才联网装 npm 上的最新（不锁版本）。\n\n"
+                  + "内核那段可能几分钟，过程中别锁屏。\n\n"
+                  + "不会动的：历史对话、API Key、你自己的文件和插件。\n"
+                  + "动手前会先把历史对话备份到 /sdcard/.dsh-phone/backup/。"
+                : "会依次检查并修复：目录权限、DNS、Node、**钩子与探针**、工作区，"
+                  + "最后重启 dsh 并等它真的就绪。\n\n"
+                  + "钩子与探针 = 自带插件及其注册、AGENTS.md、phone 命令、手机桥挂载点、"
+                  + "Surface 投影、虚拟屏 token —— 这些被 DSH 自己改坏时，这里能把它们接回去。\n\n"
+                  + "不会动的：历史对话、API Key、你自己的文件和插件。\n"
+                  + "动手前会先把历史对话备份到 /sdcard/.dsh-phone/backup/。\n\n"
+                  + "不联网，一般 20~40 秒（最后会等 dsh 起来）。";
+        new AlertDialog.Builder(this)
+                .setTitle(deep ? "深度修复（内核也能修）" : "一键修复容器")
+                .setMessage(msg)
+                .setPositiveButton("开始", (d, w) -> doRepair(deep))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 只体检：把钩子/探针逐项验一遍，全程只读、不写盘、不重启。 */
+    private void doCheck() {
+        if (busy) {
+            Toast.makeText(this, "有命令/修复正在跑，等它结束", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        busy = true;
+        append("\n==== 钩子与探针体检（只读，不改任何东西）====\n");
+        io.execute(() -> {
+            try {
+                final Hooks.Report r = Hooks.check(this);
+                final List<String> lines = r.lines();
+                for (String l : Healthy.status(this)) lines.add(1, "📦 " + l);
+                ui.post(() -> {
+                    for (String l : lines) append(l + "\n");
+                    busy = false;
+                });
+            } catch (Throwable t) {
+                ui.post(() -> {
+                    append("[体检异常] " + t + "\n");
+                    busy = false;
+                });
+            }
+        });
+    }
+
+    /** 真正执行：在 io 线程跑，行级输出贴到输出区。 */
+    private void doRepair(final boolean deep) {
+        busy = true;
+        append("\n");
+        io.execute(() -> {
+            ContainerRepair.Summary s;
+            try {
+                s = ContainerRepair.run(this, deep, line -> ui.post(() -> append(line + "\n")));
+            } catch (Throwable t) {
+                ui.post(() -> {
+                    append("[修复异常] " + t + "\n");
+                    busy = false;
+                });
+                return;
+            }
+            final ContainerRepair.Summary r = s;
+            ui.post(() -> {
+                busy = false;
+                Surface.emitAndFlush(this, "repair", (deep ? "深度修复：" : "一键修复：") + r.oneLine());
+                Toast.makeText(this,
+                        r.containerOk ? "修复完成，容器可用" : "修复完成，但容器仍不可用",
+                        Toast.LENGTH_LONG).show();
+            });
+        });
+    }
+
     // ── 执行 ──────────────────────────────────────────────────
 
     private void run(String raw) {
@@ -173,6 +282,8 @@ public class TerminalActivity extends Activity {
         input.setText("");
 
         append("$ " + cmd + "\n");
+        // Surface 投影：让容器里的 AI 知道"用户在终端里跑了什么"，排查时这是关键线索
+        Surface.emitAndFlush(this, "terminal", cmd);
         final StringBuilder buf = new StringBuilder();
         io.execute(() -> {
             try {

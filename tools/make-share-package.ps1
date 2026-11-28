@@ -8,11 +8,11 @@
 #
 # 输入:
 #   DshMobile\app\build\outputs\apk\release\app-release.apk   必须是已签名的 release 包
-#   分享\*.md 分享\img 分享\shizuku
+#   应用\*.md 应用\img 应用\shizuku
 #
 # 产出:
-#   分享\Tdsh-<Version>.apk
-#   分享\Tdsh-<Version>-分享包.zip
+#   应用\Tdsh-<Version>.apk
+#   应用\Tdsh-<Version>-分享包.zip
 
 param(
     [Parameter(Mandatory = $true)][string]$Version
@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$share = Join-Path $root '分享'
+$share = Join-Path $root '应用'
 $apkName = "Tdsh-$Version.apk"
 $zip = Join-Path $share "Tdsh-$Version-分享包.zip"
 
@@ -39,13 +39,13 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Copy-Item $apk $stage
 foreach ($p in @('安装与使用说明.md', 'Shizuku授权教程.md', '插件市场说明.md')) {
     $from = Join-Path $share $p
-    if (-not (Test-Path $from)) { throw "分享\ 里缺少: $p" }
+    if (-not (Test-Path $from)) { throw "应用\ 里缺少: $p" }
     Copy-Item $from $stage
     Write-Host "  $p"
 }
 foreach ($d in @('img', 'shizuku')) {
     $from = Join-Path $share $d
-    if (-not (Test-Path $from)) { throw "分享\ 里缺少目录: $d" }
+    if (-not (Test-Path $from)) { throw "应用\ 里缺少目录: $d" }
     Copy-Item $from $stage -Recurse
     Write-Host "  $d\"
 }

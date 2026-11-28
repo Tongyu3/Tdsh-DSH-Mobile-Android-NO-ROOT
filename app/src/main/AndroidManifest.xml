@@ -1,11 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- 在应用自己的沙箱里下载 rootfs / Node，并让 DSH 访问 DeepSeek API -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 前台服务：让容器里的 dsh 进程在 App 退到后台后仍能存活 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- 开机/更新后预热容器（0.4.9.19）：让下一次点开 App 是秒开，而不是等一遍冷启动 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!--
+      电池优化豁免（2026-11-09 用户报告：更新后定时任务叫不醒）。
+      定时任务能不能触发，取决于进程能不能活到那一刻；Doze 一掐就全废。
+      声明它之后才能用 ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 直接弹申请框。
+    -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!--
       悬浮窗（DSH 悬浮窗）：让 DSH 界面能浮在别的应用之上。
@@ -69,6 +78,11 @@
         · 或者用户主动去「手机控制 → 麦克风权限」点一下。
     -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!--
+      相机（2026-11-15）：容器里的视觉模块要「不抢前台地拍一张」。
+      App 进程里用 Camera2 直接拍，用户只要在「手机权限 → 相机」里授一次权。
+    -->
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <!--
       音频设置：**普通权限，装上即生效，不需要用户手动授权**。
@@ -86,6 +100,10 @@
       录制屏内声音（AudioCapture）的上混/下混也需要它。
     -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 手机感知（身体读数，默认关闭）：使用情况与步数，仅用户手动开启时使用 -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
 
     <!-- DSH Web UI 走 http://127.0.0.1:<port>，需要允许明文回环流量 -->
     <application
@@ -727,6 +745,17 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <!-- 手机感知（身体读数，默认关闭）：仅在用户启用后记录通知来源包名与时刻，不读内容 -->
+        <service
+            android:name=".BodyNotifListener"
+            android:exported="true"
+            android:label="Tdsh 手机感知（通知事件）"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <!-- 悬浮球图标选择（换图标不用重启 App，所以这页很轻） -->
         <activity
             android:name=".BallIconActivity"
@@ -811,6 +840,15 @@
             android:label="容器终端"
             android:windowSoftInputMode="adjustResize" />
 
+        <!--
+          历史备份：一键把全部会话压成 zip（放到 /sdcard/Download/Tdsh备份），
+          以及把备份拆开合并回容器。只读写会话目录，不动 App 其它数据。
+        -->
+        <activity
+            android:name=".HistoryBackupActivity"
+            android:exported="false"
+            android:label="历史备份" />
+
         <!-- 「手机权限」大类：把手机控制/白名单/插件市场/常驻服务/内核升级/桌面图标收在一起 -->
         <activity
             android:name=".PhonePermActivity"
@@ -883,5 +921,19 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!--
+          开机 / 应用更新后预热容器（0.4.9.19）。
+          不预热的话每次冷开 App 都要等容器里 node 重新加载一遍（实测 13~15 秒）；
+          先把它拉起来，用户点开就是秒开。容器没装好时自己会跳过。
+        -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

@@ -4,6 +4,8 @@
 //   node cdp.mjs --file <表达式文件>     # 执行文件里的 JS 表达式并打印结果
 //   node cdp.mjs "<表达式>"              # 直接执行
 //   node cdp.mjs --navigate <url>        # 让 WebView 直接导航到某个地址
+//   node cdp.mjs --tap <x> <y> [--then <表达式文件>]
+//                                        # 注入**真实触摸**（合成事件会被 stopPropagation 吃掉）
 //   node cdp.mjs --crash                 # 让渲染进程崩溃（验证自愈）
 //
 // 为什么需要 --navigate：页面里的 `location.href=...` 会被 App 的
@@ -19,8 +21,14 @@ const args = process.argv.slice(2);
 const crash = args.includes('--crash');
 let navUrl;
 let expr;
+let tap = null;          // [x, y]：走 CDP 的**真实触摸**注入
+let thenExpr = null;     // 点完之后要执行的表达式（用来断言点了之后发生了什么）
 if (args[0] === '--navigate') {
   navUrl = args[1];
+} else if (args[0] === '--tap') {
+  tap = [Number(args[1]), Number(args[2])];
+  const ti = args.indexOf('--then');
+  if (ti > 0) thenExpr = readFileSync(args[ti + 1], 'utf8');
 } else if (args[0] === '--file') {
   expr = readFileSync(args[1], 'utf8');
 } else if (!crash) {
@@ -84,6 +92,38 @@ ws.addEventListener('open', async () => {
       await send('Page.enable');
       const r = await send('Page.navigate', { url: navUrl });
       console.log('已导航:', JSON.stringify(r));
+      process.exit(0);
+    }
+    if (tap) {
+      /*
+       * --tap：用 CDP 的 Input.dispatchTouchEvent 注入**真实触摸**。
+       *
+       * 为什么不能只靠 `el.dispatchEvent(new MouseEvent('click'))`：
+       * 实测（2026-10-05）—— DSH 自己的某些容器在**捕获阶段**就
+       * stopPropagation 了，合成事件根本走不到 document 上的监听器，
+       * 于是"补丁没生效"和"探针方法不对"看起来一模一样，白白排查一轮。
+       * 真实触摸走的是浏览器的命中测试 + 完整事件路径，和用户手指等价。
+       */
+      await send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: tap[0], y: tap[1], radiusX: 8, radiusY: 8, force: 1 }],
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      console.log('已注入触摸 (' + tap[0] + ', ' + tap[1] + ')');
+      if (thenExpr) {
+        await new Promise((r) => setTimeout(r, 800));
+        const r2 = await send('Runtime.evaluate', {
+          expression: thenExpr, returnByValue: true, awaitPromise: true,
+        });
+        if (r2.exceptionDetails) {
+          console.error('页面内异常:', JSON.stringify(r2.exceptionDetails, null, 2));
+          process.exit(2);
+        }
+        const v2 = r2.result?.value;
+        console.log(typeof v2 === 'string' ? v2 : JSON.stringify(v2, null, 2));
+      }
+      ws.close();
       process.exit(0);
     }
     const r = await send('Runtime.evaluate', {

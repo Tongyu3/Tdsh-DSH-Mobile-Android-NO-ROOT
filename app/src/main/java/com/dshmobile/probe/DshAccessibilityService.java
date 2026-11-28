@@ -284,6 +284,9 @@ public class DshAccessibilityService extends AccessibilityService {
                 if (!pkg.equals(sForegroundPackage)
                         || event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                     sForegroundPackage = pkg;
+                    if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                        PhoneBodySensor.onA11yForeground(this, pkg);
+                    }
                 }
                 sForegroundAt = System.currentTimeMillis();
             }

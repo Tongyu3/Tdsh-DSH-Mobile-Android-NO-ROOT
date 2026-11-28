@@ -1,7 +1,7 @@
 {
   "name": "dsh-phone",
-  "version": "1.0.2",
-  "description": "让 DeepSeek Harness 直接操作安卓手机：截图、读界面、点击、输入、打开应用。所有操作受 App 内的应用白名单限制。",
+  "version": "1.0.4",
+  "description": "让 DeepSeek Harness 直接操作安卓手机：截图、读界面、点击、输入、打开应用。界面操作受 App 内的应用白名单限制；另提供特权命令与文件读写（边界在 App 侧）。",
   "type": "module",
   "main": "index.js",
   "exports": {

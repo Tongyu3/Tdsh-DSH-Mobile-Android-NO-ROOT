@@ -53,7 +53,7 @@ public class RelayActivity extends Activity {
         // 否则会拿到上一个页面留下的颜色。
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
-        root = Ui.page(this, "中转站", v -> onBackPressed());
+        root = Ui.scaffold(this, "中转站", "自定义模型提供商、官方 API 与重试策略", v -> onBackPressed());
         render();
     }
 
@@ -618,8 +618,8 @@ public class RelayActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         int p = Ui.dp(this, 12);
         box.setPadding(p, Ui.dp(this, 10), p, Ui.dp(this, 10));
-        box.setBackground(Ui.round(selected ? 0xFF1E3A5F : 0xFF17171A,
-                selected ? Ui.ACCENT : Ui.STROKE, 10, this));
+        box.setBackground(Ui.round(selected ? Ui.CARD : 0x00000000,
+                selected ? Ui.ACCENT : Ui.STROKE, 12, this));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));

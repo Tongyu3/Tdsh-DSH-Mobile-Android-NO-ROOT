@@ -2,232 +2,367 @@ package com.dshmobile.probe;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * 「手机权限」—— 把原来散在设置列表里的一堆「（本机）」入口收成一个大类。
+ * 「手机权限」—— 类文件夹分级折叠结构。
  *
- * <p>用户的原话：这些页面"过多杂乱的解释"，要"简约大气一些"。
- * 所以这一页只有：一行标题 + 每项一行字 + 一行说明，不再堆解释。
+ * <p>把所有本机设置按功能收进 5 个可展开/收起的文件夹卡片里，
+ * 默认折叠收口、点一下向下分叉展开；各文件夹自带状态摘要胶囊，
+ * 保证主列表一眼清爽、常用项直达。
  */
 public class PhonePermActivity extends Activity {
 
-    /** Shell 开关的程序化回弹保护（见 shellCard）。 */
+    private static final String FOLDER_PREFS = "dsh_perm_folders";
+
+    /** Shell 开关的程序化回弹保护（见 shellRows）。 */
     private boolean refreshingShell;
+
+    /** 动态状态刷新引用（onResume 时更新）。 */
+    private View audioRow;
+    private TextView audioPill;
+    private View camRow;
+    private TextView camPill;
+    private View floatRow;
+    private TextView floatPill;
+    private TextView floatFolderPill;
+    private View bodyRow;
+    private TextView bodyPill;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // 跟随 DSH 主题：必须在建任何 View 之前设定，
-        // 否则会拿到上一个页面留下的颜色。
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
-        LinearLayout root = Ui.page(this, "手机权限", v -> finish());
+        LinearLayout root = Ui.scaffold(this, "手机权限",
+                "本机能力按文件夹分类管理，点击分类展开", v -> finish());
 
-        TextView sub = Ui.status(this,
-                "这些是针对这台手机的本机设置。", Ui.SUB);
-        root.addView(sub);
+        // 置顶入口：插件市场（装扩展不属于本机折叠配置，保留最醒目位置）
+        root.addView(grp(nav("🧩", Ui.ACCENT, "插件市场",
+                "从 npm 搜索并安装 DSH 插件", PluginMarketActivity.class)));
 
-        /*
-         * 插件市场**单独置顶、不进分类**（用户要求）。
-         * 它和其他项不是一类：别的是"配置这台手机"，它是"装东西"，
-         * 而且是最常来的入口，埋进分组里反而难找。
-         */
-        LinearLayout cMarket = Ui.card(this, null, null);
-        cMarket.addView(Ui.row(this, "插件市场",
-                "从 npm 搜索并安装 DSH 插件",
-                v -> open(PluginMarketActivity.class)));
-        root.addView(cMarket);
+        /* ═══════════ 📁 文件夹 1：权限与手机控制 ═══════════ */
+        int allowN = PhoneBridge.allowed(this).size();
+        boolean recNow = AudioCapture.isRecording();
+        audioPill = Ui.pill(this, recNow ? "录制中" : "未录制", recNow ? Ui.WARN : Ui.SUB);
+        audioRow = Ui.item(this, "🎙", Ui.ACCENT,
+                recNow ? "停止录制屏幕内声音" : "录制屏幕内声音",
+                audioHint(), audioPill, v -> toggleAudioCapture());
 
-        /* ═══════════ ① 权限相关 ═══════════ */
-        root.addView(Ui.section(this, "权限相关"));
+        boolean camOk = camGranted();
+        camPill = Ui.pill(this, camOk ? "已授权" : "未授权", camOk ? Ui.ok() : Ui.WARN);
+        camRow = Ui.item(this, "📷", Ui.ACCENT, "相机（视觉模块拍照）", camHint(),
+                camPill, v -> askCamera());
 
-        // 手机控制（含白名单）
-        LinearLayout c1 = Ui.card(this, null, null);
-        c1.addView(Ui.row(this, "手机控制",
-                "允许 DSH 操作哪些应用 · 白名单已选 " + PhoneBridge.allowed(this).size() + " 个",
+        boolean bodyOn = PhoneBodySensor.isEnabled(this);
+        bodyPill = Ui.pill(this, bodyOn ? "已开启" : "已关闭", bodyOn ? Ui.ok() : Ui.SUB);
+        bodyRow = Ui.item(this, "🫀", Ui.ACCENT, "手机感知（身体读数）",
+                PhoneBodySensor.statusText(this), bodyPill, v -> showBodySensorDialog());
+
+        java.util.List<View> permItems = new java.util.ArrayList<>();
+        permItems.add(Ui.item(this, "📱", Ui.ACCENT, "手机控制",
+                "允许 DSH 操作哪些应用",
+                Ui.pill(this, "白名单 " + allowN, Ui.ACCENT),
                 v -> open(AppControlActivity.class)));
-        root.addView(c1);
+        addShellRows(permItems);
+        permItems.add(bodyRow);
+        permItems.add(camRow);
+        permItems.add(audioRow);
 
-        root.addView(shellCard());
+        root.addView(folderCard("perm", "🔐", Ui.ACCENT,
+                "权限与手机控制",
+                "应用白名单 · Shell / Shizuku · 手机感知 · 相机 · 内录",
+                Ui.pill(this, allowN + " 项白名单", Ui.ACCENT),
+                false, permItems));
 
-        /*
-         * 录制屏幕内声音（GitHub issue #5：「建议开启录制屏幕内声音功能」）。
-         *
-         * 放在「权限相关」而不是「插件」：它本质是一次权限动作 ——
-         * 用户要过一下系统那个"开始录制或投放"的确认框。
-         * 真正的解码/识别在容器里的语音插件那边，这里只负责把声音录成 WAV 放进工作区。
-         * 为什么必须由 App 干这件事：投影令牌只能由前台 Activity 申请，
-         * 容器里的插件拿不到（详见 AudioCapture 的类注释）。
-         */
-        LinearLayout cAudio = Ui.card(this, null, null);
-        audioRow = (LinearLayout) Ui.row(this, "录制屏幕内声音", audioHint(),
-                v -> toggleAudioCapture());
-        cAudio.addView(audioRow);
-        root.addView(cAudio);
+        /* ═══════════ 📁 文件夹 2：浮窗与后台运行 ═══════════ */
+        floatPill = Ui.pill(this, floatModeLabel(), floatModeColor());
+        floatRow = Ui.item(this, "🏝", Ui.ACCENT, "悬浮球与原子岛",
+                floatModeDesc(), floatPill, v -> open(BallSettingsActivity.class));
+        floatFolderPill = Ui.pill(this, floatModeLabel(), floatModeColor());
 
-        /* ═══════════ ② 后台相关 ═══════════ */
-        root.addView(Ui.section(this, "后台相关"));
-
-        // 常驻服务（CPA 提示放在说明里）
-        LinearLayout c3 = Ui.card(this, null, null);
-        c3.addView(Ui.row(this, "常驻服务",
-                "让本地代理常驻自启 · CPA（CLIProxyAPI）就配在这里",
-                v -> open(ServicesActivity.class)));
-        root.addView(c3);
-
-        // 虚拟屏自动化（群友「如月雨露」的受信任虚拟屏方案）
-        LinearLayout cVs = Ui.card(this, null, null);
-        cVs.addView(Ui.row(this, "虚拟屏自动化",
-                "后台跑应用 + 取画面 + 按坐标操作（随包自带，一键装到手机上）",
-                v -> open(VScreenActivity.class)));
-        root.addView(cVs);
-
-        // DSH 悬浮球（在其他应用之上用 DSH）
-        LinearLayout cOv = Ui.card(this, null, null);
-        cOv.addView(Ui.row(this, "DSH 悬浮球",
-                BallWindow.statusText(this) + " · 图标：" + BallIcon.current(this).label,
-                v -> open(BallSettingsActivity.class)));
-        root.addView(cOv);
-
-        /*
-         * 性能体检（2026-10-21 用户报"用久了发烫 / 插件多了启动慢"）。
-         * 放在「后台相关」：它就是给"机器怎么了"这类问题准备的取证工具。
-         */
-        LinearLayout cPerf = Ui.card(this, null, null);
-        cPerf.addView(Ui.row(this, "性能体检（CPU / 内存）",
-                "看看容器里到底是谁在吃 CPU（发热时点一下，明细存到共享存储）",
+        java.util.List<View> bgItems = new java.util.ArrayList<>();
+        bgItems.add(floatRow);
+        bgItems.add(nav("🔁", Ui.ACCENT, "常驻服务",
+                "本地代理常驻自启 · CPA（CLIProxyAPI）配置入口",
+                ServicesActivity.class));
+        bgItems.add(nav("🖼", Ui.ACCENT, "虚拟屏自动化",
+                "后台跑应用 + 取画面 + 按坐标操作",
+                VScreenActivity.class));
+        bgItems.add(act("📈", Ui.ACCENT, "性能体检（CPU / 内存）",
+                "排查容器内 CPU 与内存占用，结果同步存到共享存储",
                 v -> runPerfCheck()));
-        root.addView(cPerf);
+        bgItems.add(act("🧠", Ui.ACCENT, "内存看护", MemGuard.summary(this),
+                v -> MemGuard.show(this, this::recreate)));
 
-        /*
-         * ⚠️ 「实时进度悬浮条」（灵动岛胶囊）**不放在本页**。
-         *
-         * 2026-10-15 用户明确：它是 **.wan 版特供**（那个版本的触发方式与本版不同），
-         * 正式版里去掉这条入口，代码保留在 HudOverlayService，由 .wan 分支自行接回。
-         * 开关的代码与 onResume 的续授权逻辑一并撤走，避免留下没人点的死代码。
-         */
+        root.addView(folderCard("bg", "⚙️", Ui.ACCENT,
+                "浮窗与后台运行",
+                "悬浮球与原子岛 · 常驻服务 · 虚拟屏 · 性能与内存",
+                floatFolderPill,
+                true, bgItems));
 
-        /* ═══════════ ③ 模型 ═══════════ */
-        root.addView(Ui.section(this, "模型"));
-
-        // 中转站（自定义提供方）：模型会出现在 DSH 的模型选择器里
+        /* ═══════════ 📁 文件夹 3：模型与网络源 ═══════════ */
         int relayN = Providers.load(this).size();
-        LinearLayout cRelay = Ui.card(this, null, null);
-        cRelay.addView(Ui.row(this, "中转站",
-                relayN == 0 ? "接入第三方网关 / 中转站（自定义提供方）"
-                            : "已接入 " + relayN + " 个提供方 · 模型会出现在 DSH 的模型选择器里",
-                v -> open(RelayActivity.class)));
-        root.addView(cRelay);
-
-        /* ═══════════ ④ 自定义相关 ═══════════ */
-        root.addView(Ui.section(this, "自定义相关"));
-
-        // 桌面图标
-        LinearLayout c5 = Ui.card(this, null, null);
-        c5.addView(Ui.row(this, "桌面图标",
-                "换桌面快捷方式配色 · 通知栏图标跟着一起换",
-                v -> open(IconActivity.class)));
-        root.addView(c5);
-
-        // 环境安装源（地区）
-        LinearLayout c6 = Ui.card(this, null, null);
-        c6.addView(Ui.row(this, "环境安装源",
-                "当前：" + Region.label(this) + " · 装环境慢或总失败就改这里",
+        java.util.List<View> modelItems = new java.util.ArrayList<>();
+        modelItems.add(nav("🔌", Ui.ACCENT, "中转站",
+                relayN == 0 ? "接入第三方网关 / 自定义提供方"
+                            : "已接入 " + relayN + " 个提供方 · 模型会出现在选择器里",
+                RelayActivity.class));
+        modelItems.add(act("🌐", Ui.ACCENT, "环境安装源",
+                "当前：" + Region.label(this) + " · 下载慢或失败可切换镜像源",
                 v -> pickRegion()));
-        root.addView(c6);
 
-        // 更新日志
-        Changelog.Entry cur2 = Changelog.current();
-        LinearLayout c9 = Ui.card(this, null, null);
-        c9.addView(Ui.row(this, "更新日志",
-                cur2 == null ? "这一版改了什么"
-                             : "v" + cur2.version + " · 第 " + cur2.code + " 版改了什么",
-                v -> open(ChangelogActivity.class)));
-        root.addView(c9);
+        root.addView(folderCard("model", "🔌", Ui.ACCENT,
+                "模型与安装源",
+                "第三方中转站 · 容器 apt / npm 镜像源",
+                Ui.pill(this, relayN == 0 ? Region.label(this) : (relayN + " 个中转站"), Ui.SUB),
+                false, modelItems));
 
-        /* ═══════════ ⑤ 进阶操作 ═══════════ */
-        root.addView(Ui.section(this, "进阶操作"));
+        /* ═══════════ 📁 文件夹 4：外观与版本 ═══════════ */
+        Changelog.Entry curLog = Changelog.current();
+        java.util.List<View> lookItems = new java.util.ArrayList<>();
+        lookItems.add(nav("🎨", Ui.ACCENT, "桌面图标",
+                "更换桌面快捷方式与通知栏图标配色", IconActivity.class));
+        lookItems.add(nav("📝", Ui.ACCENT, "更新日志",
+                curLog == null ? "这一版改了什么"
+                               : "v" + curLog.version + " · 第 " + curLog.code + " 版更新记录",
+                ChangelogActivity.class));
 
-        // 内核升级（顺手把当前版本显示出来）
+        root.addView(folderCard("look", "🎨", Ui.ACCENT,
+                "外观与更新日志",
+                "桌面图标配色 · 版本更新说明",
+                Ui.pill(this, "2 项", Ui.SUB),
+                false, lookItems));
+
+        /* ═══════════ 📁 文件夹 5：进阶与维护 ═══════════ */
         String cur = KernelUpgrade.installedVersion(this);
-        LinearLayout c4 = Ui.card(this, null, null);
-        c4.addView(Ui.row(this, "内核升级",
-                "当前 " + (cur == null ? "读不到" : cur) + " · 检测到新版本可一键升级",
-                v -> open(UpgradeActivity.class)));
-        root.addView(c4);
-
-        // 插件安全模式：有插件被停用时这里最显眼 —— 它是"界面被插件卡死"之后唯一的恢复入口
         int offN = Env.disabledBundles(this).size();
-        LinearLayout c7 = Ui.card(this, null, null);
-        c7.addView(Ui.row(this, "插件安全模式",
+        View safeRow = Ui.item(this, "🛡", offN == 0 ? Ui.ACCENT : Ui.WARN, "插件安全模式",
                 offN == 0 ? "正常（所有插件都会加载）"
-                          : "已停用 " + offN + " 个插件 · 点这里恢复",
-                v -> pluginSafeMode()));
-        root.addView(c7);
+                          : "已停用 " + offN + " 个插件 · 点这里恢复或彻底删除",
+                offN == 0 ? (View) Ui.chevron(this) : Ui.pill(this, "已停用 " + offN, Ui.WARN),
+                v -> pluginSafeMode());
 
-        // 容器终端（每命令一个新 proot 会话，只读命令随便跑）
-        LinearLayout cTerm = Ui.card(this, null, null);
-        cTerm.addView(Ui.row(this, "容器终端",
-                "在手机上直接敲容器里的命令（ls / dsh --version / npm …）",
-                v -> open(TerminalActivity.class)));
-        root.addView(cTerm);
-
-        // 工作区与残留进程
-        LinearLayout cWs = Ui.card(this, null, null);
-        cWs.addView(Ui.row(this, "工作区与占用",
-                "工作区路径（可用 MT 管理器直接打开） · " + procSummary(),
+        java.util.List<View> advItems = new java.util.ArrayList<>();
+        advItems.add(nav("⬆", Ui.ACCENT, "内核升级",
+                "当前 " + (cur == null ? "读不到" : cur) + " · 检测到新版本可一键升级",
+                UpgradeActivity.class));
+        advItems.add(safeRow);
+        advItems.add(nav(">_", Ui.ACCENT, "容器终端",
+                "直接执行容器命令、查看日志或手动重启 DSH",
+                TerminalActivity.class));
+        advItems.add(nav("📦", Ui.ACCENT, "历史备份",
+                "一键打包导出全部会话 zip，或从备份还原",
+                HistoryBackupActivity.class));
+        advItems.add(act("📂", Ui.ACCENT, "工作区与占用",
+                "共享目录路径 · " + procSummary(),
                 v -> workspaceMenu()));
-        root.addView(cWs);
-
-        /*
-         * 复制运行日志 —— App 的现场诊断（界面白屏后怎么恢复的、附件为什么没加上、
-         * 自带插件装没装上）全写在私有目录的 report.txt 里，用户既看不到也导不出来。
-         * 没有这个入口，"把日志发我看看"就没法执行，只能靠反复猜。
-         */
-        LinearLayout c8 = Ui.card(this, null, null);
-        c8.addView(Ui.row(this, "复制运行日志",
-                "遇到问题（加不上文件 / 界面白屏）时点这里，然后粘贴给开发者",
+        advItems.add(act("📋", Ui.ACCENT, "复制运行日志",
+                "遇到异常时点这里复制诊断日志发给开发者",
                 v -> android.widget.Toast.makeText(this,
                         Env.copyReportToClipboard(this, 300),
                         android.widget.Toast.LENGTH_LONG).show()));
-        root.addView(c8);
 
-        /* Shell 开关：见 shellCard() 的注释 */
+        root.addView(folderCard("adv", "🛠", offN > 0 ? Ui.WARN : Ui.ACCENT,
+                "进阶与维护",
+                "内核升级 · 插件安全模式 · 终端 · 备份 · 日志",
+                offN > 0 ? Ui.pill(this, "停用 " + offN, Ui.WARN)
+                         : Ui.pill(this, "6 项", Ui.SUB),
+                offN > 0, advItems));
     }
 
-    /**
-     * Shell 开关 —— 用户要求"加一个 shell 开关"。
-     *
-     * <p>它管的是自带插件里的 {@code phone_sh} / {@code phone_fs} 两个工具：
-     * 关掉之后 agent 就再也执行不了系统命令、读写不了白名单目录。
-     * 默认**开**（和旧行为一致），但给一个显式开关 —— 把系统级能力交给 agent 这件事上，
-     * 唯一该由人亲手按的闸就是这个。
-     *
-     * <p>打开时会弹一次确认：这个开关不能被误触，也不该被 agent 自己打开。
-     */
-    private View shellCard() {
+    /* ═══════════ 文件夹折叠卡片构建器 ═══════════ */
+
+    private boolean isFolderOpen(String key, boolean defaultOpen) {
+        try {
+            SharedPreferences sp = getSharedPreferences(FOLDER_PREFS, MODE_PRIVATE);
+            return sp.getBoolean("open_" + key, defaultOpen);
+        } catch (Throwable t) {
+            return defaultOpen;
+        }
+    }
+
+    private void setFolderOpen(String key, boolean open) {
+        try {
+            getSharedPreferences(FOLDER_PREFS, MODE_PRIVATE)
+                    .edit().putBoolean("open_" + key, open).apply();
+        } catch (Throwable ignore) { }
+    }
+
+    private LinearLayout folderCard(final String key, String icon, int color,
+                                    String title, String summary, TextView badge,
+                                    boolean defaultOpen, java.util.List<View> items) {
+        final LinearLayout card = Ui.group(this);
+        final boolean[] open = { isFolderOpen(key, defaultOpen) };
+
+        // 文件夹头行
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(Ui.dp(this, 14), Ui.dp(this, 13), Ui.dp(this, 14), Ui.dp(this, 13));
+        header.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        header.addView(Ui.iconBadge(this, icon, color));
+
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        mid.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText(title);
+        tvTitle.setTextSize(15.5f);
+        tvTitle.setTextColor(Ui.TEXT);
+        tvTitle.setTypeface(tvTitle.getTypeface(), android.graphics.Typeface.BOLD);
+        mid.addView(tvTitle);
+        TextView tvSub = new TextView(this);
+        tvSub.setText(summary);
+        tvSub.setTextSize(12f);
+        tvSub.setTextColor(Ui.SUB);
+        tvSub.setPadding(0, Ui.dp(this, 2), 0, 0);
+        tvSub.setMaxLines(1);
+        tvSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        mid.addView(tvSub);
+        header.addView(mid);
+
+        if (badge != null) {
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.leftMargin = Ui.dp(this, 8);
+            badge.setLayoutParams(blp);
+            header.addView(badge);
+        }
+
+        final TextView arrow = new TextView(this);
+        arrow.setText(open[0] ? "▾" : "▸");
+        arrow.setTextSize(17f);
+        arrow.setTextColor(Ui.SUB);
+        arrow.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 2), 0);
+        header.addView(arrow);
+
+        card.addView(header);
+
+        // 文件夹子项分叉容器（带左侧细竖线表示层级归属）
+        final LinearLayout bodyWrap = new LinearLayout(this);
+        bodyWrap.setOrientation(LinearLayout.VERTICAL);
+        bodyWrap.setVisibility(open[0] ? View.VISIBLE : View.GONE);
+
+        View topSep = new View(this);
+        topSep.setBackgroundColor(Ui.STROKE);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 0.5f)));
+        tlp.leftMargin = Ui.dp(this, 14);
+        tlp.rightMargin = Ui.dp(this, 14);
+        topSep.setLayoutParams(tlp);
+        bodyWrap.addView(topSep);
+
+        LinearLayout branchRow = new LinearLayout(this);
+        branchRow.setOrientation(LinearLayout.HORIZONTAL);
+        branchRow.setPadding(Ui.dp(this, 14), Ui.dp(this, 4), 0, Ui.dp(this, 4));
+
+        // 左侧树状导引竖线
+        View guide = new View(this);
+        guide.setBackgroundColor(Ui.tint(color, 0x45));
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 2), ViewGroup.LayoutParams.MATCH_PARENT);
+        glp.topMargin = Ui.dp(this, 8);
+        glp.bottomMargin = Ui.dp(this, 8);
+        glp.rightMargin = Ui.dp(this, 4);
+        guide.setLayoutParams(glp);
+        branchRow.addView(guide);
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) list.addView(Ui.divider(this));
+            list.addView(items.get(i));
+        }
+        branchRow.addView(list);
+        bodyWrap.addView(branchRow);
+        card.addView(bodyWrap);
+
+        header.setOnClickListener(v -> {
+            open[0] = !open[0];
+            setFolderOpen(key, open[0]);
+            bodyWrap.setVisibility(open[0] ? View.VISIBLE : View.GONE);
+            arrow.setText(open[0] ? "▾" : "▸");
+        });
+
+        return card;
+    }
+
+    private String floatModeLabel() {
+        if (BallWindow.enabled(this)) return "悬浮球";
+        if (HudOverlayService.isEnabled(this)) return "原子岛";
+        return "已关闭";
+    }
+
+    private int floatModeColor() {
+        if (BallWindow.enabled(this)) return Ui.ACCENT;
+        if (HudOverlayService.isEnabled(this)) return Ui.ok();
+        return Ui.SUB;
+    }
+
+    private String floatModeDesc() {
+        if (BallWindow.enabled(this)) {
+            return "当前：悬浮球（" + BallWindow.statusText(this)
+                    + " · 图标：" + BallIcon.current(this).label + "）";
+        }
+        if (HudOverlayService.isEnabled(this)) {
+            return "当前：原子岛（" + HudOverlayService.statusText(this) + "）";
+        }
+        return "悬浮球与原子岛互斥，点这里切换模式与调整样式";
+    }
+
+    private void refreshFloatRow() {
+        try {
+            String label = floatModeLabel();
+            int color = floatModeColor();
+            if (floatRow != null) Ui.setItemDesc(floatRow, floatModeDesc());
+            if (floatPill != null) Ui.stylePill(floatPill, label, color);
+            if (floatFolderPill != null) Ui.stylePill(floatFolderPill, label, color);
+        } catch (Throwable ignore) { }
+    }
+
+    /** 一组行放进同一张圆角卡片，行间自动加分隔线。 */
+    private LinearLayout grp(View... rows) {
+        LinearLayout g = Ui.group(this);
+        for (int i = 0; i < rows.length; i++) {
+            if (i > 0) g.addView(Ui.divider(this));
+            g.addView(rows[i]);
+        }
+        return g;
+    }
+
+    /** 跳转到某个页面的一行（右侧小箭头）。 */
+    private View nav(String icon, int color, String title, String desc, final Class<?> cls) {
+        return Ui.item(this, icon, color, title, desc, Ui.chevron(this), v -> open(cls));
+    }
+
+    /** 点一下执行动作的一行（右侧小箭头）。 */
+    private View act(String icon, int color, String title, String desc,
+                     View.OnClickListener click) {
+        return Ui.item(this, icon, color, title, desc, Ui.chevron(this), click);
+    }
+
+    /** Shell 开关 + Shizuku 授权行（放入权限文件夹）。 */
+    private void addShellRows(java.util.List<View> target) {
         boolean on = PhoneBridge.allowPrivSh(this);
-        LinearLayout box = Ui.card(this, "Shell 开关",
-                "允许 DSH 执行系统命令（phone_sh / phone_fs）"
-                + " · Shizuku：" + ShizukuBridge.statusText(this));
-        android.widget.Switch sw = new android.widget.Switch(this);
-        sw.setText(on ? "已允许" : "已禁止");
-        sw.setTextColor(Ui.TEXT);
+        final android.widget.Switch sw = new android.widget.Switch(this);
         sw.setChecked(on);
         sw.setOnCheckedChangeListener((b, checked) -> {
-            /*
-             * 程序化 setChecked（比如取消确认时回弹）会回调进来，必须挡掉，
-             * 否则"点取消"反而会被当成"点允许"再把开关打开一次。
-             */
             if (refreshingShell) return;
             if (checked == PhoneBridge.allowPrivSh(this)) return;
             if (!checked) {
                 PhoneBridge.setAllowPrivSh(this, false);
-                b.setText("已禁止");
                 android.widget.Toast.makeText(this, "已关闭：DSH 不能再执行系统命令",
                         android.widget.Toast.LENGTH_SHORT).show();
                 return;
@@ -245,7 +380,6 @@ public class PhonePermActivity extends Activity {
                     })
                     .setPositiveButton("允许", (d, w) -> {
                         PhoneBridge.setAllowPrivSh(this, true);
-                        b.setText("已允许");
                     })
                     .setOnCancelListener(d -> {
                         refreshingShell = true;
@@ -254,38 +388,19 @@ public class PhonePermActivity extends Activity {
                     })
                     .show();
         });
-        box.addView(sw);
+
+        target.add(Ui.item(this, "🖥", Ui.WARN, "Shell 开关",
+                "允许执行系统命令（phone_sh / phone_fs）· Shizuku："
+                        + ShizukuBridge.statusText(this),
+                sw, v -> sw.performClick()));
         if (!ShizukuBridge.hasPermission()) {
-            box.addView(Ui.button(this, "用 Shizuku 授权（不用电脑）", false,
+            target.add(Ui.item(this, "🔑", Ui.ACCENT, "用 Shizuku 授权（不用电脑）",
+                    "没授权的话开关打开也不会生效 · 当前：" + ShizukuBridge.statusText(this),
+                    Ui.chevron(this),
                     v -> ShizukuBridge.showGrantDialog(this, this::recreate)));
-            box.addView(Ui.status(this,
-                    "没授权的话开关打开也不会生效。Shizuku 现在：" + ShizukuBridge.statusText(this),
-                    Ui.WARN));
         }
-        return box;
     }
 
-    /**
-     * ⚠️ 这里**曾经**有「实时进度悬浮条」的续授权逻辑（用户去系统页授权后回来自动把胶囊起起来）。
-     *
-     * 2026-10-15 用户确认那条胶囊是 **.wan 版特供**，正式版去掉入口，
-     * 连同那段 onResume 收尾一起撤掉 —— 留着就是没人会触发的死代码。
-     * HudOverlayService 本身保留，由 .wan 分支接回。
-     */
-
-    /**
-     * 插件安全模式：恢复被停用的插件 / 手动进入安全模式。
-     *
-     * <p>什么时候会用到：装了**为 DSH 0.1.x 写的**第三方插件时，
-     * 它们等的服务名在 0.2 里已经改了（settingsScope → settings），
-     * 前端会一直 pending，整个界面起不来。App 会把它们摘掉让界面先回来，
-     * 恢复（或再摘一次）就是这个入口。
-     *
-     * <p>0.2.8.2 起这里会把**每个被停用插件的文件现在在哪**写出来，并给「彻底删除」——
-     * 起因是用户反馈"开了安全模式之后插件直接没了，但文件还在"：
-     * 我们只把 {@code node_modules/<包名>} 挪进了 {@code .dsh-disabled/}，
-     * 而 pnpm 的共享商店里还留着一份真身（那是包管理器自己的缓存）。
-     */
     private void pluginSafeMode() {
         final java.util.List<String> off = Env.disabledBundles(this);
         String msg;
@@ -303,8 +418,7 @@ public class PhonePermActivity extends Activity {
             sb.append("\n「恢复全部」会把它们重新加回加载列表，文件挪回原位（推荐）。\n")
               .append("「彻底删除」则把文件也一并删掉 —— 连 pnpm 商店里那份副本一起，")
               .append("之后想再用只能重新装一次。\n\n")
-              .append("说明：停用时文件是**挪走**而不是删除，所以还能一键恢复；")
-              .append("你在手机里可能仍能看到它占的空间，那是 pnpm 的共享商店，")
+              .append("说明：停用时文件是挪走而不是删除，所以还能一键恢复；")
               .append("用「彻底删除」才会真正清掉。");
             msg = sb.toString();
         }
@@ -327,9 +441,8 @@ public class PhonePermActivity extends Activity {
         b.show();
     }
 
-    /** 「彻底删除」前的二次确认 —— 这一步不可逆。 */
     private void confirmPurge(final java.util.List<String> off) {
-        StringBuilder sb = new StringBuilder("会**彻底删除**这些插件的所有文件：\n");
+        StringBuilder sb = new StringBuilder("会彻底删除这些插件的所有文件：\n");
         for (String s : off) sb.append("  · ").append(s).append('\n');
         sb.append("\n包括 node_modules 里的原位目录、.dsh-disabled 里的备份，")
           .append("以及 pnpm 商店里的副本。\n\n")
@@ -348,12 +461,6 @@ public class PhonePermActivity extends Activity {
                 .show();
     }
 
-    /**
-     * 改地区（中国大陆 / 非中国大陆）。
-     *
-     * <p>只影响**之后**的下载：已装好的容器不会因为改这里就重装。
-     * 想让新地区立刻生效，用主界面长按「重试」清空容器重装。
-     */
     private void pickRegion() {
         final String[] values = {Region.CN, Region.GLOBAL};
         final String[] labels = {"中国大陆（阿里云 / 中科大镜像）", "非中国大陆（Ubuntu 官方源 / nodejs.org）"};
@@ -363,11 +470,6 @@ public class PhonePermActivity extends Activity {
                 .setSingleChoiceItems(labels, cur, (d, which) -> {
                     Region.set(this, values[which]);
                     d.dismiss();
-                    /*
-                     * 立刻写进**已经装好的**容器（apt 源 + /root/.npmrc）。
-                     * 只改 App 里的偏好、不动容器，用户会觉得"改了没反应"：
-                     * 容器内装插件/升级内核仍然打官方源。
-                     */
                     final boolean[] wrote = {false};
                     try {
                         java.io.File rootfs = new java.io.File(Env.base(this), "rootfs");
@@ -388,97 +490,16 @@ public class PhonePermActivity extends Activity {
                 .show();
     }
 
-    /**
-     * 悬浮窗的开关菜单。
-     *
-     * <p>为什么要先讲清"能穿透"和"能打字"不可兼得：这是 Android 的硬约束 ——
-     * 想让浮层里的 DSH 输入框能弹出软键盘，窗口就必须可聚焦，于是它会短暂持有焦点；
-     * 反过来加了 {@code FLAG_NOT_FOCUSABLE} 就永远打不了字。
-     * 我们选了"能打字"，用户提前知道就不会以为坏了。
-     */
-    private void overlayMenu() {
-        final boolean canDraw = BallWindow.canDraw(this);
-        final boolean shown = BallWindow.isShown();
-        String msg = "平时是**一个小圆球**（可以换成别的图标）浮在其他应用之上，不挡视线。\n\n"
-                + "**怎么用**\n"
-                + "· **点一次**球：冒出一小条气泡，告诉你现在在运行什么；\n"
-                + "· **再点一次**：气泡收起，球回到原来的位置；\n"
-                + "· **连点两次**：回到 Tdsh 主界面；\n"
-                + "· 按住球**拖动**可以换位置（会自动避开屏幕顶部的系统手势区）；\n"
-                + "· 气泡上点一下也能收起；想开整屏界面从「手机权限 → 虚拟屏/终端」那条路进去。\n\n"
-                + "收起浮窗**不会**关掉 DSH，容器继续在后台跑。\n\n"
-                + "**自动出现（默认开）**：App 退到后台、且容器**正在干活**时它自己冒出来；"
-                + "回到 Tdsh（含所有设置页）或任务结束就自动消失。关掉它就变常驻。\n\n"
-                + "当前状态：" + BallWindow.statusText(this)
-                + "\n当前图标：" + BallIcon.current(this).label
-                + "\n自动出现：" + (BallWindow.autoMode(this) ? "开" : "关（常驻）");
-        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this)
-                .setTitle("DSH 悬浮球")
-                .setMessage(msg);
-        if (!canDraw) {
-            b.setPositiveButton("去授权", (d, w) -> {
-                BallWindow.requestPermission(this);
-                android.widget.Toast.makeText(this,
-                        "打开「显示在其他应用上层」开关，然后回来点一次这里",
-                        android.widget.Toast.LENGTH_LONG).show();
-            });
-        } else if (shown) {
-            b.setPositiveButton("收起浮窗", (d, w) -> {
-                BallWindow.hide(this);
-                android.widget.Toast.makeText(this, "已收起（DSH 仍在后台）",
-                        android.widget.Toast.LENGTH_LONG).show();
-                recreate();
-            });
-            b.setNeutralButton("换图标", (d, w) -> open(BallIconActivity.class));
-        } else {
-            b.setPositiveButton("打开悬浮球", (d, w) -> {
-                BallWindow.show(this);
-                android.widget.Toast.makeText(this, "正在打开…（DSH 没就绪时会提示）",
-                        android.widget.Toast.LENGTH_LONG).show();
-                recreate();
-            });
-            b.setNeutralButton("换图标", (d, w) -> open(BallIconActivity.class));
-        }
-        /*
-         * 按钮上写的是**点了会发生什么**（动作目标），不是当前状态 ——
-         * 第一版把 Toast 和按钮的措辞写反了：当前是常驻时按钮却写"改成常驻"，
-         * 用户点一下看到提示"已改成自动"，完全对不上（用户报的就是这条）。
-         */
-        final boolean auto = BallWindow.autoMode(this);
-        b.setNegativeButton(auto ? "改成常驻" : "改成自动", (d, w) -> {
-            BallWindow.setAutoMode(this, !auto);
-            android.widget.Toast.makeText(this,
-                    auto ? "已改成常驻：球会一直在"
-                         : "已改成自动：退到后台有任务时才出现",
-                    android.widget.Toast.LENGTH_LONG).show();
-            recreate();
-        });
-        b.show();
-    }
-
-    /**
-     * 「工作区与占用」菜单：两件事拼在一张卡里，因为它们都属于
-     * "那些不在 App 界面里、但用户会关心"的东西。
-     *
-     * <h3>为什么要"复制工作区路径"而不是直接打开</h3>
-     * 工作区在共享存储（`/sdcard/dsh`），**任何第三方文件管理器本来就能打开它** ——
-     * App 侧其实只需要把路径告诉用户。而"App 直接打开一个文件夹"在安卓上做不到：
-     *   · `ACTION_VIEW` + FileProvider 只能开**单个文件**，FileProvider 不实现目录列举；
-     *   · SAF（`ACTION_OPEN_DOCUMENT_TREE`）对 App 私有目录无效，
-     *     而且 Android 11+ 明确禁止通过它选 `Android/data`；
-     *   · 把工作区软链到 `Android/data/` 也没用（那里第三方管理器同样进不去）。
-     * 所以这里只做"复制路径 + 说清怎么打开"，比堆一个用不了的 Provider 划算。
-     */
     private void workspaceMenu() {
         final String ws = "/sdcard/dsh";
         java.io.File base = Env.base(this);
         String procs = ProcCleanup.describe(base);
-        String msg = "**工作区路径**（在电脑/文件管理器里就是手机的）\n"
+        String msg = "工作区路径（在电脑/文件管理器里就是手机的）\n"
                 + "  内部路径：/storage/emulated/0/dsh\n"
                 + "  手机上看：内部存储 → dsh 文件夹\n"
                 + "  用 MT 管理器 / ES 之类的文件管理器直接进这个目录即可，"
                 + "DSH 读写的文件都在里面。\n\n"
-                + "**容器相关进程**\n" + procs;
+                + "容器相关进程\n" + procs;
         new android.app.AlertDialog.Builder(this)
                 .setTitle("工作区与占用")
                 .setMessage(msg)
@@ -497,15 +518,13 @@ public class PhonePermActivity extends Activity {
             android.widget.Toast.makeText(this, "没有残留进程，不用清理", android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
-        StringBuilder sb = new StringBuilder("会**强制结束**下面这些进程（SIGKILL）：\n\n");
+        StringBuilder sb = new StringBuilder("会强制结束下面这些进程（SIGKILL）：\n\n");
         for (ProcLogic.Item it : list) {
             sb.append("· [").append(it.pid).append("] ").append(it.kind).append('\n');
         }
         sb.append("\n它们都是本 App 自己的容器进程，不是别的应用。\n\n")
-          .append("**结束 DSH 会中断正在进行的对话**（会话记录不会丢，下次打开还在）。")
-          .append("容器里跑着的虚拟屏应用也会一起没。\n\n")
-          .append("什么时候该用：明明没在用 DSH，手机却还烫/还费电；"
-                  + "或者容器起不来（端口被占）。");
+          .append("结束 DSH 会中断正在进行的对话（会话记录不会丢，下次打开还在）。")
+          .append("容器里跑着的虚拟屏应用也会一起没。");
         new android.app.AlertDialog.Builder(this)
                 .setTitle("清理 " + list.size() + " 个残留进程？")
                 .setMessage(sb.toString())
@@ -513,17 +532,15 @@ public class PhonePermActivity extends Activity {
                     int n = ProcCleanup.killAll(base);
                     Env.report(this, "  [清理] 用户手动清理残留容器进程 " + n + " 个\n");
                     android.widget.Toast.makeText(this,
-                            "已清理 " + n + " 个进程；回到界面会重新拉起容器",
+                            "已清理 " + n + " 个进程；如需重新启动可在终端点「手动重启」",
                             android.widget.Toast.LENGTH_LONG).show();
-                    // 监督循环会在 5 秒内发现 dsh 不在了，自己重新起一个
-                    DshService.requestRestart();
+                    DshService.requestManualRestart(this);
                     recreate();
                 })
                 .setNegativeButton("算了", null)
                 .show();
     }
 
-    /** 当前容器进程数的一句话摘要（列表页上那一行）。 */
     private String procSummary() {
         try {
             int n = ProcCleanup.scan(Env.base(this)).size();
@@ -554,28 +571,21 @@ public class PhonePermActivity extends Activity {
 
     // ─────────────────── 录制屏幕内声音 ───────────────────
 
-    /** 「录制屏幕内声音」那一行（要能改标题/说明，所以留引用）。 */
-    private LinearLayout audioRow;
-
-    /** 这一行现在该显示什么。 */
     private String audioHint() {
         if (AudioCapture.isRecording()) {
             java.io.File f = AudioCapture.currentFile();
             return "正在录" + (f == null ? "" : "：" + f.getName())
                     + " · 点这里停止（录到声音需要对方应用允许被录音）";
         }
-        return "让 AI 听到手机正在播放的声音（视频/音乐/游戏），录成 WAV 放进工作区；"
-                + "系统提示音和通话录不到";
+        return "让 AI 听到手机正在播放的声音（视频/音乐/游戏），录成 WAV 放进工作区";
     }
 
-    /** 点一下：没在录就申请投影开始录，正在录就停止。 */
     private void toggleAudioCapture() {
         if (AudioCapture.isRecording()) {
             java.io.File f = AudioCapture.stop();
             long peak = AudioCapture.lastPeak();
             String msg = "已停止录制";
             if (peak == 0) {
-                // 峰值 0 = 全程静音。这不是 bug：对方应用可以在自己的播放流上禁止被录制
                 msg += "（这段是静音：正在播放的应用不允许被录音）";
             }
             if (f != null) msg += "\n" + f.getAbsolutePath();
@@ -586,30 +596,112 @@ public class PhonePermActivity extends Activity {
         open(AudioCaptureActivity.class);
     }
 
-    /** onResume 时刷一次：用户刚过完系统授权框回来，标题/说明要跟着变。 */
     private void refreshAudioRow() {
         if (audioRow == null) return;
         try {
-            LinearLayout col = (LinearLayout) audioRow.getChildAt(0);
-            android.widget.TextView title = (android.widget.TextView) col.getChildAt(0);
-            android.widget.TextView desc = (android.widget.TextView) col.getChildAt(1);
-            title.setText(AudioCapture.isRecording() ? "停止录制屏幕内声音" : "录制屏幕内声音");
-            desc.setText(audioHint());
+            boolean rec = AudioCapture.isRecording();
+            Ui.setItemTitle(audioRow, rec ? "停止录制屏幕内声音" : "录制屏幕内声音");
+            Ui.setItemDesc(audioRow, audioHint());
+            if (audioPill != null) {
+                Ui.stylePill(audioPill, rec ? "录制中" : "未录制", rec ? Ui.WARN : Ui.SUB);
+            }
         } catch (Throwable ignore) { }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        refreshFloatRow();
+        refreshBodyRow();
         refreshAudioRow();
+        refreshCamRow();
+    }
+
+    private void refreshBodyRow() {
+        if (bodyRow == null) return;
+        try {
+            boolean on = PhoneBodySensor.isEnabled(this);
+            Ui.setItemDesc(bodyRow, PhoneBodySensor.statusText(this));
+            if (bodyPill != null) {
+                Ui.stylePill(bodyPill, on ? "已开启" : "已关闭", on ? Ui.ok() : Ui.SUB);
+            }
+        } catch (Throwable ignore) { }
+    }
+
+    private void showBodySensorDialog() {
+        final boolean on = PhoneBodySensor.isEnabled(this);
+        boolean uOk = PhoneBodySensor.hasUsageAccess(this);
+        boolean nOk = PhoneBodySensor.hasNotifAccess(this);
+        String msg = "给容器内的感知/好奇类插件提供本机状态与实时事件（默认关闭，不开启零开销）：\n\n"
+                + "· 状态文件：/sdcard/dsh/phone-body.jsonl\n"
+                + "· 事件文件：/sdcard/dsh/phone-events.jsonl\n"
+                + "· 即时接口：PhoneBridge GET /body/now\n"
+                + "· 隐私红线：通知事件只记录应用包名与时刻，绝不读取标题与内容。\n\n"
+                + "当前开关：" + (on ? "已开启" : "已关闭") + "\n"
+                + "使用情况访问：" + (uOk ? "已授权" : "未授权（前台/应用排行用）") + "\n"
+                + "通知使用权：" + (nOk ? "已授权" : "未授权（可选，通知事件用）");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("手机感知（身体读数）")
+                .setMessage(msg)
+                .setPositiveButton(on ? "关闭感知" : "开启感知", (d, w) -> {
+                    PhoneBodySensor.setEnabled(this, !on);
+                    android.widget.Toast.makeText(this,
+                            on ? "已关闭手机感知" : "已开启手机感知（息屏自动降频省电）",
+                            android.widget.Toast.LENGTH_SHORT).show();
+                    refreshBodyRow();
+                })
+                .setNeutralButton(uOk ? "通知使用权设置" : "去开使用情况权限", (d, w) -> {
+                    if (uOk) PhoneBodySensor.openNotifSettings(this);
+                    else PhoneBodySensor.openUsageSettings(this);
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    // ─────────────────── 相机（视觉模块用）───────────────────
+
+    private boolean camGranted() {
+        try {
+            return checkSelfPermission(android.Manifest.permission.CAMERA)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private String camHint() {
+        return camGranted()
+                ? "已授权 · 容器里 GET /cam?facing=back 可后台拍照"
+                : "未授权 · 点这里授权一次，视觉模块才能在后台拍照";
+    }
+
+    private void askCamera() {
+        if (camGranted()) {
+            android.widget.Toast.makeText(this, "相机权限已授予",
+                    android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            requestPermissions(new String[]{android.Manifest.permission.CAMERA}, 0xCA01);
+        } catch (Throwable t) {
+            android.widget.Toast.makeText(this, "申请失败：" + t,
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void refreshCamRow() {
+        if (camRow == null) return;
+        try {
+            Ui.setItemDesc(camRow, camHint());
+            if (camPill != null) {
+                boolean g = camGranted();
+                Ui.stylePill(camPill, g ? "已授权" : "未授权", g ? Ui.ok() : Ui.WARN);
+            }
+        } catch (Throwable ignore) { }
     }
 
     // ─────────────────── 性能体检 ───────────────────
 
-    /**
-     * 跑一次体检（**必须放工作线程**：里面要起容器命令，可能几秒）。
-     * 结果写进 /sdcard/.dsh-phone/perf.txt，并把一句话结论弹出来。
-     */
     private void runPerfCheck() {
         android.widget.Toast.makeText(this, "正在体检（约 1–10 秒）…",
                 android.widget.Toast.LENGTH_SHORT).show();
@@ -624,7 +716,7 @@ public class PhonePermActivity extends Activity {
             runOnUiThread(() -> {
                 android.widget.Toast.makeText(PhonePermActivity.this, out,
                         android.widget.Toast.LENGTH_LONG).show();
-                copyText(out);   // 顺手复制，用户直接粘贴发出来
+                copyText(out);
             });
         }, "dsh-perf").start();
     }

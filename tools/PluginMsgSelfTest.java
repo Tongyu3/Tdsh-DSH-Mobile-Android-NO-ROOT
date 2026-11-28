@@ -109,6 +109,80 @@ public class PluginMsgSelfTest {
         expectBool("纯空白页文案 → 不是插件相关",
                 parse("(空白页面：主界面 25 秒内没有渲染出来)").pluginRelated, false);
 
+        System.out.println("── 从 cordis.patch.yml 原文里捞插件名（进不去时靠它找肇事者）──");
+        // 背景：真机事故里肇事插件 dsh-agnes-multimodal-fixed **不在 profile.bundles**，
+        // 只被这份 patch 引用。捞不到它 → 候选为空 → 自动自救"停用 0 个"→ 用户一直进不去。
+        String yml = String.join("\n",
+                "# 用户层补丁",
+                "plugins:",
+                "  - name: dsh-agnes-multimodal-fixed",
+                "    disabled: false",
+                "  - name: '@linxin666/dsh-web-all'",
+                "    options:",
+                "      apiKeyEnv: ACME_GATEWAY_API_KEY",
+                "  - name: '@deepseek-ai/dsh-base'",
+                "  - name: dsh-mnemon");
+        List<String> found = PluginMsg.pluginNamesIn(yml, Arrays.asList(
+                "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app",
+                "dsh-phone", "dsh-phone-files"));
+        expectBool("捞到肇事插件 dsh-agnes-multimodal-fixed",
+                found.contains("dsh-agnes-multimodal-fixed"), true);
+        expectBool("捞到 scoped 包 @linxin666/dsh-web-all",
+                found.contains("@linxin666/dsh-web-all"), true);
+        expectBool("捞到自写插件 dsh-mnemon", found.contains("dsh-mnemon"), true);
+        expectBool("官方包被排除（@deepseek-ai/dsh-base 不在结果里）",
+                found.contains("@deepseek-ai/dsh-base"), false);
+        expectBool("自带插件被排除（dsh-phone 不在结果里）",
+                found.contains("dsh-phone"), false);
+        expectBool("环境变量名不会被当成插件名（ACME_GATEWAY_API_KEY）",
+                found.contains("ACME_GATEWAY_API_KEY"), false);
+        expectBool("空文本 → 空结果", PluginMsg.pluginNamesIn("", null).isEmpty(), true);
+        expectBool("null → 空结果", PluginMsg.pluginNamesIn(null, null).isEmpty(), true);
+        expectBool("不重复（同名出现两次只报一次）",
+                PluginMsg.pluginNamesIn("dsh-x\ndsh-x", null).size() == 1, true);
+
+        System.out.println("── 从 cordis.patch.yml 摘条目（安全模式真正的修复点）──");
+        // 背景：群友笔记点名 —— 通过 patch 的 `- insert:` 挂进来的插件不在 node_modules 里，
+        // 只"挪目录"清不掉它，于是每次冷启动都重复同一个错（"重启多少次都没用"）。
+        // 所以必须能**从这份配置里把条目摘掉**，同时**绝不能误伤中转站那条**。
+        String yml2 = String.join("\n",
+                "- id: llm-pi-ai",
+                "  name: \"@dsh/llm-pi-ai\"",
+                "  config:",
+                "    providers:",
+                "      acme:",
+                "        baseURL: \"https://x/v1\"",
+                "- id: agnes-multimodal",
+                "  name: \"dsh-agnes-multimodal-fixed\"",
+                "  config: {}",
+                "- id: keepme",
+                "  name: \"dsh-keepme\"");
+        String stripped = PluginMsg.stripEntries(yml2,
+                Arrays.asList("dsh-agnes-multimodal-fixed", "agnes-multimodal"));
+        expectBool("摘掉了肇事条目（id 命中）", stripped.contains("agnes-multimodal"), false);
+        expectBool("肇事条目的 name 也没了", stripped.contains("dsh-agnes-multimodal-fixed"), false);
+        expectBool("★ 中转站 llm-pi-ai 条目被保住", stripped.contains("llm-pi-ai"), true);
+        expectBool("★ 中转站的 providers 配置被保住", stripped.contains("baseURL"), true);
+        expectBool("无关条目 dsh-keepme 被保住", stripped.contains("dsh-keepme"), true);
+        expectBool("没命中任何名字时原样返回（不做无谓改动）",
+                PluginMsg.stripEntries(yml2, Arrays.asList("dsh-nothing")).equals(yml2), true);
+        expectBool("names 为空时原样返回",
+                PluginMsg.stripEntries(yml2, Arrays.asList()).equals(yml2), true);
+        expectBool("部分匹配不误伤（dsh-agnes 不该命中 dsh-agnes-multimodal-fixed）",
+                PluginMsg.stripEntries("- id: a\n  name: dsh-agnes-multimodal-fixed\n",
+                        Arrays.asList("dsh-agnes")).contains("dsh-agnes-multimodal-fixed"), true);
+
+        System.out.println("── 抽条目 id（id 里没有包名的那类插件靠它）──");
+        List<String> ids = PluginMsg.entryIdsIn(yml2);
+        expectBool("抽到 llm-pi-ai", ids.contains("llm-pi-ai"), true);
+        expectBool("抽到 agnes-multimodal", ids.contains("agnes-multimodal"), true);
+        expectBool("抽到 keepme", ids.contains("keepme"), true);
+        expectBool("不重复", ids.size() == 3, true);
+        expectBool("空文本 → 空结果", PluginMsg.entryIdsIn("").isEmpty(), true);
+        expectBool("null → 空结果", PluginMsg.entryIdsIn(null).isEmpty(), true);
+        expectBool("嵌套的 id: 不会被当成顶层条目",
+                PluginMsg.entryIdsIn("- id: top\n  config:\n    models:\n      - id: inner\n").size() == 1, true);
+
         System.out.println(fail == 0 ? "\n✅ 全部通过" : "\n❌ 失败 " + fail + " 项");
         System.exit(fail == 0 ? 0 : 1);
     }

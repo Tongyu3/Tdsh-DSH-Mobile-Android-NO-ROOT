@@ -28,22 +28,15 @@ public class IconActivity extends Activity {
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
 
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setBackgroundColor(Ui.BG);   // 统一成 DSH 那种深色底
-        root.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (16 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad, pad, pad, pad);
-        scroll.addView(root);
-
-        TextView title = new TextView(this);
-        title.setText("桌面图标");
-        title.setTextSize(20f);
-        root.addView(title);
+        LinearLayout root = Ui.scaffold(this, "桌面图标",
+                "换桌面快捷方式的图标，通知栏跟着变", v -> finish());
 
         TextView tip = new TextView(this);
-        tip.setTextSize(12f);
-        tip.setPadding(0, pad / 2, 0, pad);
+        tip.setTextSize(12.5f);
+        tip.setTextColor(Ui.SUB);
+        tip.setLineSpacing(Ui.dp(this, 2), 1f);
+        tip.setPadding(0, 0, 0, pad / 2);
         tip.setText("· 换的是桌面快捷方式上的图标；通知栏的图标和强调色会跟着一起换\n"
                 + "· 切换后系统会重启一下 App（组件状态变了，躲不掉），桌面图标随即更新\n"
                 + "· 如果桌面上原来那个图标没变，删掉重新拖一个就好\n\n"
@@ -75,7 +68,6 @@ public class IconActivity extends Activity {
             if ((i + 1) % perRow == 0) row = null;
         }
 
-        setContentView(scroll);
     }
 
     /** 一组的小标题。 */
@@ -107,8 +99,12 @@ public class IconActivity extends Activity {
         TextView label = new TextView(this);
         label.setText(v.label + (v.id.equals(cur.id) ? "\n（使用中）" : ""));
         label.setTextSize(11f);
+        label.setTextColor(v.id.equals(cur.id) ? Ui.TEXT : Ui.SUB);
         label.setGravity(Gravity.CENTER);
         cell.addView(label);
+        if (v.id.equals(cur.id)) {
+            cell.setBackground(Ui.round(Ui.CARD, Ui.ACCENT, 14, this));
+        }
 
         cell.setOnClickListener(view -> confirm(v, v.id.equals(cur.id)));
         return cell;

@@ -172,6 +172,397 @@ public final class Ui {
 
     private Ui() { }
 
+    /* ═════ 统一构件（UI 全面优化新增；已有方法签名一个没动）═════ */
+
+    private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+    /** “已授权 / 正常”的绿色，随主题（深色亮绿、浅色深绿）。 */
+    public static int ok() {
+        return light ? 0xFF15803D : 0xFF4ADE80;
+    }
+
+    /** 同一个颜色换成指定透明度（0~255），用作胶囊 / 图标圆底。 */
+    public static int tint(int color, int alpha) {
+        return (color & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
+    }
+
+    /** 竖向空隙（dp）。 */
+    public static View gap(Context c, float h) {
+        View v = new View(c);
+        v.setLayoutParams(new LinearLayout.LayoutParams(1, dp(c, h)));
+        return v;
+    }
+
+    /** 页头：22sp 粗体大标题 + 一行副标题（可为 null）。 */
+    public static LinearLayout pageHeader(Context c, String title, String subtitle) {
+        LinearLayout h = new LinearLayout(c);
+        h.setOrientation(LinearLayout.VERTICAL);
+        h.setPadding(dp(c, 2), dp(c, 4), 0, dp(c, 14));
+        h.setLayoutParams(new LinearLayout.LayoutParams(MATCH, WRAP));
+        TextView t = new TextView(c);
+        t.setText(title);
+        t.setTextSize(22f);
+        t.setTextColor(TEXT);
+        t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
+        h.addView(t);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView s = new TextView(c);
+            s.setText(subtitle);
+            s.setTextSize(13f);
+            s.setTextColor(SUB);
+            s.setPadding(0, dp(c, 4), 0, 0);
+            s.setLineSpacing(dp(c, 2), 1f);
+            h.addView(s);
+        }
+        return h;
+    }
+
+    /** 分组标题（带可选一行说明）：强调色小标题 + 次要色说明。 */
+    public static View section(Context c, String title, String subtitle) {
+        LinearLayout box = new LinearLayout(c);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(c, 4), dp(c, 12), 0, dp(c, 8));
+        box.setLayoutParams(new LinearLayout.LayoutParams(MATCH, WRAP));
+        TextView t = new TextView(c);
+        t.setText(title);
+        t.setTextSize(13f);
+        t.setTextColor(ACCENT);
+        t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
+        t.setLetterSpacing(0.06f);
+        box.addView(t);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView s = new TextView(c);
+            s.setText(subtitle);
+            s.setTextSize(12f);
+            s.setTextColor(SUB);
+            s.setPadding(0, dp(c, 2), 0, 0);
+            box.addView(s);
+        }
+        return box;
+    }
+
+    /** 行容器卡：无内边距，里面放 item() + divider()；卡间距 12dp。 */
+    public static LinearLayout group(Context c) {
+        LinearLayout box = new LinearLayout(c);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(CARD, STROKE, 18, c));
+        box.setPadding(0, dp(c, 4), 0, dp(c, 4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.bottomMargin = dp(c, 12);
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    /** 左侧图标位：36dp 圆角色块底 + emoji / 字符。 */
+    public static TextView iconBadge(Context c, String glyph, int color) {
+        TextView t = new TextView(c);
+        t.setText(glyph);
+        t.setTextSize(17f);
+        t.setGravity(Gravity.CENTER);
+        t.setTextColor(color);
+        t.setBackground(round(tint(color, 0x26), 0, 11, c));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(c, 36), dp(c, 36));
+        lp.rightMargin = dp(c, 12);
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    /** 把一个 TextView 刷成状态胶囊（可反复调用以更新状态）。 */
+    public static void stylePill(TextView t, String text, int color) {
+        Context c = t.getContext();
+        t.setText(text);
+        t.setTextSize(11.5f);
+        t.setTextColor(color);
+        t.setGravity(Gravity.CENTER);
+        t.setSingleLine(true);
+        t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
+        t.setPadding(dp(c, 10), dp(c, 3), dp(c, 10), dp(c, 3));
+        t.setBackground(round(tint(color, 0x2A), 0, 20, c));
+    }
+
+    /** 状态胶囊：已授权=ok()、未授权=WARN、中性=SUB。 */
+    public static TextView pill(Context c, String text, int color) {
+        TextView t = new TextView(c);
+        stylePill(t, text, color);
+        return t;
+    }
+
+    /** 选中态底色：强调色淡填充（浅/深色主题都不发闷）。 */
+    public static int selectedFill() {
+        return tint(ACCENT, light ? 0x1A : 0x2E);
+    }
+
+    /** 卡片内分隔线（左侧缩进到文字起点）。 */
+    public static View divider(Context c) {
+        View v = new View(c);
+        v.setBackgroundColor(STROKE);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, Math.max(1, dp(c, 0.5f)));
+        lp.leftMargin = dp(c, 64);
+        lp.rightMargin = dp(c, 16);
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    /** 右侧小箭头。 */
+    public static TextView chevron(Context c) {
+        TextView arrow = new TextView(c);
+        arrow.setText("›");
+        arrow.setTextSize(20f);
+        arrow.setTextColor(SUB);
+        arrow.setPadding(dp(c, 8), 0, 0, 0);
+        return arrow;
+    }
+
+    /** 说明小字（12.5sp 次要色），可放进卡片。 */
+    public static TextView hint(Context c, String text) {
+        TextView t = new TextView(c);
+        t.setText(text);
+        t.setTextSize(12.5f);
+        t.setTextColor(SUB);
+        t.setLineSpacing(dp(c, 3), 1f);
+        t.setPadding(0, dp(c, 4), 0, dp(c, 2));
+        t.setLayoutParams(new LinearLayout.LayoutParams(MATCH, WRAP));
+        return t;
+    }
+
+    /**
+     * 一行设置项：[图标底] [标题 / 说明] [右侧控件]。
+     * 子视图顺序固定：0=图标，1=文字列（0=标题，1=说明），2=右侧控件（可无）。
+     * 需要刷新文案时用 {@link #setItemTitle} / {@link #setItemDesc}。
+     *
+     * @param icon      emoji 或单个字符
+     * @param iconColor 图标底色（走主题字段，如 ACCENT / ok() / WARN）
+     * @param right     右侧控件：pill / Switch / chevron；null 则不放
+     * @param click     点击；null 则不可点
+     */
+    public static LinearLayout item(Context c, String icon, int iconColor,
+                                    String title, String desc, View right,
+                                    View.OnClickListener click) {
+        LinearLayout r = new LinearLayout(c);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(c, 16), dp(c, 12), dp(c, 14), dp(c, 12));
+        r.setMinimumHeight(dp(c, 56));
+        r.setLayoutParams(new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        r.addView(iconBadge(c, icon, iconColor));
+
+        LinearLayout col = new LinearLayout(c);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0, WRAP, 1f));
+        TextView t = new TextView(c);
+        t.setText(title);
+        t.setTextSize(15f);
+        t.setTextColor(TEXT);
+        col.addView(t);
+        TextView d = new TextView(c);
+        d.setText(desc == null ? "" : desc);
+        d.setTextSize(12.5f);
+        d.setTextColor(SUB);
+        d.setLineSpacing(dp(c, 2), 1f);
+        d.setPadding(0, dp(c, 2), 0, 0);
+        d.setVisibility(desc == null || desc.isEmpty() ? View.GONE : View.VISIBLE);
+        col.addView(d);
+        r.addView(col);
+
+        if (right != null) {
+            LinearLayout.LayoutParams rlp = right.getLayoutParams() instanceof LinearLayout.LayoutParams
+                    ? (LinearLayout.LayoutParams) right.getLayoutParams()
+                    : new LinearLayout.LayoutParams(WRAP, WRAP);
+            rlp.leftMargin = dp(c, 10);
+            right.setLayoutParams(rlp);
+            r.addView(right);
+        }
+        if (click != null) {
+            r.setOnClickListener(click);
+            r.setBackground(round(0x00000000, 0, 14, c));
+            press(r, 14);
+        }
+        return r;
+    }
+
+    /** 改 item 的标题（item 的结构见 {@link #item}）。 */
+    public static void setItemTitle(View item, String text) {
+        try {
+            LinearLayout col = (LinearLayout) ((LinearLayout) item).getChildAt(1);
+            ((TextView) col.getChildAt(0)).setText(text);
+        } catch (Throwable ignore) { }
+    }
+
+    /** 改 item 的说明；空串则整行说明隐藏。 */
+    public static void setItemDesc(View item, String text) {
+        try {
+            LinearLayout col = (LinearLayout) ((LinearLayout) item).getChildAt(1);
+            TextView d = (TextView) col.getChildAt(1);
+            d.setText(text == null ? "" : text);
+            d.setVisibility(text == null || text.isEmpty() ? View.GONE : View.VISIBLE);
+        } catch (Throwable ignore) { }
+    }
+
+    /** 取 item 的右侧控件（没有则 null）。 */
+    public static View itemRight(View item) {
+        try {
+            LinearLayout r = (LinearLayout) item;
+            return r.getChildCount() > 2 ? r.getChildAt(2) : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 主按钮：ACCENT 实底、白字、46dp 高、12dp 圆角。 */
+    public static TextView primaryButton(Context c, String text, View.OnClickListener click) {
+        TextView b = new TextView(c);
+        b.setText(text);
+        b.setTextSize(14.5f);
+        b.setGravity(Gravity.CENTER);
+        b.setTextColor(Color.WHITE);
+        b.setTypeface(b.getTypeface(), android.graphics.Typeface.BOLD);
+        b.setMinHeight(dp(c, 46));
+        b.setPadding(dp(c, 16), dp(c, 10), dp(c, 16), dp(c, 10));
+        b.setBackground(round(ACCENT, 0, 12, c));
+        if (click != null) b.setOnClickListener(click);
+        press(b, 12);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.topMargin = dp(c, 10);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    /** 次按钮：透明底 + 细描边，46dp 高。 */
+    public static TextView secondaryButton(Context c, String text, View.OnClickListener click) {
+        TextView b = new TextView(c);
+        b.setText(text);
+        b.setTextSize(14.5f);
+        b.setGravity(Gravity.CENTER);
+        b.setTextColor(TEXT);
+        b.setMinHeight(dp(c, 46));
+        b.setPadding(dp(c, 16), dp(c, 10), dp(c, 16), dp(c, 10));
+        b.setBackground(round(0x00000000, STROKE, 12, c));
+        if (click != null) b.setOnClickListener(click);
+        press(b, 12);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.topMargin = dp(c, 10);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    /** 并排小按钮（权重 1，高 44dp）；放进横向 LinearLayout 用，两个之间留 8dp。 */
+    public static TextView inlineButton(Context c, String text, boolean primary,
+                                        View.OnClickListener click) {
+        TextView b = new TextView(c);
+        b.setText(text);
+        b.setTextSize(14f);
+        b.setGravity(Gravity.CENTER);
+        b.setTextColor(primary ? Color.WHITE : TEXT);
+        b.setMinHeight(dp(c, 44));
+        b.setSingleLine(true);
+        b.setPadding(dp(c, 8), dp(c, 8), dp(c, 8), dp(c, 8));
+        b.setBackground(round(primary ? ACCENT : 0x00000000, primary ? 0 : STROKE, 12, c));
+        if (click != null) b.setOnClickListener(click);
+        press(b, 12);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        lp.rightMargin = dp(c, 8);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    /** 横向按钮行（承载 inlineButton，顶部留 10dp）。 */
+    public static LinearLayout buttonRow(Context c) {
+        LinearLayout r = new LinearLayout(c);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.topMargin = dp(c, 10);
+        r.setLayoutParams(lp);
+        return r;
+    }
+
+    /** 选项胶囊（分类 / 档位）：选中=ACCENT 实底，未选=描边；权重 1，高 40dp。 */
+    public static TextView chip(Context c, String text, boolean on, View.OnClickListener click) {
+        TextView t = new TextView(c);
+        t.setText(text);
+        t.setTextSize(13f);
+        t.setGravity(Gravity.CENTER);
+        t.setSingleLine(true);
+        t.setMinHeight(dp(c, 40));
+        t.setTextColor(on ? Color.WHITE : TEXT);
+        t.setBackground(round(on ? ACCENT : 0x00000000, on ? 0 : STROKE, 20, c));
+        if (click != null) t.setOnClickListener(click);
+        press(t, 20);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        lp.rightMargin = dp(c, 6);
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    /** 开关统一样式：字号、文字色、整行高度。 */
+    public static void styleSwitch(android.widget.Switch sw) {
+        if (sw == null) return;
+        Context c = sw.getContext();
+        sw.setTextSize(14f);
+        sw.setTextColor(TEXT);
+        sw.setMinHeight(dp(c, 44));
+        sw.setPadding(0, dp(c, 4), 0, dp(c, 4));
+    }
+
+    /** 状态色：开=ok()，关=SUB。 */
+    public static int stateColor(boolean on) {
+        return on ? ok() : SUB;
+    }
+
+    private static TextView backChip(Context c, View.OnClickListener back) {
+        TextView b = new TextView(c);
+        b.setText("‹ 返回");
+        b.setTextSize(14f);
+        b.setTextColor(TEXT);
+        b.setGravity(Gravity.CENTER);
+        b.setMinHeight(dp(c, 36));
+        b.setPadding(dp(c, 14), dp(c, 6), dp(c, 14), dp(c, 6));
+        b.setBackground(round(0x00000000, STROKE, 18, c));
+        b.setOnClickListener(back);
+        press(b, 18);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        lp.bottomMargin = dp(c, 10);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    /**
+     * 新版页面骨架：可滚动 + 返回胶囊 + 22sp 大标题 + 一行副标题，左右 16dp。
+     * 和旧的 {@link #page} 并存；往返回的容器里 addView 即可。
+     */
+    public static LinearLayout scaffold(android.app.Activity a, String title, String subtitle,
+                                        View.OnClickListener back) {
+        ScrollView scroll = new ScrollView(a);
+        scroll.setBackgroundColor(BG);
+        scroll.setFillViewport(true);
+        LinearLayout root = new LinearLayout(a);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(a, 16), dp(a, 12), dp(a, 16), dp(a, 28));
+        scroll.addView(root);
+        if (back != null) root.addView(backChip(a, back));
+        if (title != null) root.addView(pageHeader(a, title, subtitle));
+        a.setContentView(scroll);
+        return root;
+    }
+
+    /**
+     * 不滚动的页面骨架（内部有 ListView / GridView 自己吃剩余空间的页用）：
+     * 顶部是返回胶囊 + 大标题 + 副标题，其余由调用方 addView。
+     */
+    public static LinearLayout fixedPage(android.app.Activity a, String title, String subtitle,
+                                         View.OnClickListener back) {
+        LinearLayout root = new LinearLayout(a);
+        root.setBackgroundColor(BG);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(a, 16), dp(a, 12), dp(a, 16), dp(a, 12));
+        if (back != null) root.addView(backChip(a, back));
+        if (title != null) root.addView(pageHeader(a, title, subtitle));
+        a.setContentView(root);
+        return root;
+    }
+
     public static int dp(Context c, float v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
                 c.getResources().getDisplayMetrics());
@@ -260,7 +651,8 @@ public final class Ui {
 
             TextView t = new TextView(a);
             t.setText(title);
-            t.setTextSize(19f);
+            t.setTextSize(22f);
+            t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
             t.setTextColor(TEXT);
             if (back == null) head.addView(t);
             else head.addView(t);   // 标题靠右也能看；保持简单
@@ -275,7 +667,7 @@ public final class Ui {
     public static LinearLayout card(Context c, String title, String desc) {
         LinearLayout box = new LinearLayout(c);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(round(CARD, STROKE, 16, c));
+        box.setBackground(round(CARD, STROKE, 18, c));
         int p = dp(c, 16);
         box.setPadding(p, dp(c, 14), p, dp(c, 14));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -286,14 +678,15 @@ public final class Ui {
         if (title != null) {
             TextView t = new TextView(c);
             t.setText(title);
-            t.setTextSize(16f);
+            t.setTextSize(15f);
             t.setTextColor(TEXT);
+            t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
             box.addView(t);
         }
         if (desc != null) {
             TextView d = new TextView(c);
             d.setText(desc);
-            d.setTextSize(13f);
+            d.setTextSize(12.5f);
             d.setTextColor(SUB);
             d.setPadding(0, dp(c, 6), 0, 0);
             d.setLineSpacing(dp(c, 3), 1f);
@@ -329,7 +722,7 @@ public final class Ui {
         if (desc != null) {
             TextView d = new TextView(c);
             d.setText(desc);
-            d.setTextSize(12f);
+            d.setTextSize(12.5f);
             d.setTextColor(SUB);
             d.setPadding(0, dp(c, 3), 0, 0);
             col.addView(d);
@@ -354,20 +747,7 @@ public final class Ui {
 
     /** 主按钮（强调色描边，不填充，跟 DSH 的次级按钮一致）。 */
     public static TextView button(Context c, String text, boolean primary, View.OnClickListener click) {
-        TextView b = new TextView(c);
-        b.setText(text);
-        b.setTextSize(14f);
-        b.setGravity(Gravity.CENTER);
-        b.setTextColor(primary ? Color.WHITE : TEXT);
-        b.setPadding(dp(c, 14), dp(c, 11), dp(c, 14), dp(c, 11));
-        b.setBackground(round(primary ? 0xFF2A4B8D : 0x00000000, primary ? 0 : STROKE, 10, c));
-        b.setOnClickListener(click);
-        press(b, 10);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(c, 10);
-        b.setLayoutParams(lp);
-        return b;
+        return primary ? primaryButton(c, text, click) : secondaryButton(c, text, click);
     }
 
     /** 一行小字状态（带颜色）。 */

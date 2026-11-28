@@ -99,7 +99,8 @@ public final class Region {
      * （2026-09 复测），所以换成了中科大 + 阿里云，并保留官方源兜底。
      */
     public static String[] nodeUrls(Context c) {
-        String file = MainActivity.NODE_VERSION + "/" + MainActivity.NODE_DIR + ".tar.gz";
+        // 版本与目录名的真源在 NodeInfo（NodeMigrate 在后台线程里也要用，不能依赖 Activity）
+        String file = NodeInfo.NODE_VERSION + "/" + NodeInfo.NODE_DIR + ".tar.gz";
         String npmmirror = "https://registry.npmmirror.com/-/binary/node/" + file;
         String aliyun = "https://mirrors.aliyun.com/nodejs-release/" + file;
         String ustc = "https://mirrors.ustc.edu.cn/nodejs-release/" + file;

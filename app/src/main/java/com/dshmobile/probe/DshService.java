@@ -51,14 +51,92 @@ public class DshService extends Service {
     /** 通知栏按钮的接收器（运行时注册，跟着服务生死）。 */
     private android.content.BroadcastReceiver ballReceiver;
 
-    /** 供 Activity 轮询的状态。 */
+    /** 供 Activity 轮询/即时唤醒的状态。 */
     private static volatile String sUrl;
+    private static final Object URL_LOCK = new Object();
     private static volatile String sState = "未启动";
     private static volatile Process sProcess;
 
+    /** 等待 dsh 输出不同于 previousUrl 的地址（最多等 timeoutMs，dsh 就绪时毫秒级唤醒）。 */
+    public static String awaitUrlChange(String previousUrl, long timeoutMs) throws InterruptedException {
+        String u = sUrl;
+        if (u != null && !u.equals(previousUrl)) return u;
+        synchronized (URL_LOCK) {
+            u = sUrl;
+            if (u != null && !u.equals(previousUrl)) return u;
+            if (timeoutMs > 0) URL_LOCK.wait(timeoutMs);
+            return sUrl;
+        }
+    }
+
     private volatile boolean keepRunning = true;
-    /** 由 Activity 置位：请求重启容器内的 dsh（例如 API Key 改过）。 */
+    /** 实时任务阶段与思考过程（供悬浮球与原子岛共享）。 */
+    private static volatile int sLiveStage = BallStage.IDLE;
+    private static volatile String sLiveStageText = "空闲";
+    private static volatile long sStageStartedAt = 0L;
+    private static volatile String sLiveThinking = "";
+    private static volatile long sLiveThinkingAt = 0L;
+
+    public static int getLiveStage() { return sLiveStage; }
+    public static String getLiveStageText() { return sLiveStageText; }
+    public static void setLiveStage(int stage, String text) {
+        int prev = sLiveStage;
+        sLiveStage = stage;
+        if (text != null && !text.isEmpty()) sLiveStageText = text;
+        if (stage == BallStage.IDLE) {
+            sStageStartedAt = 0L;
+        } else if (prev == BallStage.IDLE || prev == BallStage.DONE || sStageStartedAt == 0L) {
+            sStageStartedAt = System.currentTimeMillis();
+        }
+    }
+
+    public static void setLiveThinking(String text) {
+        if (text == null) return;
+        String clean = text.trim();
+        if (clean.isEmpty()) return;
+        if (clean.length() > 600) clean = clean.substring(clean.length() - 600);
+        sLiveThinking = clean;
+        sLiveThinkingAt = System.currentTimeMillis();
+    }
+
+    /** 最近 45 秒内网页上报的实时思考/输出片段（无新鲜内容时返回空串）。 */
+    public static String getLiveThinking() {
+        long at = sLiveThinkingAt;
+        if (at == 0L || (System.currentTimeMillis() - at) > 45_000L) return "";
+        return sLiveThinking;
+    }
+
+    /** 当前任务已持续秒数（空闲返回 0）。 */
+    public static int getStageElapsedSec() {
+        if (sLiveStage == BallStage.IDLE || sStageStartedAt <= 0L) return 0;
+        long sec = (System.currentTimeMillis() - sStageStartedAt) / 1000L;
+        return sec < 0 ? 0 : (int) Math.min(sec, 9999);
+    }
+
+    /** 最近 4 行有意义的容器输出（原子岛展开时作为补充动态）。 */
+    public static String getRecentLinesForHud() {
+        synchronized (sRecent) {
+            if (sRecent.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder();
+            java.util.ArrayList<String> lines = new java.util.ArrayList<>();
+            java.util.Iterator<String> it = sRecent.descendingIterator();
+            while (it.hasNext() && lines.size() < 4) {
+                String l = it.next();
+                if (l == null) continue;
+                String t = l.trim();
+                if (t.isEmpty() || t.matches("[-=_*·—\\s]{3,}")) continue;
+                lines.add(t.length() > 96 ? t.substring(0, 96) + "…" : t);
+            }
+            for (int i = lines.size() - 1; i >= 0; i--) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append("▸ ").append(lines.get(i));
+            }
+            return sb.toString();
+        }
+    }
     private static volatile boolean sRestartRequested = false;
+    /** 是否有一次待执行的手动启动/重启请求（供 supervise 消费，避免自动无限重启）。 */
+    private static volatile boolean sManualStartPending = false;
 
     /** 当前实例。用来让别处（比如换了图标配色）催它刷新一下通知。 */
     private static volatile DshService sInstance;
@@ -103,6 +181,29 @@ public class DshService extends Service {
     private static final java.util.ArrayDeque<String> sRecent =
             new java.util.ArrayDeque<>();
     private static final int RECENT_MAX = 60;
+
+    /**
+     * 本轮启动里**第一条像错误的行**（2026-11-09 用户报告：失败日志把最关键那行截掉了）。
+     *
+     * <p>node 崩的时候是「message 在最上面、栈在后面」，而我们只留最后 N 行 ——
+     * 于是 {@code Cannot find module 'xxx'} 永远被切掉，只剩一串
+     * {@code at ModuleLoader…}，报上来也没法定位。
+     * 现在边读边记：第一条 Error/Cannot find 行单独存住，报告里直接给出来。
+     */
+    private static volatile String sKeyError = null;
+
+    public static String getKeyError() { return sKeyError; }
+
+    private static boolean looksLikeKeyError(String line) {
+        if (line == null) return false;
+        String t = line.trim();
+        if (t.isEmpty()) return false;
+        return t.startsWith("Error") || t.startsWith("TypeError") || t.startsWith("SyntaxError")
+                || t.startsWith("RangeError") || t.startsWith("ReferenceError")
+                || t.contains("ERR_MODULE_NOT_FOUND") || t.contains("ERR_INVALID_PACKAGE_CONFIG")
+                || t.contains("ERR_PACKAGE_PATH_NOT_EXPORTED") || t.contains("ERR_UNSUPPORTED_DIR_IMPORT")
+                || t.contains("Cannot find module") || t.contains("Cannot find package");
+    }
 
     /**
      * 最后一条 stdout 的到达时刻。
@@ -258,7 +359,29 @@ public class DshService extends Service {
     }
 
     /** 请求重启 dsh 进程（不重启 Service 本身，避免 stop/start 的时序问题）。 */
-    public static void requestRestart() { sRestartRequested = true; }
+    public static void requestRestart() {
+        sManualStartPending = true;
+        sRestartRequested = true;
+    }
+
+    /**
+     * 手动重启 DSH（由初始化界面 / 容器终端的「手动重启」按钮调用）。
+     * 若前台服务已在运行则触发进程重启，否则直接拉起服务。
+     */
+    public static void requestManualRestart(Context c) {
+        if (c == null) return;
+        setUserStopped(c, false);
+        sManualStartPending = true;
+        sRestartRequested = true;
+        if (!sCreated || sInstance == null) {
+            Intent it = new Intent(c.getApplicationContext(), DshService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                c.getApplicationContext().startForegroundService(it);
+            } else {
+                c.getApplicationContext().startService(it);
+            }
+        }
+    }
 
     public static String getUrl() { return sUrl; }
 
@@ -356,8 +479,12 @@ public class DshService extends Service {
         // 悬浮球单独一个看护线程 —— 为什么不能塞进 supervise()，见 ballLoop() 的注释
         new Thread(this::ballLoop, "dsh-ball").start();
         new Thread(this::watchRestart, "dsh-restart-watcher").start();
+        // 内存看护：dsh 那个 node 进程越跑越胖，把整机的 swap 顶满（2026-11-09 用户报告）
+        new Thread(this::memLoop, "dsh-mem-watch").start();
         // 无障碍守护：厂商把无障碍开关关掉时自动写回去（需要一次性 WRITE_SECURE_SETTINGS 授权）
         A11yGuard.start(this);
+        // 手机感知（身体读数，默认关闭）：仅用户开启时恢复采集
+        PhoneBodySensor.restore(this);
         /*
          * 桌宠悬浮窗宿主**已移除**（2026-10-21，用户要求）。
          *
@@ -371,15 +498,84 @@ public class DshService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        // 灵动岛（实时进度悬浮条）：DSH 起来就按用户保存的开关恢复；关过的不再自动开
-        HudOverlayService.restore(this);
+        // 悬浮球与原子岛严格互斥：若悬浮球已开则确保原子岛关闭，否则按原子岛开关恢复
+        if (BallWindow.enabled(this)) {
+            HudOverlayService.stop(this);
+        } else {
+            HudOverlayService.restore(this);
+        }
+        /*
+         * 用户点了「停止 DSH」→ 即使服务被系统/开机重新拉起，也不再把容器跑起来。
+         * 这是用户要的"不用的时候真能停"：以前 START_STICKY + 监督循环会让它一直起来。
+         */
+        if (isUserStopped(this) && (!isAlive())) {
+            setState("已停止（手动）");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         return START_STICKY;
+    }
+
+    // ── 用户手动停止 / 启动（2026-11-10 用户要求）───────────────
+    /** 用户主动停止的标记：存在 prefs 里，重启 App、开机自启都不再拉容器。 */
+    public static final String KEY_USER_STOPPED = "dsh_user_stopped";
+
+    public static boolean isUserStopped(Context c) {
+        try {
+            return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getBoolean(KEY_USER_STOPPED, false);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static void setUserStopped(Context c, boolean v) {
+        try {
+            c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_USER_STOPPED, v).apply();
+        } catch (Throwable ignore) { }
+    }
+
+    /**
+     * 内核升级前安全停掉当前 dsh 进程（不写 KEY_USER_STOPPED），
+     * 避免热替换 @deepseek-ai 时运行中的 dsh 读到半截模块报错。
+     */
+    public static void stopForKernelUpgrade(Context c) {
+        sManualStartPending = false;
+        sUrl = null;
+        try {
+            Process p = sProcess;
+            if (p != null) p.destroy();
+        } catch (Throwable ignore) { }
+        sProcess = null;
+        try { Env.killStaleDsh(Env.base(c)); } catch (Throwable ignore) { }
+        try { c.stopService(new Intent(c, DshService.class)); } catch (Throwable ignore) { }
+    }
+
+    /** 允许已存活的前台服务在本次启动流程中拉起 dsh。 */
+    public static void markStartNeeded() {
+        sManualStartPending = true;
+    }
+
+    /** 用户点「停止 DSH」：杀进程、停服务，并且**不再自动重启**。 */
+    public static void stopByUser(Context c) {
+        setUserStopped(c, true);
+        try {
+            Process p = sProcess;
+            if (p != null) p.destroy();
+        } catch (Throwable ignore) { }
+        try { Env.killStaleDsh(Env.base(c)); } catch (Throwable ignore) { }
+        try {
+            c.stopService(new Intent(c, DshService.class));
+            Log.i("DSH_SERVICE", "用户手动停止 DSH");
+        } catch (Throwable ignore) { }
     }
 
     @Override
     public void onDestroy() {
         // 伴随 DSH 停止收起胶囊，但**保留开关**，下次启动自动恢复
         HudOverlayService.suspend(this);
+        PhoneBodySensor.stop(this);
         keepRunning = false;
         if (sInstance == this) sInstance = null;
         try {
@@ -425,11 +621,16 @@ public class DshService extends Service {
      * </ul>
      */
     private long ballTickMs() {
+        boolean powerSave = false;
         try {
             android.os.PowerManager pm =
                     (android.os.PowerManager) getSystemService(POWER_SERVICE);
-            if (pm != null && !pm.isInteractive()) return 15_000L;
+            if (pm != null) {
+                if (!pm.isInteractive()) return 15_000L;
+                powerSave = pm.isPowerSaveMode();
+            }
         } catch (Throwable ignore) { }
+        if (powerSave) return Foreground.ours() ? 10_000L : 8_000L;
         return Foreground.ours() ? 4_000L : 2_000L;
     }
 
@@ -438,6 +639,8 @@ public class DshService extends Service {
         long activeAt = 0L;
         /** 上一拍是否"有任务在跑" —— 用来算出"任务刚刚结束"（→ 已完成）。 */
         boolean wasBusy = false;
+        /** 本轮持续活跃的起点（防短暂 GC 尖峰误报"已完成"）。 */
+        long busyStartAt = 0L;
         /**
          * 判阶段用的 CPU 平滑器（{@link AutoBall.Heater}）。
          *
@@ -453,25 +656,9 @@ public class DshService extends Service {
         BallStage.Memo stageMemo = new BallStage.Memo();
         /** 带 pid 缓存的采样器（进程列表 20 秒才重扫一次，见 TaskWatch.Sampler）。 */
         TaskWatch.Sampler sampler = null;
-        /*
-         * 起手先留一行痕迹：用户报"球不换表情"时，第一个要回答的问题是
-         * "这个心跳到底跑没跑起来" —— 没有这一行的话，日志文件是空的，
-         * "没跑"和"跑了但没判出来"就分不开。
-         */
-        BallWindow.trace("阶段心跳启动（悬浮球开关=" + BallWindow.enabled(this)
+        BallWindow.trace("阶段心跳启动（悬浮球=" + BallWindow.enabled(this)
+                + "，原子岛=" + HudOverlayService.isEnabled(this)
                 + "，自动模式=" + BallWindow.autoMode(this) + "）");
-        /*
-         * 采样间隔**按状态自适应**（2026-10-21 用户报"用久了发热严重"）。
-         *
-         * 老写法固定 1.5 秒一拍，每拍都把 /proc 全扫一遍 —— 屏幕黑着也照跑，
-         * 一小时就是几千次全表扫描。现在分成三档，并且用 {@link TaskWatch.Sampler}
-         * 把进程列表缓存起来（20 秒才重扫一次，中间每拍只读 3 个进程的 stat）：
-         *
-         *   息屏       15 秒：什么都看不见，只有极少数线索要维持
-         *   我们在前台  4 秒：球本来就不显示（规则：自己的界面在前台一律不显示），
-         *                    阶段主要靠网页那一路报，不需要高频
-         *   在后台      2 秒：球可能随时要冒出来，得跟上
-         */
         while (keepRunning) {
             try {
                 Thread.sleep(ballTickMs());
@@ -479,117 +666,65 @@ public class DshService extends Service {
                 return;
             }
             try {
-                /*
-                 * ⚠️ **用户主动收起后，这里必须彻底不动**（用户报的 bug）。
-                 *
-                 * 第一版没有这道闸：用户点「收起」销毁了窗口，但本循环 1.5 秒后
-                 * 又看到"容器在干活"，于是 `shouldShow → true` 把它**又显示回来** ——
-                 * 用户看到的现象就是"关掉了还会自己冒出来，像关不掉"。
-                 *
-                 * 现在 `BallWindow.enabled()`（= 用户是否允许它出现）是唯一的总闸：
-                 * 关掉后自动那条路完全不介入，直到用户点「打开悬浮球」
-                 * 或点常驻通知上的按钮（两者都会把它置回 true）。
-                 */
-                if (!BallWindow.enabled(this)) {
+                final boolean ballOn = BallWindow.enabled(this);
+                final boolean hudOn = HudOverlayService.isEnabled(this);
+                if (!ballOn && !hudOn) {
                     snap = null;                 // 下次开启时重新取基准，避免用过期读数
                     activeAt = 0L;
+                    wasBusy = false;
+                    busyStartAt = 0L;
+                    sLiveStage = BallStage.IDLE;
+                    sLiveStageText = "空闲";
                     continue;
                 }
-                /*
-                 * ① 先算"在不在干活"——**常驻模式和自动模式都要算**。
-                 *
-                 * ⚠️ 2026-10-21 修的关键 bug：原来这段在 `if (!autoMode) { … continue; }`
-                 * **之后**，于是用户一关掉「自动出现」（很多人为了让球一直挂着就会关），
-                 * 这个函数就再也走不到下面的 {@link BallWindow#updateStage} ——
-                 * 阶段永远停在初始值 IDLE，球的表情也永远不换。
-                 * 用户报的"开了随任务阶段换表情但从来不变"就是这么来的。
-                 */
                 File rootfs = new File(Env.base(this), "rootfs");
                 if (sampler == null) {
                     sampler = new TaskWatch.Sampler(rootfs, android.os.Process.myPid());
                 }
                 boolean busyNow = false;
                 if (snap == null) {
-                    // 首次只做基准：没有上一次的读数就算不出增量（下一拍就能算了）
                     snap = sampler.sample(false);
                 } else {
                     TaskWatch.Snap now = sampler.sample(false);
                     long dt = now.at - snap.at;
                     busyNow = AutoBall.busy(snap.cpuMs, now.cpuMs, now.procs, dt);
-                    // 判阶段用平滑档位：闲着时的 node 也在烧几十毫秒，单拍判据会抖（见 AutoBall.Heater）
                     if (now.procs <= 0) heater.reset();
                     else heater.sample(now.cpuMs - snap.cpuMs, dt);
                     activeAt = AutoBall.markActive(activeAt, now.at, busyNow);
                     snap = now;
                 }
-                boolean cpuBusy = AutoBall.stillActive(activeAt, System.currentTimeMillis());
-                /*
-                 * ② "在干活" = 容器 CPU 活跃 **或** 网页说它正在生成/跑工具。
-                 *
-                 * 为什么要或上网页这一路：CPU 采样只是间接证据（等模型吐字时可能不动），
-                 * 而网页是**第一现场**——它自己就在渲染"深度求索中"和工具卡片。
-                 */
-                boolean busy = cpuBusy || pageBusy();
-                /*
-                 * 阶段用的"在干活"和显示用的 `busy` **故意不一样**：
-                 * `busy` 带 8 秒保持窗口（防止球一闪一闪），但**当前这一刻**是否在干活
-                 * 只有"网页怎么说 + CPU 有没有持续在烧"说得准。
-                 *
-                 * 用带保持窗口的那个去判阶段的话，任务结束后会多出几秒的"思考中…"——
-                 * 明明已经做完了却说在思考，比不显示更糟（用户盯着气泡就是想看准）。
-                 *
-                 * 单拍的重活**不算数**：容器偶尔一次 GC/写盘就会让增量冒一下，
-                 * 直接采信的话气泡会"思考中 → 已完成"闪一下（实测日志里 16:45:14 那一次）。
-                 * 现在交给 {@link AutoBall.Heater}：要求**持续**在烧才算真的在跑东西。
-                 */
+                long nowMs = System.currentTimeMillis();
+                boolean cpuBusy = AutoBall.stillActive(activeAt, nowMs);
                 boolean pageActive = pageBusy();
+                boolean busy = cpuBusy || pageActive;
                 // 网页说在干活就是干活；网页不说话时才看 CPU（且要持续）
                 boolean stageActive = pageActive || heater.hot();
-                boolean justFinished = wasBusy && !stageActive;
+                if (stageActive) {
+                    if (busyStartAt == 0L) busyStartAt = nowMs;
+                }
+                // 仅当持续活跃 >= 4 秒后再停止，才算真正的"已完成"，彻底过滤短暂 GC/界面波动误报
+                boolean justFinished = wasBusy && !stageActive
+                        && busyStartAt > 0L && (nowMs - busyStartAt >= 4_000L);
+                if (!stageActive) busyStartAt = 0L;
                 wasBusy = stageActive;
 
-                /*
-                 * ③ ★ 喂给悬浮球的"任务阶段"（气泡第一行 + 球的表情）。
-                 *
-                 * 信号四路，优先级从高到低（判据本身在纯逻辑 {@link BallStage} 里）：
-                 *   · 网页报的阶段（pageStage，最准，它就长在对话界面上）
-                 *   · stdout 最近一行（有 20 秒时效，陈年启动日志不算数）
-                 *   · busy（CPU / 网页两路取或）
-                 *   · justFinished（上一拍在跑、这一拍停了 = 已完成）
-                 *
-                 * 放在这里而不是另起线程：这里本来就是 1.5 秒一拍的心跳，顺手算完最省。
-                 */
                 try {
                     BallWindow.updateStage(this, getCurrentLine(), getCurrentLineAgeMs(),
                             stageActive, justFinished, getState(),
                             pageStage(), pageStageAge(), pageActive, stageMemo, heater.pct());
-                    /*
-                     * 气泡正开着时，让它的文案跟着阶段走。
-                     * 不刷新的话，用户把气泡放着不动就永远停在第一次打开时的那句话 ——
-                     * 而他打开气泡正是为了盯进度。
-                     */
-                    BallWindow.refreshBubbleIfVisible();
+                    if (ballOn) BallWindow.refreshBubbleIfVisible();
                 } catch (Throwable t) {
-                    Log.w(TAG, "阶段更新失败（不影响悬浮球其它行为）", t);
+                    Log.w(TAG, "阶段更新失败（不影响悬浮球/原子岛其它行为）", t);
                 }
 
-                /*
-                 * ④ 再决定窗口要不要显示。
-                 *
-                 * 常驻模式：球应当一直看得见（但设置页/主界面这种"我们自己的界面在前台"
-                 * 仍然要让开，那是用户点名不要的）。
-                 */
+                if (!ballOn) continue;
+
                 boolean want;
                 if (!BallWindow.autoMode(this)) {
                     want = !Foreground.ours();
                 } else {
                     want = AutoBall.shouldShow(true, Foreground.ours(), busy);
                 }
-                /*
-                 * 窗口按需创建：BallWindow.show() 幂等，而且它只是往**本服务**这个
-                 * 已经在跑的前台服务里加个窗口 —— 不再有"在后台 startForegroundService
-                 * 被系统拒"的问题（那正是它从 Service 改成窗口管理器的原因）。
-                 */
                 if (want) {
                     if (!BallWindow.isShown()) BallWindow.show(this);
                     if (!BallWindow.isVisible()) BallWindow.reconcile(this, true);
@@ -597,49 +732,259 @@ public class DshService extends Service {
                     BallWindow.reconcile(this, false);
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "悬浮球看护异常", t);
+                Log.w(TAG, "悬浮球/原子岛看护异常", t);
             }
         }
     }
 
-    // ── 监督循环：进程挂了就重启 ──────────────────────────────
+    // ── 内存看护 ─────────────────────────────────────────────
+    /**
+     * 自动重启阈值（MB）。用户报告（2026-11-09「越用越卡」）实测：
+     * dsh 的 node 进程跑一天能到 600 MB，重启后 32 分钟又回到 478 MB，
+     * 而整机 swap 被顶到 7.3 GB —— 卡的不是 App，是这个进程。
+     * V8 用完的堆默认不还给系统，所以只能到点自己重启。
+     */
+    public static final String KEY_MEM_LIMIT = "mem_limit_mb";
+
+    /** <=0 = 用户关掉了自动重启。 */
+    public static int memLimitMb(Context c) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_MEM_LIMIT, defaultMemLimitMb());
+    }
+
+    /**
+     * 默认阈值按机器内存算（2026-11-15 用户反馈：写死 800 太小）。
+     *
+     * <p>反馈里的机器 11.5 GB 内存、29 个插件，正常运行就在 700~900 MB，
+     * 800 的阈值等于每十几分钟砍一次。所以默认改成「总内存的 20%」，
+     * 夹在 800~4000 之间：4 GB 老机器落到 800，8~12 GB 的机器落到 1600~2400。
+     * 用户仍然可以在设置里滑到 8 GB。
+     */
+    public static int defaultMemLimitMb() {
+        try {
+            long totalKb = 0;
+            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(
+                            new java.io.FileInputStream("/proc/meminfo"), "UTF-8"))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith("MemTotal:")) {
+                        String[] p = line.trim().split("\\s+");
+                        totalKb = Long.parseLong(p[1]);
+                        break;
+                    }
+                }
+            }
+            if (totalKb <= 0) return 800;
+            long mb = totalKb / 1024 * 20 / 100;
+            mb = (mb / 100) * 100;
+            if (mb < 800) mb = 800;
+            if (mb > 4000) mb = 4000;
+            return (int) mb;
+        } catch (Throwable t) {
+            return 800;
+        }
+    }
+
+    /** 只提示不重启（2026-11-15 用户反馈里的第二个请求）。 */
+    public static final String KEY_MEM_WARN_ONLY = "mem_warn_only";
+
+    public static boolean isMemWarnOnly(Context c) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_MEM_WARN_ONLY, false);
+    }
+
+    public static void setMemWarnOnly(Context c, boolean v) {
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_MEM_WARN_ONLY, v).apply();
+    }
+
+    public static void setMemLimitMb(Context c, int mb) {
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putInt(KEY_MEM_LIMIT, mb).apply();
+    }
+
+    /** 最近一次采样到的占用（MB），设置页直接显示它。 */
+    private static volatile long sLastRssMb = 0;
+
+    public static long lastRssMb() { return sLastRssMb; }
+
+    /** 现在 dsh 那棵进程树占多少 MB（0 = 没在跑）。 */
+    public static long currentRssMb() {
+        long kb = 0;
+        try {
+            File[] es = new File("/proc").listFiles();
+            if (es == null) return 0;
+            for (File e : es) {
+                if (!e.isDirectory()) continue;
+                String cmd = readSmallText(new File(e, "cmdline"));
+                if (cmd == null || !cmd.contains("dsh") || !cmd.contains("--profile")) continue;
+                kb += rssKb(e);
+            }
+        } catch (Throwable ignore) { }
+        return kb / 1024;
+    }
+
+    private static long rssKb(File pdir) {
+        try (java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.InputStreamReader(
+                        new java.io.FileInputStream(new File(pdir, "status")), "UTF-8"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith("VmRSS:")) {
+                    String[] p = line.trim().split("\\s+");
+                    return Long.parseLong(p[1]);
+                }
+            }
+        } catch (Throwable ignore) { }
+        return 0;
+    }
+
+    private static String readSmallText(File f) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] b = new byte[2048];
+            int n = in.read(b);
+            if (n <= 0) return null;
+            return new String(b, 0, n, "UTF-8").replace('\0', ' ');
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 每 60 秒看一眼 dsh 的占用。
+     *
+     * <h3>2026-11-15 用户反馈后改的三点</h3>
+     * <ol>
+     *   <li><b>连续 3 次超限才动手</b>（≈3 分钟）。原来踩线一次就砍 ——
+     *       而 RSS 在跑长任务时会短时冲高（实测 700~900 MB 波动、峰值 1049 MB），
+     *       那种尖峰根本不该算失控。</li>
+     *   <li><b>只提示不重启</b>可开：开了以后只写日志 / 投影 / 通知，不杀进程。</li>
+     *   <li>阈值默认按机器内存算（见 {@link #defaultMemLimitMb()}），不再写死 800。</li>
+     * </ol>
+     */
+    private void memLoop() {
+        long lastRestart = 0;
+        int overCount = 0;
+        boolean warned = false;
+        while (keepRunning) {
+            try {
+                Thread.sleep(60_000L);
+                if (!keepRunning) return;
+                if (!isAlive()) continue;
+                long mb = currentRssMb();
+                if (mb <= 0) continue;
+                sLastRssMb = mb;
+                int limit = memLimitMb(this);
+                if (limit <= 0) {
+                    overCount = 0;
+                    warned = false;
+                    continue;
+                }
+                if (mb < limit) {
+                    // 掉下去了：计数清零，下一次再超限重新攒 3 次
+                    overCount = 0;
+                    warned = false;
+                    continue;
+                }
+                overCount++;
+                if (overCount == 1) {
+                    appendReport("\n⚠️ dsh 占用 " + mb + " MB，已超过阈值 " + limit
+                            + " MB（连续 3 次才动作）\n");
+                }
+                if (isMemWarnOnly(this)) {
+                    if (!warned) {
+                        warned = true;
+                        try {
+                            Surface.emitAndFlush(this, "repair",
+                                    "内存 " + mb + " MB 超限（只提示，不重启）");
+                        } catch (Throwable ignore) { }
+                    }
+                    continue;
+                }
+                if (overCount < 3) continue;          // 尖峰不算，持续三分钟才算
+                long now = System.currentTimeMillis();
+                // 冷却 10 分钟，仅提示不自动重启（2026-11-27 取消后台自动重启，改为手动重启按钮）
+                if (now - lastRestart < 10 * 60_000L) continue;
+                lastRestart = now;
+                overCount = 0;
+                warned = true;
+                appendReport("\n⚠️ dsh 已连续 3 次超过 " + limit + " MB（当前 " + mb
+                        + " MB），已取消自动重启，如需释放内存请在初始化/终端界面点击「手动重启」\n");
+                try {
+                    Surface.emitAndFlush(this, "repair",
+                            "内存占用偏高（当前 " + mb + " MB / 阈值 " + limit
+                                    + " MB），可在终端手动重启 dsh");
+                } catch (Throwable ignore) { }
+            } catch (InterruptedException ie) {
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "memLoop 异常", t);
+            }
+        }
+    }
+
+    // ── 容器'enosys'检测（仅记录提示，不自动重启）───────────────────────
+    /** 本轮连续看到几条 ENOSYS。 */
+    private int sEnvBreakCount = 0;
+    /** 本轮的起点（超过 2 分钟就重新计数）。 */
+    private long sEnvBreakFirstAt = 0;
+
+    private void noteContainerBreak() {
+        long now = System.currentTimeMillis();
+        if (sEnvBreakFirstAt == 0 || now - sEnvBreakFirstAt > 120_000L) {
+            sEnvBreakFirstAt = now;
+            sEnvBreakCount = 0;
+        }
+        int c = ++sEnvBreakCount;
+        if (c < 5) return;
+        sEnvBreakCount = 0;
+        sEnvBreakFirstAt = 0;
+        Log.w(TAG, "检测到容器 fork 异常（ENOSYS），已取消自动重启，等待用户手动重启");
+        appendReport("\n⚠️ 容器 fork 异常（连续 5 条 Function not implemented），请在初始化/终端界面点击「手动重启」\n");
+        try {
+            Surface.emitAndFlush(this, "repair", "容器 fork 异常，请手动重启容器");
+        } catch (Throwable ignore) { }
+    }
+
+    // ── 监督循环：首次启动 + 仅响应手动重启，不再自动循环重启 ──────────────
     private void supervise() {
-        /** 已经跑了多少轮 5 秒（用来把"每 N 分钟做一次"的活摊进来）。 */
         int ticks = 0;
+        boolean startedOnce = false;
+        boolean stoppedNotified = false;
         while (keepRunning) {
             try {
                 if (!isAlive()) {
-                    startDsh();
+                    // 用户手动停过 → 别再自己起来
+                    if (isUserStopped(this)) {
+                        setState("已停止（手动）");
+                        stopSelf();
+                        return;
+                    }
+                    if (!startedOnce || sManualStartPending) {
+                        sManualStartPending = false;
+                        startedOnce = true;
+                        stoppedNotified = false;
+                        startDsh();
+                    } else if (!stoppedNotified) {
+                        stoppedNotified = true;
+                        setState("已停止（等待手动重启）");
+                        updateNotification("DSH 已停止，可在初始化或终端界面点「手动重启」");
+                        appendReport("\n⏸ dsh 进程已退出，已关闭自动重启；需要时请点初始化/终端界面的「手动重启」按钮\n");
+                    }
                 }
-                /*
-                 * 每 ~60 轮（= 5 分钟）查一次 App 有没有新版本。
-                 *
-                 * 为什么放在这个循环里：它已经在每 5 秒跑一次了，顺手加个计数器
-                 * 就不用再起一个定时器/服务（多一个后台组件就多一个被系统清掉的理由）。
-                 * AppUpdate 自己带 6 小时缓存、而且**同一个版本只推一次通知**，
-                 * 所以这里的频率不会变成打扰。
-                 *
-                 * 为什么放在独立线程：查 GitHub 要走网络、可能卡十几秒 ——
-                 * 绝不能堵住监督循环（那会让容器挂了都不重启）。
-                 */
                 if (++ticks % 60 == 0) {
                     new Thread(() -> {
                         try { AppUpdate.notifyIfNewer(DshService.this); } catch (Throwable ignore) { }
                     }, "app-update-check").start();
                 }
-
-                /*
-                 * 悬浮球**不放在这个循环里** —— 见下面 {@link #ballLoop()} 的注释：
-                 * startDsh() 会阻塞读容器输出流直到进程结束，
-                 * 所以这个循环在容器运行期间根本回不到顶部。
-                 */
-                Thread.sleep(5000);
+                Thread.sleep(2000);
             } catch (InterruptedException ie) {
                 return;
             } catch (Throwable t) {
                 Log.e(TAG, "supervise error", t);
                 setState("异常: " + t.getMessage());
-                try { Thread.sleep(5000); } catch (InterruptedException ie) { return; }
+                try { Thread.sleep(3000); } catch (InterruptedException ie) { return; }
             }
         }
     }
@@ -695,7 +1040,29 @@ public class DshService extends Service {
 
     private void startDsh() {
         try {
+            sManualStartPending = false;
+            try {
+                // 提升启动线程优先级，使派生的 proot + node 继承前台调度优先级而非后台小核
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_FOREGROUND);
+            } catch (Throwable ignore) { }
             File base = Env.base(this);
+            if (isUserStopped(this)) {
+                appendReport("  · 用户已手动停止 DSH，本次不拉起\n");
+                setState("已停止（手动）");
+                stopSelf();
+                return;
+            }
+            /*
+             * 启动前先收拾两样东西（2026-11-10 用户报告）：
+             *   ① 过期的 .lock —— 上次 dsh 被强杀留下的死锁会让 connection 插件永远
+             *      激活不了（GitHub #18），重启手机都没用；
+             *   ② 膨胀的启动日志 —— 有人堆到 1041 个文件 / 74 MB。
+             * 两件都是纯 Java、毫秒级，放在每次拉起之前最稳。
+             */
+            int locks = Env.cleanStaleLocks(base);
+            if (locks > 0) appendReport("  · 清掉过期内核锁 " + locks + " 个\n");
+            int logs = Env.rotateDshLogs(base);
+            if (logs > 0) appendReport("  · 轮转启动日志，删掉 " + logs + " 个旧文件\n");
             if (!Env.isInstalled(base)) {
                 sNeedsProvision = true;
                 setState("容器未安装完成");
@@ -783,14 +1150,42 @@ public class DshService extends Service {
                 String pluginLog = Env.installPhonePlugin(this, base, tokenDir, libDir);
                 Log.i(TAG, pluginLog);
                 appendReport("  " + pluginLog + "\n");
-                // 插件市场的前置条件：容器里得有 pnpm（dsh plugin add 内部要用）
-                String pnpmLog = Env.ensurePnpm(base, tokenDir, libDir);
-                Log.i(TAG, pnpmLog);
-                appendReport("  " + pnpmLog + "\n");
             } catch (Throwable t) {
                 Log.w(TAG, "装自带插件异常", t);
             }
-            appendReport("  · [启动] 自带插件+pnpm " + (System.currentTimeMillis() - tBoot) + "ms\n");
+            // pnpm 仅在插件市场装插件时用到，放后台异步补齐，不阻塞 dsh 启动路径
+            final File baseRef = base;
+            final String tokenRef = tokenDir;
+            final String libRef = libDir;
+            Thread pnpmThread = new Thread(() -> {
+                try {
+                    String pnpmLog = Env.ensurePnpm(baseRef, tokenRef, libRef);
+                    Log.i(TAG, pnpmLog);
+                } catch (Throwable t) {
+                    Log.w(TAG, "后台补 pnpm 异常", t);
+                }
+            }, "dsh-ensure-pnpm");
+            pnpmThread.setDaemon(true);
+            pnpmThread.start();
+            appendReport("  · [启动] 自带插件 " + (System.currentTimeMillis() - tBoot) + "ms\n");
+
+            /*
+             * 钩子与探针巡检（0.4.9.20）——**每次拉起 dsh 之前**都跑一遍。
+             *
+             * 用户报"dsh 老是把初始化问题改出来 / 把容器和工作区的钩子摧毁"。
+             * 根因是 DSH 里的 agent 有 danger-full-access，能重写 profile 的
+             * package.json、覆盖 AGENTS.md、删插件目录 —— 而旧版只在**首次安装/升级**
+             * 时检查一次，之后再也不看，于是断了就是永久断。
+             *
+             * 这里做的是"启动前先把线接好"：纯 Java 文件操作，不跑 proot、不联网，
+             * 实测几十毫秒。坏了就地接回去，用户根本不会遇到"功能消失"。
+             */
+            // 钩子与探针巡检转后台异步执行（上面已同步完成插件解包与手机工具安装，不阻塞 dsh 拉起）
+            try {
+                Hooks.ensureAsync(this, "启动后巡检");
+            } catch (Throwable t) {
+                Log.w(TAG, "钩子异步巡检调度异常", t);
+            }
 
             /*
              * 中转站（自定义提供方）的密钥作为环境变量进容器。
@@ -808,11 +1203,30 @@ public class DshService extends Service {
             }
             String[] cmd = Env.dshWebCommand(base, apiKey, tokenDir, relayEnv);
 
+            /*
+             * 拉之前先把 dsh/node 的**可执行位**补回来（2026-11-05 线上事故）。
+             *
+             * 用户日志里反复出现、重启 8 次都一样的：
+             *   dsh| /usr/bin/env: '/opt/node-…/bin/dsh': Permission denied
+             *   ❌ dsh 进程退出 code=126
+             * 内核文件全在（钩子体检 11 项正常、快照能恢复 6 万多个文件），
+             * 只是离线包/快照回滚是**纯 Java 解包**，新建文件默认 0644 —— tar 里的 0755
+             * 没跟过来。Linux 上 root 执行文件同样要求至少一个执行位。
+             * 这里放在**每次拉起之前**：几毫秒、纯 Java、幂等，不依赖界面走没走到那一步。
+             */
+            try {
+                int fixedBits = KernelUpgrade.repairExecBits(this);
+                if (fixedBits > 0) appendReport("  · [启动] 补回可执行位 " + fixedBits + " 个\n");
+            } catch (Throwable t) {
+                Log.w(TAG, "补可执行位失败", t);
+            }
+
             // 起新的之前先把可能残留的旧容器进程清掉（否则 3080 端口会被占住）
             int stale = Env.killStaleDsh(base);
             if (stale > 0) Log.i(TAG, "启动前清理残留进程 " + stale + " 个");
 
             sUrl = null;
+            sKeyError = null;          // 上一轮的错误行不能带到这一轮的报告里
             Process p = Env.buildProcess(base, cmd, libDir).start();
             sProcess = p;
             Log.i(TAG, "dsh 进程已启动, apiKey=" + (apiKey.isEmpty() ? "未设置" : "已设置"));
@@ -829,6 +1243,10 @@ public class DshService extends Service {
                 int n = 0;
                 while ((line = br.readLine()) != null) {
                     n++;
+                    if (sKeyError == null && looksLikeKeyError(line)) {
+                        sKeyError = line.trim();
+                        appendReport("    dsh! " + sKeyError + "\n");
+                    }
                     synchronized (sRecent) {
                         sRecent.addLast(line);
                         sLastLineAt = System.currentTimeMillis();
@@ -837,6 +1255,22 @@ public class DshService extends Service {
                     // 头几行 + 任何像报错的行都写进报告
                     if (n <= 30 || looksLikeError(line)) {
                         appendReport("    dsh| " + line + "\n");
+                    }
+                    /*
+                     * 容器"烂掉"的信号（2026-11-07 用户报告，proot 崩溃诊断）。
+                     *
+                     * 现场：proot 跑了 2~3 分钟后，容器里**所有 fork 都返回 ENOSYS**
+                     * （`sleep: write error: Function not implemented`、
+                     *   `orphan-watchdog.sh: fork: Function not implemented`），
+                     * 但 proot 本体还活着 —— 于是 App 以为一切正常，用户那边每点一下
+                     * 都是"命令执行失败"，直到某次彻底崩掉才自动重启。
+                     *
+                     * 这种状态重启 dsh 没用（进程还在、功能已死），必须把 proot 一起换掉；
+                     * 杀进程后 startDsh() 的读循环会 EOF，supervise() 自动重拉一个新容器。
+                     * 阈值故意留宽（2 分钟 5 条）：单条可能只是某条命令自己的报错。
+                     */
+                    if (line.contains("Function not implemented") || line.contains("ENOSYS")) {
+                        noteContainerBreak();
                     }
                     if (sUrl == null) {
                         /*
@@ -860,47 +1294,44 @@ public class DshService extends Service {
                         String picked = UrlPick.pickDshUrl(line);
                         if (picked != null) {
                             sUrl = picked;
+                            synchronized (URL_LOCK) {
+                                URL_LOCK.notifyAll();
+                            }
                             setState("运行中 · " + hostPortOf(sUrl));
+                            Log.i(TAG, "就绪: " + sUrl);
                             appendReport("  dsh 就绪: " + sUrl + "\n");
                             /*
-                             * 顺手把"配的是哪个模型 provider"记进报告。
-                             *
-                             * 起因：用户报"压缩上下文时 gateway/internal: … imageRequestPricing
-                             * is not a function"。那个错只跟 provider 的适配器有关
-                             * （见 Env.modelRoutes 的注释与 CHANGELOG v0.2.8.3），
-                             * 所以这一行是定位它的关键线索；只记 provider/model，不碰凭据。
+                             * 以下非关键后台任务延后执行，避免在 WebView 首次拉取页面 JS 的关键窗口
+                             * 与 node / WebView 争抢 CPU 与磁盘 IO。
                              */
-                            appendReport("  · 模型路由：" + Env.modelRoutes(this) + "\n");
-                            Log.i(TAG, "就绪: " + sUrl);
-                            /*
-                             * 容器活了才去拉常驻服务。
-                             *
-                             * 顺序很重要：服务（比如本地代理）要在容器**已经可用**之后
-                             * 才起得来；而且它得跑在 dsh web 之前或同时，
-                             * 否则"客户端先连、代理还没起来"又会回到用户抱怨的那个绕法。
-                             */
-                            Services.startEnabled(DshService.this);
-                            Services.startWatchdog(DshService.this);
-                            /*
-                             * 内核版本检测：**不占启动路径**，另起一个后台线程。
-                             * 它要联网查 npm，快则几百毫秒、慢则几秒；
-                             * 卡在这儿没有意义 —— 界面早就该出来了。
-                             */
-                            new Thread(() -> {
+                            final String readyUrl = sUrl;
+                            Thread postBoot = new Thread(() -> {
                                 try {
+                                    appendReport("  · 模型路由：" + Env.modelRoutes(DshService.this) + "\n");
+                                    Services.startEnabled(DshService.this);
+                                    Services.startWatchdog(DshService.this);
+                                    Thread.sleep(8_000L);
+                                    if (!keepRunning || !readyUrl.equals(sUrl)) return;
+                                    Healthy.snapshotAsync(DshService.this);
+                                    Thread.sleep(4_000L);
+                                    if (!keepRunning || !readyUrl.equals(sUrl)) return;
                                     String cur = KernelUpgrade.installedVersion(DshService.this);
                                     String up = KernelUpgrade.availableUpdate(DshService.this);
                                     if (up != null) {
-                                        appendReport("  ⬆ 内核有新版本: " + up
-                                                + "（当前 " + cur + "）—— 设置 →「内核升级（本机）」可一键升级\n");
+                                        appendReport("  ⬆ 内核有新版本：现在 " + cur
+                                                + "，npm 上最新 " + up
+                                                + " —— 设置 →「内核升级（本机）」可一键换过去\n");
                                         KernelUpgrade.notifyUpdate(DshService.this, up);
                                     } else if (cur != null) {
                                         appendReport("  内核已是最新（" + cur + "）\n");
                                     }
+                                } catch (InterruptedException ignore) {
                                 } catch (Throwable t) {
-                                    Log.w(TAG, "检查内核版本失败", t);
+                                    Log.w(TAG, "就绪后后台任务异常", t);
                                 }
-                            }, "dsh-version-check").start();
+                            }, "dsh-post-boot");
+                            postBoot.setDaemon(true);
+                            postBoot.start();
                         }
                     }
                 }
@@ -908,8 +1339,8 @@ public class DshService extends Service {
             int code = p.waitFor();
             Log.w(TAG, "dsh 进程退出, code=" + code);
             appendReport("  ❌ dsh 进程退出 code=" + code + "\n" + getRecentOutput());
-            setState("进程已退出 (" + code + ")，将自动重启");
-            updateNotification("DSH 已退出，正在重启…");
+            setState("进程已退出 (" + code + ")，等待手动重启");
+            updateNotification("DSH 已退出，可在初始化或终端点「手动重启」");
         } catch (Throwable t) {
             Log.e(TAG, "startDsh failed", t);
             setState("启动失败: " + t.getClass().getSimpleName() + " " + t.getMessage());

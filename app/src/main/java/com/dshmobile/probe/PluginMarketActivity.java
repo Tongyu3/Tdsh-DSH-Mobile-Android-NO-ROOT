@@ -106,17 +106,7 @@ public class PluginMarketActivity extends Activity {
         // 否则会拿到上一个页面留下的颜色。
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setBackgroundColor(Ui.BG);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = Ui.dp(this, 14);
-        root.setPadding(pad, pad, pad, pad);
-
-        TextView title = new TextView(this);
-        title.setText("插件市场");
-        title.setTextSize(20f);
-        title.setTextColor(Ui.TEXT);
-        root.addView(title);
+        LinearLayout root = Ui.fixedPage(this, "插件市场", "从 npm 搜索并安装 DSH 插件", v -> finish());
 
         status = Ui.status(this, "正在读取已安装列表…", Ui.SUB);
         root.addView(status);
@@ -127,6 +117,10 @@ public class PluginMarketActivity extends Activity {
         srow.setGravity(Gravity.CENTER_VERTICAL);
         search = new EditText(this);
         search.setHint("搜索插件（留空 = 全部）");
+        Ui.styleInput(search);
+        search.setTextSize(14f);
+        search.setMinHeight(Ui.dp(this, 46));
+        search.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
         search.setTextColor(Ui.TEXT);
         search.setHintTextColor(Ui.SUB);
         search.setSingleLine(true);
@@ -173,8 +167,6 @@ public class PluginMarketActivity extends Activity {
 
         root.addView(Ui.button(this, "刷新已安装列表", false, v -> refreshInstalled()));
 
-        setContentView(root);
-
         refreshInstalled();
         doSearch(0);
     }
@@ -198,8 +190,8 @@ public class PluginMarketActivity extends Activity {
             t.setTextSize(13f);
             t.setGravity(Gravity.CENTER);
             t.setTextColor(on ? Color.WHITE : Ui.TEXT);
-            t.setBackground(Ui.round(on ? 0xFF2A4B8D : 0x00000000,
-                    on ? 0 : Ui.STROKE, 10, this));
+            t.setBackground(Ui.round(on ? Ui.ACCENT : 0x00000000,
+                    on ? 0 : Ui.STROKE, 20, this));
             t.setPadding(0, Ui.dp(this, 9), 0, Ui.dp(this, 9));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -373,19 +365,20 @@ public class PluginMarketActivity extends Activity {
             } else {
                 card = new LinearLayout(PluginMarketActivity.this);
                 card.setOrientation(LinearLayout.VERTICAL);
-                card.setBackground(Ui.round(Ui.CARD, Ui.STROKE, 14, PluginMarketActivity.this));
+                card.setBackground(Ui.round(Ui.CARD, Ui.STROKE, 18, PluginMarketActivity.this));
                 int p = Ui.dp(PluginMarketActivity.this, 12);
                 card.setPadding(p, p, p, p);
                 card.setLayoutParams(new android.widget.AbsListView.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
                 name = new TextView(PluginMarketActivity.this);
-                name.setTextSize(14f);
+                name.setTextSize(14.5f);
+                name.setTypeface(name.getTypeface(), android.graphics.Typeface.BOLD);
                 name.setMaxLines(2);
                 card.addView(name);
 
                 desc = new TextView(PluginMarketActivity.this);
-                desc.setTextSize(11f);
+                desc.setTextSize(12f);
                 desc.setTextColor(Ui.SUB);
                 desc.setPadding(0, Ui.dp(PluginMarketActivity.this, 6), 0, 0);
                 desc.setMaxLines(3);
@@ -395,6 +388,7 @@ public class PluginMarketActivity extends Activity {
                 btn = new TextView(PluginMarketActivity.this);
                 btn.setTextSize(12f);
                 btn.setGravity(Gravity.CENTER);
+                btn.setMinHeight(Ui.dp(PluginMarketActivity.this, 40));
                 btn.setPadding(0, Ui.dp(PluginMarketActivity.this, 8),
                         0, Ui.dp(PluginMarketActivity.this, 8));
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
@@ -408,7 +402,7 @@ public class PluginMarketActivity extends Activity {
             boolean isInstalled = installed.contains(h.name);
 
             name.setText(h.name);
-            name.setTextColor(isInstalled ? 0xFF4CAF50 : Ui.TEXT);
+            name.setTextColor(isInstalled ? Ui.ok() : Ui.TEXT);
 
             String d = h.description == null || h.description.isEmpty()
                     ? "（作者没写描述）" : h.description;
@@ -418,12 +412,12 @@ public class PluginMarketActivity extends Activity {
             if (isInstalled) {
                 btn.setText("已装 · 卸载");
                 btn.setTextColor(Ui.WARN);
-                btn.setBackground(Ui.round(0x00000000, Ui.STROKE, 10, PluginMarketActivity.this));
+                btn.setBackground(Ui.round(0x00000000, Ui.STROKE, 12, PluginMarketActivity.this));
                 btn.setOnClickListener(v -> confirmRemove(h.name));
             } else {
                 btn.setText("安装");
                 btn.setTextColor(Color.WHITE);
-                btn.setBackground(Ui.round(Ui.ACCENT, 0, 10, PluginMarketActivity.this));
+                btn.setBackground(Ui.round(Ui.ACCENT, 0, 12, PluginMarketActivity.this));
                 btn.setOnClickListener(v -> confirmInstall(h.name));
             }
             return card;

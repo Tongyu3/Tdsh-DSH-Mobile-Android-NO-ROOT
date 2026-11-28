@@ -123,6 +123,8 @@ public final class BallWindow {
      * 这也是它不再是个 Service 的原因，见类注释。
      */
     public static synchronized void show(Context c) {
+        // 原子岛与悬浮球不可共存：打开悬浮球自动关闭原子岛
+        try { HudOverlayService.stop(c); } catch (Throwable ignore) { }
         setEnabled(c, true);        // 用户/通知栏主动打开 → 记成"开启"
         if (sInstance != null) {
             sInstance.attachIfNeeded();
@@ -305,6 +307,7 @@ public final class BallWindow {
                 android.util.Log.w("DSH_BALL", "读阶段文案配置失败，用内置表", t);
             }
             String text = BallStage.text(stage, custom);
+            DshService.setLiveStage(stage, text);
             if (stageThrottle.shouldUpdate(stage, text, now)) {
                 boolean changed = stage != stageNow;
                 int from = stageNow;
@@ -699,7 +702,7 @@ public final class BallWindow {
              * 具体哪边由 {@link #bubbleOnLeft} 决定，切边时改 gravity。
              */
             dotLp = new FrameLayout.LayoutParams(dotSize(), dotSize());
-            dotLp.gravity = Gravity.TOP | Gravity.END;
+            dotLp.gravity = Gravity.CENTER_VERTICAL | Gravity.END;
             root.addView(dotView, dotLp);
             bubLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -981,9 +984,21 @@ public final class BallWindow {
         final int screenH = app.getResources().getDisplayMetrics().heightPixels;
         final int D = dotSize();
 
+        // ④ 先钳位球心坐标（ballX/ballY 是唯一真值），再按所在半屏决定窗口锚边
+        int minY = topSafeOffset();
+        ballX = Math.max(0, Math.min(ballX, Math.max(0, screenW - D)));
+        ballY = Math.max(minY, Math.min(ballY, Math.max(minY, screenH - D)));
+        final boolean rightAnchor = (ballX + D / 2) >= screenW / 2;
+        if (rightAnchor != bubbleOnLeft || dotLp == null || bubLp == null) {
+            bubbleOnLeft = rightAnchor;
+            applyBubbleSide();
+        }
+
         int w, h, x, y, flags, format;
+        int grav = Gravity.TOP | (rightAnchor ? Gravity.END : Gravity.START);
         switch (newMode) {
             case MODE_FULL:
+                grav = Gravity.TOP | Gravity.START;
                 w = (int) (screenW * 0.94f);
                 h = (int) (screenH * 0.72f);
                 // 整屏界面要能打字 → **去掉 FLAG_NOT_FOCUSABLE**，且必须不透明
@@ -993,8 +1008,8 @@ public final class BallWindow {
                 dotView.setVisibility(View.GONE);
                 bubbleView.setVisibility(View.GONE);
                 fullView.setVisibility(View.VISIBLE);
-                x = lp.x;
-                y = lp.y;
+                x = Math.max(0, (screenW - w) / 2);
+                y = Math.max(minY, (screenH - h) / 2);
                 break;
 
             case MODE_BUBBLE: {
@@ -1008,21 +1023,19 @@ public final class BallWindow {
                 int bh = Math.max(1, bubbleView.getMeasuredHeight());
                 int gap = dp(8);
 
-                /*
-                 * ② 定边：球在屏幕右半区 → 气泡放左边；左半区 → 放右边。
-                 * 这样气泡永远往"屏幕里"长，不会顶出去；尾巴也永远朝着球。
-                 */
-                boolean wantLeft = (ballX + D / 2) >= screenW / 2;
-                if (wantLeft != bubbleOnLeft || dotLp == null || bubLp == null) {
-                    bubbleOnLeft = wantLeft;
-                    applyBubbleSide();
-                }
-
-                w = D + gap + bw;
+                w = Math.min(screenW, D + gap + bw);
                 h = Math.max(D, bh);
-                // ③ 窗口位置：由球的锚点 + 气泡尺寸纯函数算出（不做任何反推）
-                x = bubbleOnLeft ? (ballX + D - w) : ballX;
+                /*
+                 * 关键（2026-11-27 根治边缘开关气泡抽搐）：
+                 * 球在右半屏时使用 Gravity.TOP|Gravity.END，lp.x = 距右边距（screenW - (ballX + D)）。
+                 * 于是展开/收起气泡时 lp.x 改变为 **0 px**，窗口右边缘与球严格锁死在同一物理像素上，
+                 * 绝不会因为 WMS 位置更新与 Surface 尺寸变化不同步而出现 1 帧向左跳动抽搐！
+                 * 球在左半屏时用 Gravity.TOP|Gravity.START，lp.x = ballX，同样 0 px 漂移。
+                 */
+                x = rightAnchor ? Math.max(0, screenW - (ballX + D)) : ballX;
+                if (x + w > screenW) x = Math.max(0, screenW - w);
                 y = ballY + D / 2 - h / 2;
+                y = Math.max(minY, Math.min(y, Math.max(minY, screenH - h)));
 
                 flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
@@ -1036,7 +1049,7 @@ public final class BallWindow {
             default:
                 w = D;
                 h = D;
-                x = ballX;
+                x = rightAnchor ? Math.max(0, screenW - (ballX + D)) : ballX;
                 y = ballY;
                 flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
@@ -1047,32 +1060,18 @@ public final class BallWindow {
                 break;
         }
 
-        // ④ 只用 ballX/ballY 做钳位（它俩是唯一真值），再算最终的窗口位置
-        int minY = topSafeOffset();
-        ballX = Math.max(0, Math.min(ballX, Math.max(0, screenW - D)));
-        ballY = Math.max(minY, Math.min(ballY, Math.max(minY, screenH - D)));
-        if (newMode == MODE_BUBBLE) {
-            x = bubbleOnLeft ? (ballX + D - w) : ballX;
-            y = ballY + D / 2 - h / 2;
-            // 气泡比球宽得多，钳一下别让它顶出屏幕；**但不是改 ballX**（那才是摆动之源）
-            x = Math.max(0, Math.min(x, Math.max(0, screenW - w)));
-            y = Math.max(0, Math.min(y, Math.max(0, screenH - h)));
-        } else if (newMode == MODE_DOT) {
-            x = ballX;
-            y = ballY;
-        }
-
         /*
          * ⑤ 幂等短路：目标与当前完全一致就不动。
-         * 这一条是"左右摆"的根治手段 —— 摆动的本质就是每拍都做了一次
-         * "位置略有不同"的 updateViewLayout。
          */
         boolean same = (mode == newMode)
+                && lp.gravity == grav
                 && lp.width == w && lp.height == h
                 && lp.x == x && lp.y == y
                 && lp.flags == flags && lp.format == format;
         if (same) return;
 
+        final boolean openingBubble = (mode != MODE_BUBBLE && newMode == MODE_BUBBLE);
+        lp.gravity = grav;
         lp.width = w;
         lp.height = h;
         lp.x = x;
@@ -1083,22 +1082,6 @@ public final class BallWindow {
         try { if (wm != null && root != null) wm.updateViewLayout(root, lp); } catch (Throwable t) {
             Log.w(TAG, "切换形态失败", t);
         }
-        /*
-         * ⚠️ **同步把子 View 按新尺寸排一遍** —— 这是"打开气泡时球会抽一下"的根治手段。
-         *
-         * 症状（2026-10-15 用户第二段录屏 f05 抓到）：打开气泡的那一帧里**球整个消失**，
-         * 下一帧才回到右边。
-         *
-         * 原因：窗口从 120 宽变成 411 宽。`updateViewLayout` 只是把"窗口要改尺寸"排进
-         * WMS 的队列，本帧的 FrameLayout **还是旧的 120 宽**在排子 View；而球是
-         * `gravity=TOP|END` —— 旧宽度下它贴着窗口**左边**。窗口表面这一帧已经按新尺寸
-         * 合成了，于是球被画在窗口左缘，正好落在气泡底下（气泡后 add，盖在球上面），
-         * 屏幕上就是"球没了"。等下一帧真正重排，球才跳到右边。
-         *
-         * 改法：改完 lp 立刻用新宽高手动 measure+layout 一次。这样本帧的子 View 位置
-         * 就已经是对的，不存在"窗口是新的、内容还是旧的"这一帧。
-         * 后面 ViewRootImpl 自己的那次 traverse 是幂等的，不会重复开销。
-         */
         try {
             if (root != null && w > 0 && h > 0) {
                 root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
@@ -1106,6 +1089,13 @@ public final class BallWindow {
                 root.layout(0, 0, w, h);
             }
         } catch (Throwable ignore) { }
+        if (openingBubble && animate && bubbleView != null && !HighFps.isPowerSave(app)) {
+            bubbleView.animate().cancel();
+            bubbleView.setAlpha(0f);
+            bubbleView.animate().alpha(1f).setDuration(120).start();
+        } else if (bubbleView != null) {
+            bubbleView.setAlpha(1f);
+        }
         if (newMode == MODE_FULL && web != null) {
             String url = DshService.getUrl();
             if (url != null && !url.isEmpty() && !url.equals(web.getUrl())) web.loadUrl(url);
@@ -1134,7 +1124,7 @@ public final class BallWindow {
      */
     private void applyBubbleSide() {
         if (dotLp != null) {
-            dotLp.gravity = Gravity.TOP | (bubbleOnLeft ? Gravity.END : Gravity.START);
+            dotLp.gravity = Gravity.CENTER_VERTICAL | (bubbleOnLeft ? Gravity.END : Gravity.START);
             dotLp.width = dotSize();
             dotLp.height = dotSize();
             dotLp.topMargin = 0;

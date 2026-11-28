@@ -17,6 +17,18 @@ public final class NodeInfo {
 
     private NodeInfo() { }
 
+    /** 容器里 Node 的发布版本号（Region 的下载地址、testNode / NodeMigrate 的自检都用它）。 */
+    public static final String NODE_VERSION = "v24.22.3";
+
     /** 容器里 Node 的版本目录名（与 rootfs 的 /opt 下那一个一致）。 */
-    public static final String NODE_DIR = "node-v22.23.2-linux-arm64";
+    public static final String NODE_DIR = "node-" + NODE_VERSION + "-linux-arm64";
+
+    /** 官方 linux-arm64 包的确切字节数（实测：官方源 200，npmmirror 302 跳转可下）。 */
+    public static final long NODE_ARCHIVE_BYTES = 58051304L;
+
+    /** 归档最小可信体积：小于它一定是下载被截断（约为整包的 96%，半截包必然更小）。 */
+    public static final long NODE_MIN_BYTES = 56_000_000L;
+
+    /** 上一代 Node 的目录名（老用户容器里还是它，升级时由 NodeMigrate 迁走）。 */
+    public static final String OLD_NODE_DIR = "node-v22.23.2-linux-arm64";
 }

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 快捷方式/通知图标可选配色。由 tools 里的生成脚本产出，手改请同步 IconSwitcher.java -->
+    <color name="icon_bg_white">#FFFFFF</color>
+    <color name="icon_bg_sky">#DCE9FF</color>
+    <color name="icon_bg_mint">#D8F3F0</color>
+    <color name="icon_bg_lilac">#E8E0FF</color>
+    <color name="icon_bg_peach">#FFE8D6</color>
+    <color name="icon_bg_forest">#DCF5E3</color>
+    <color name="icon_bg_navy">#0B1B33</color>
+    <color name="icon_bg_ink">#14161A</color>
+    <color name="icon_accent_white">#2F6BFF</color>
+    <color name="icon_accent_sky">#2F6BFF</color>
+    <color name="icon_accent_mint">#0E8C7F</color>
+    <color name="icon_accent_lilac">#6B4CE6</color>
+    <color name="icon_accent_peach">#E07A2F</color>
+    <color name="icon_accent_forest">#1F8A4C</color>
+    <color name="icon_accent_navy">#5B8CFF</color>
+    <color name="icon_accent_ink">#9AA3AF</color>
+</resources>

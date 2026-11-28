@@ -12,6 +12,16 @@
 // 所以 DSH 升级后依然有效（选择器只依赖结构，不依赖 CSS Module 的哈希类名）。
 (function () {
   var W = window;
+  /*
+   * 「已激活」标记（2026-11-26）。
+   *
+   * 本文件现在有**两条投递路径**：① dsh-mobile-ui 插件（DSH 的客户端模块系统，
+   * 启动图自动加载，随插件更新）；② App 在 onPageFinished 里的兜底注入。
+   * 两条路都执行同一个 IIFE。App 侧注入前会先看这个标记：
+   * 插件已经把它设为 true → App 侧跳过，避免监听器注册两次、CSS 双份。
+   * 标记必须在幂等守卫**之前**设：插件路径走到这里就说明代码已就位。
+   */
+  W.__dshMobileUiActive = true;
   // 幂等守卫。迭代调试时可以先设 window.__dshMobileForce = true 再注入本文件，
   // 否则会调用上一次注入留下的旧闭包（旧 CSS / 旧逻辑），改了却看不到效果。
   if (W.__dshMobilePatch && !W.__dshMobileForce) { W.__dshMobilePatch(); return; }
@@ -31,6 +41,52 @@
    */
   var NARROW_PX = 900;
   /*
+   * 更稳的"这是不是窄屏"判据（2026-11-25，修设置页偶发横版）。
+   *
+   * 只看 window.innerWidth 不可靠：WebView 的 viewport 异常（默认 980、桌面模式）、
+   * 显示大小被调小、折叠屏切换时，innerWidth 会大于真实屏宽，于是补丁判成"宽屏"、
+   * 设置页就退回桌面左右两栏。这里取四个来源的**最小值**，再用"触屏 + 物理短边<600"兜底。
+   * 平板（短边>=600）与横屏大屏的判定与以前完全一致。
+   */
+  function narrowNow() {
+    var ws = [], v;
+    try { v = window.innerWidth; if (v > 0) ws.push(v); } catch (e0) { }
+    try { v = screen && screen.width; if (v > 0) ws.push(v); } catch (e1) { }
+    try { v = document.documentElement.clientWidth; if (v > 0) ws.push(v); } catch (e2) { }
+    try { v = window.visualViewport && window.visualViewport.width; if (v > 0) ws.push(v); } catch (e3) { }
+    var w = ws.length ? Math.min.apply(null, ws) : (window.innerWidth || 0);
+    if (w < NARROW_PX) return true;
+    try {
+      if (window.matchMedia && window.matchMedia('(pointer:coarse)').matches) {
+        var sw = screen.width, sh = screen.height;
+        if (sw > 0 && sh > 0 && Math.min(sw, sh) < 600) return true;
+      }
+    } catch (e4) { }
+    return false;
+  }
+  /** head 里必须有 width=device-width,initial-scale=1：没有就补，有但不对就纠正（所有 viewport meta 一并改）。 */
+  function ensureViewport() {
+    try {
+      var head = document.head || document.getElementsByTagName('head')[0];
+      if (!head) return;
+      var want = 'width=device-width,initial-scale=1';
+      var metas = document.querySelectorAll('meta[name="viewport"]');
+      if (!metas.length) {
+        var m = document.createElement('meta');
+        m.setAttribute('name', 'viewport');
+        m.setAttribute('content', want);
+        head.appendChild(m);
+        return;
+      }
+      for (var i = 0; i < metas.length; i++) {
+        var c = (metas[i].getAttribute('content') || '').replace(/\s+/g, '').toLowerCase();
+        var okW = /(^|,)width=device-width(,|$)/.test(c);
+        var okS = /(^|,)initial-scale=1(\.0)?(,|$)/.test(c);
+        if (!(okW && okS)) metas[i].setAttribute('content', want);
+      }
+    } catch (e) { }
+  }
+  /*
    * 顶部布局与轮询的统一参数。
    *
    * 之前这三个数字散在三处硬写（6 / 800 / 15），改一处就把另一处碰歪 ——
@@ -41,11 +97,49 @@
   var RAIL_NUDGE  = 0;          // 悬浮鲸鱼相对内容基准的微调（当前为 0）
 
   /*
-   * 定时器回收：以前 setInterval 只挂不清，WebView 重载一次就多一套计时器，
-   * 越用越费电。现在统一走这个包装，页面卸载时全清。
+   * 定时器回收 + 低电量降频（2026-11-27 适配低电量模式）。
+   * 以前 setInterval 只挂不清，WebView 重载一次就多一套计时器，越用越费电。
+   * 低电量模式下按 lowMul（默认 3 倍）跳过多余轮询周期，避免降频 CPU 被轮询打满。
    */
+  var lowPower = false;
+  function detectInitialLowPower() {
+    try {
+      if (W.DshAndroid && W.DshAndroid.isPowerSaveMode) return !!W.DshAndroid.isPowerSaveMode();
+    } catch (e) { }
+    try {
+      if (W.matchMedia && W.matchMedia('(prefers-reduced-motion:reduce)').matches) return true;
+    } catch (e2) { }
+    return false;
+  }
+  function setLowPower(on) {
+    lowPower = !!on;
+    try {
+      var r = document.documentElement;
+      if (!r) return;
+      if (lowPower) {
+        if (r.getAttribute('data-dsh-low-power') !== '1') r.setAttribute('data-dsh-low-power', '1');
+      } else if (r.hasAttribute('data-dsh-low-power')) {
+        r.removeAttribute('data-dsh-low-power');
+      }
+    } catch (e) { }
+  }
+  W.__dshSetLowPower = setLowPower;
+  setLowPower(detectInitialLowPower());
+
   var timers = [];
-  function every(fn, ms) { var h = setInterval(fn, ms); timers.push(h); return h; }
+  function every(fn, ms, lowMul) {
+    var mul = lowMul > 1 ? lowMul : 3;
+    var step = 0;
+    var h = setInterval(function () {
+      if (lowPower) {
+        step = (step + 1) % mul;
+        if (step !== 0) return;
+      }
+      fn();
+    }, ms);
+    timers.push(h);
+    return h;
+  }
   /*
    * 页面不在前台时**不做**这些周期性校准（2026-10 发热优化）。
    * 用户切到别的 App / 息屏后，WebView 仍会按计时器醒来跑 JS —— 白花 CPU 和电，
@@ -92,6 +186,25 @@
     'html,body,a,button,[role="button"],[role="treeitem"],input,textarea,'
         + '[contenteditable="true"]{touch-action:manipulation!important;}',
     /*
+     * ══════════ 低电量模式降载（2026-11-27）══════════
+     * 系统开启省电模式后 CPU 降频且刷新率锁 60Hz，长过渡动画、毛玻璃滤镜与大面积阴影
+     * 会让软件/低频 GPU 合成持续掉帧。这里统一收短过渡与关闭阴影/滤镜，保流畅优先。
+     */
+    'html[data-dsh-low-power="1"],html[data-dsh-low-power="1"] *{',
+    '  scroll-behavior:auto!important;',
+    '  backdrop-filter:none!important;-webkit-backdrop-filter:none!important;',
+    '}',
+    'html[data-dsh-low-power="1"] *,html[data-dsh-low-power="1"] *::before,html[data-dsh-low-power="1"] *::after{',
+    '  transition-duration:.01ms!important;transition-delay:0ms!important;',
+    '  animation-duration:.01ms!important;animation-iteration-count:1!important;',
+    '}',
+    'html[data-dsh-low-power="1"] #dsh-rail-btn,'
+        + 'html[data-dsh-low-power="1"] [class*="sidebarCol"],'
+        + 'html[data-dsh-low-power="1"] [data-slot="sidebar"] [role="dialog"],'
+        + 'html[data-dsh-low-power="1"] [data-sidebar-right-panel]{',
+    '  box-shadow:none!important;',
+    '}',
+    /*
      * ⚠️ 必须用 :has(> nav) 把"设置弹窗"和其它弹窗区分开。
      *
      * 之前的写法是裸的 [role="dialog"]，结果把**所有**浮层都改成了
@@ -103,18 +216,18 @@
      * 实测修前 标题[4,3,116,412] 分隔线[120,3,116,410] 明细[235,3,97,420]，
      * 修后 恢复成纵向堆叠、宽 275。
      */
-    'html[data-dsh-mobile="1"] [role="dialog"]:has(>nav){',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav){',
     '  width:100vw!important;max-width:100vw!important;',
     '  height:100dvh!important;max-height:100dvh!important;',
     '  border-radius:0!important;margin:0!important;',
     '  display:flex!important;flex-direction:row!important;',
     '}',
     /* 左栏：列表态占满整宽 */
-    'html[data-dsh-mobile="1"] [role="dialog"]:has(>nav)>nav{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>nav{',
     '  width:100%!important;flex:1 1 auto!important;min-width:0!important;',
     '}',
     /* 右栏：详情态占满整宽 */
-    'html[data-dsh-mobile="1"] [role="dialog"]:has(>nav)>div{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>div{',
     '  width:100%!important;flex:1 1 auto!important;min-width:0!important;',
     '}',
     /*
@@ -132,12 +245,12 @@
      * 反过来写之后，弹窗一出现（此时 <html data-dsh-mobile="1"> 早就有了）
      * 右栏就已经是隐藏的，闪不出来。
      */
-    'html[data-dsh-mobile="1"]:not([data-dsh-view="detail"]) [role="dialog"]:has(>nav)>div{display:none!important;}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]):not([data-dsh-view="detail"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>div{display:none!important;}',
     /* 详情态：藏左栏 */
-    'html[data-dsh-mobile="1"][data-dsh-view="detail"] [role="dialog"]:has(>nav)>nav{display:none!important;}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"])[data-dsh-view="detail"] [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>nav{display:none!important;}',
     /* 分类按钮拉满宽度，好点；但要排除我们自己注入的返回按钮，
        否则它会被这条规则撑到屏幕外 */
-    'html[data-dsh-mobile="1"] [role="dialog"]:has(>nav)>nav button:not([data-dsh-close]){width:100%!important;}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>nav button:not([data-dsh-close]){width:100%!important;}',
     'html[data-dsh-mobile="1"] [data-dsh-close]{width:auto!important;flex:0 0 auto!important;}',
     /*
      * 内容区内部：让它真正吃到整屏宽度。
@@ -146,19 +259,19 @@
      * padding 会被加在宽度之外（实测 360 + 24×2 = 408px），右侧直接被切掉。
      * 所以必须同时改 box-sizing，并把 max-width 收到 100%（而不是 none）。
      */
-    'html[data-dsh-mobile="1"] [role="dialog"]:has(>nav)>div,',
-    'html[data-dsh-mobile="1"] [role="dialog"]:has(>nav)>div *{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>div,',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>div *{',
     '  box-sizing:border-box!important;',
     '  max-width:100%!important;',
     '}',
-    'html[data-dsh-mobile="1"] [role="dialog"]:has(>nav)>div>div{width:100%!important;}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>div>div{width:100%!important;}',
     /* 分类列表的标题行：让"设置"和返回按钮分居两侧 */
-    'html[data-dsh-mobile="1"] [role="dialog"]:has(>nav)>nav>div:first-child{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>nav>div:first-child{',
     '  display:flex!important;align-items:center!important;',
     '  justify-content:space-between!important;width:100%!important;',
     '}',
     /* 标题与按钮都不许被压缩，否则「设置」会被挤成一字一行 */
-    'html[data-dsh-mobile="1"] [role="dialog"]:has(>nav)>nav>div:first-child>*{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav)>nav>div:first-child>*{',
     '  flex:0 0 auto!important;white-space:nowrap!important;',
     '}',
     /* 返回按钮 */
@@ -167,6 +280,55 @@
     '  margin-right:8px;padding:4px 12px;border-radius:8px;',
     '  border:1px solid rgba(255,255,255,.28);background:transparent;',
     '  color:inherit;font-size:13px;line-height:1.4;cursor:pointer;',
+    '}',
+    /*
+     * ★★★ 老 WebView 兜底（2026-10-27，用户发来 iQOO Neo3 的截图）：
+     *     设置弹窗里左栏照常、右栏被挤成一条竖线，中文一字一行
+     *     （"设置权限 / 完全权限 / 语言 / 外观"全竖着排）。
+     *
+     * 根因：上面那 14 条规则全靠 `:has(> nav)` 选中"设置弹窗"，
+     * 而 `:has()` 要 Chrome 105+。那台机器的 WebView 更老 →
+     * **整套设置弹窗样式静默失效**（没有报错、也没有降级），
+     * 弹窗退回 DSH 原生两栏布局：360dp 屏上右栏只剩一百来 dp，
+     * DSH 自己的设置行是「标签 + 控件」两端对齐，控件不换行 →
+     * 标签被压到最小内容宽度（中文最小就是一列一个字）。
+     *
+     * 判据（截图里能直接看到的两个铁证）：
+     *   · 标题行「设置 返回」紧挨在一起 —— 我们的 space-between 没生效；
+     *   · 左栏分类行是 DSH 原生样式，不是我们拉满的整宽按钮。
+     *
+     * 兜底做法：加一套**属性选择器**版本，属性由 JS 打（见 tagSettingsDialogs()），
+     * 任何版本的 WebView 都认。上面那套保留不动 —— 新机器上它更早生效（纯 CSS，
+     * 不用等 JS），老的靠这一套。
+     *
+     * ⚠️ 高度也补了 `100vh`：`dvh` 要 Chrome 108+，老机器上会整条被丢掉。
+     */
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]{',
+    '  width:100vw!important;max-width:100vw!important;',
+    '  height:100vh!important;max-height:100vh!important;',
+    '  border-radius:0!important;margin:0!important;',
+    '  display:flex!important;flex-direction:row!important;',
+    '}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]>nav{',
+    '  width:100%!important;flex:1 1 auto!important;min-width:0!important;',
+    '}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]>div{',
+    '  width:100%!important;flex:1 1 auto!important;min-width:0!important;',
+    '}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]):not([data-dsh-view="detail"]) [role="dialog"][data-dsh-settings]>div{display:none!important;}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"])[data-dsh-view="detail"] [role="dialog"][data-dsh-settings]>nav{display:none!important;}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]>nav button:not([data-dsh-close]){width:100%!important;}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]>div,',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]>div *{',
+    '  box-sizing:border-box!important;max-width:100%!important;',
+    '}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]>div>div{width:100%!important;}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]>nav>div:first-child{',
+    '  display:flex!important;align-items:center!important;',
+    '  justify-content:space-between!important;width:100%!important;',
+    '}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]>nav>div:first-child>*{',
+    '  flex:0 0 auto!important;white-space:nowrap!important;',
     '}',
     /*
      * 提问卡片（ask_user_question）的底部按钮行：
@@ -221,7 +383,14 @@
      * 只剩 DSH 自带的侧边栏图标（2026-10-17 踩到，已撤）。
      */
     /* 用淡出+缩小代替 display 切换，才有过渡动画 */
-    'body:not([data-dsh-rail-hidden="1"]) #dsh-rail-btn{',
+    /*
+     * ⚠️ 0.2.2 上这条**不能生效**（2026-11-05 用户报「按按钮按不出抽屉」）。
+     * 新内核的抽屉状态是它自己的 data-sidebar-collapsed，我们的 data-dsh-rail-hidden
+     * 只是个残留标记；一旦它被清掉（切到宽屏再切回来就会），鲸鱼就淡出成
+     * opacity:0 + pointer-events:none —— 用户看得见按钮位置却点不动任何东西。
+     * 所以只在老内核上保留这条淡出。
+     */
+    'html:not([data-dsh-v22="1"]) body:not([data-dsh-rail-hidden="1"]) #dsh-rail-btn{',
     '  opacity:0;transform:scale(.8);pointer-events:none;',
     '}',
     /* 侧边栏隐藏时，DSH 自带的「打开侧边栏」按钮会飘到右上角（重复且碍眼），
@@ -271,7 +440,7 @@
        行也钉在第 1 行 —— DSH 展开态会把 centerCol 排到第 2 行并压成 0 高，
        钉住之后它永远在主行、永远满高。（不覆盖 grid-template-rows，
        保留 DSH 自己的行定义，只靠 grid-row 定位，改动面更小。） */
-    'html[data-dsh-mobile="1"] [data-dsh-frame]>[class*="sidebarCol"]{grid-column:1!important;grid-row:1!important;}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22="1"]) [data-dsh-frame]>[class*="sidebarCol"]{grid-column:1!important;grid-row:1!important;}',
     'html[data-dsh-mobile="1"] [data-dsh-frame]>[class*="centerCol"]{grid-column:2!important;grid-row:1!important;}',
     'html[data-dsh-mobile="1"] [data-dsh-frame]>[class*="rightbarCol"]{grid-column:3!important;grid-row:1!important;}',
     /*
@@ -281,7 +450,7 @@
      * 视觉上就是"一个页面被横向压扁、同时露出下面的另一个页面"。
      * transform 是合成层动画，既平滑又完全不触碰布局。
      */
-    'html[data-dsh-mobile="1"] [class*="sidebarCol"]{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22="1"]) [class*="sidebarCol"]{',
     '  position:fixed!important;left:0;top:0;bottom:0;',
     '  width:280px!important;max-width:82vw!important;min-width:0!important;',
     /*
@@ -322,14 +491,49 @@
      * 触发它的路径还特别日常：平板的内联侧边栏里点一下某个会话，
      * patchDrawerAutoClose 就会调 requestRail(true)（它原来是给手机写的）。
      */
-    'html[data-dsh-mobile="1"] body:not([data-dsh-rail-hidden="1"]) [class*="sidebarCol"]{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22="1"]) body:not([data-dsh-rail-hidden="1"]) [class*="sidebarCol"]{',
     '  transform:none!important;',
     '}',
-    'html[data-dsh-mobile="1"] body[data-dsh-rail-hidden="1"] [class*="sidebarCol"]{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22="1"]) body[data-dsh-rail-hidden="1"] [class*="sidebarCol"]{',
     '  transform:translateX(-100%)!important;box-shadow:none;',
     '}',
     /*
-     * 隐藏 DSH 的气泡提示（气泡组件的类名里都带 `_bubble_`）。
+     * 关掉 DSH 0.2.2 自带的「手机/平板布局」，交互仍旧走本补丁（2026-11-05）。
+     *
+     * 0.2.2 起，视口窄于 768px 时 DSH 自己会切到官方窄屏模式：
+     * 给 frame 打 data-sidebar-drawer / data-sidebar-collapsed，
+     * 盖一层 drawerMask 遮罩，并用它自己的 narrowExpanded 状态接管侧栏收起/展开。
+     * 用户觉得那套不顺手，要求保留现在这一套 —— 所以只留官方的 DOM，
+     * 视觉与状态全部交回本补丁。
+     *
+     * 实测（真机 0.2.2-rc.1）：frame 上同时挂着 data-sidebar-drawer 和
+     * data-sidebar-collapsed，官方 CSS 用 visibility:hidden 把侧栏藏死；
+     * 本补丁是靠 transform 平移，两边状态一旦错开就会出现
+     * 「点了鲸鱼、侧栏还是不出现」—— 所以强制可见，位移仍由本补丁控制。
+     */
+    /*
+     * 遮罩（2026-11-05 改）：它不只是"变暗那一层"，还是**点空白处收起抽屉的点击捕手**。
+     * 之前为了不挡视线写成 display:none，结果用户点抽屉右边完全没反应。
+     * 现在：留着它、但把颜色和模糊都抹掉 —— 视觉上不存在，点击照样能收抽屉。
+     */
+    'html[data-dsh-mobile="1"] [class*="drawerMask"]{',
+    '  background:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;',
+    '}',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22="1"]) [data-sidebar-drawer] [class*="sidebarCol"]{',
+    '  visibility:visible!important;opacity:1!important;',
+    '}',
+    /*
+     * 鲸鱼按钮的落点（0.2.2 真机上它被顶部栏整个盖住）。
+     *
+     * 原落点是 left:8 / top:8，那是按 rc.3 的顶栏高度调的；
+     * 0.2.2 顶部栏更高（标题 + 视图 tab 两行）且 z-index 压在上面，
+     * 于是按钮既看不见也点不到 —— 用户报的「鲸鱼没了、会话打不开」就是它。
+     */
+    'html[data-dsh-mobile="1"] #dsh-rail-btn{',
+    '  z-index:1200!important;top:56px!important;left:10px!important;',
+    '}',
+    /*
+     * 隐藏 DSH 的浮动提示气泡（Tooltip 组件的 .bubble）。
      *
      * 两个独立的毛病都出在它身上：
      *  1) **点一下就不消失。** 桌面端它靠 mouseleave 关掉，触屏没有 hover，
@@ -339,11 +543,17 @@
      *      transform 会给 fixed 后代创建新的包含块 ——
      *      于是本该在左上角的气泡跑到右上角（用户截图里那个"打开侧边栏"）。
      *
-     * 它只是按钮的**名称标签**（内容是「复制」而不是「已复制」），
-     * 手机上既没有 hover 也不需要这层说明，纯噪音，直接全局隐藏。
-     * 用类名子串而不是 role="tooltip"：实测有的实例带 role、有的不带。
+     * ⚠️ 2026-11-07 线上事故：这条规则原本写的是 `[class*="_bubble_"]`，
+     * 把**用户自己发的消息气泡**也一起藏了 —— 0.2.2 的用户消息用的是
+     * `dsh-client-ui-primitives` 里的 `UserMessageBubble.module.css`，
+     * 类名同样带 `_bubble_`（真机实测 `_bubble_1sgyj_1`）。症状就是
+     * 「用户发的消息完全不渲染、助手回复正常」（Xiaomi 24122RKC7C 报告）。
+     *
+     * 现在按 Tooltip 组件的**结构属性**定位：它的 .bubble 一定带 data-side
+     * （left/right/top/bottom，用来决定浮出方向），用户消息气泡没有这个属性。
+     * 不依赖哈希（哈希每个版本都变），也不依赖 role（有的实例不带 role）。
      */
-    '[class*="_bubble_"]{display:none!important;}',
+    '[class*="_bubble_"][data-side]{display:none!important;}',
     'html[data-dsh-mobile="1"] [role="tooltip"]{display:none!important;}',
     /*
      * 对话标题避让浮动鲸鱼：
@@ -431,10 +641,136 @@
      * 0.2.0 的 rowActions 里还多了「归档会话」「置顶会话」两个内联按钮，
      * 三个图标并排太挤，这里只留「…」（归档/置顶在菜单里也有）。
      */
-    'html[data-dsh-mobile="1"] [class*="sidebarCol"] [role="treeitem"]:not([aria-expanded]) [class*="rowActions"]{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22="1"]) [class*="sidebarCol"] [role="treeitem"]:not([aria-expanded]) [class*="rowActions"]{',
     '  display:inline-flex!important;',
     '}',
-    'html[data-dsh-mobile="1"] [class*="sidebarCol"] [role="treeitem"]:not([aria-expanded]) [class*="rowActions"] button:not([aria-label*="的操作"]){',
+    /*
+     * ───── 0.2.2 专用覆盖（2026-11-05 真机实测后加的）─────
+     *
+     * 1) 抽屉顶部透光：0.2.2 给 pI_x6G_sidebarCol 加了 32px 的 padding-top，
+     *    于是抽屉从标题栏下面才开始，上面露出一条聊天界面。
+     *    手机上没有理由留这条缝 —— 抽屉就该从窗口顶边开始。
+     */
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"] [class*="sidebarCol"]{',
+    '  padding-top:0!important;',
+    '}',
+    /*
+     * 上面那条其实**改不动**：0.2.2 给侧栏列的 padding-top 是内联 + !important，
+     * 内联 !important 连 CSS !important 都盖不过，JS 删掉后 React 又会立刻写回。
+     * 所以换个打法 —— 不跟它抢 padding，直接把抽屉面板自身往上拉、加高同样数值，
+     * 视觉效果等价，而且不受 React 重渲染影响。
+     */
+    /*
+     * 鲸鱼按钮的出现条件（2026-11-05 用户报「进别的界面它也不消失」）：
+     *   · 抽屉本身开着 → 它是关按钮的位置，藏掉（点空白/点鲸鱼都能收，藏掉更干净）；
+     *   · 任何**非侧栏**的弹窗（设置、插件页、预览…）开着 → 藏掉，别压在人家的标题上。
+     */
+    /*
+     * 鲸鱼按钮挂在 body 上（不是 frame 的子元素），所以判据必须用 :has() 去问 frame。
+     * 之前写成 [data-dsh-frame]:not(...) #dsh-rail-btn 根本选不中，用户才会看到
+     * 「抽屉打开了鲸鱼还在」。
+     */
+    'html[data-dsh-mobile="1"]:not([data-dsh-v21="1"]) body:has([data-dsh-frame]:not([data-sidebar-collapsed])) #dsh-rail-btn{',
+    '  display:none!important;',
+    '}',
+    'html[data-dsh-mobile="1"] body:has([role="dialog"]:not([data-shortcut-modal="sidebar"])) #dsh-rail-btn{',
+    '  display:none!important;',
+    '}',
+    /*
+     * 会话行右侧的「…」按钮（2026-11-05 用户报「点右侧直接进了会话，不弹菜单」）：
+     * 0.2.2 把它做成了 hover 才出现的 0 宽按钮，触屏没有 hover，于是永远点不到。
+     * 手机上让它常显、给足点击宽度。
+     */
+    'html[data-dsh-mobile="1"] [role="treeitem"] [class*="iconButton"]{',
+    '  width:auto!important;min-width:26px!important;opacity:1!important;',
+    '  pointer-events:auto!important;visibility:visible!important;display:inline-flex!important;',
+    '}',
+    /*
+     * 设置页（含插件/模型这些子页）铺不透明底色（2026-11-05 用户截图：
+     * 聊天壁纸透到插件页上，文字糊在图上没法看）。
+     * 用数据页自带的颜色变量，深色/浅色主题都跟着走。
+     */
+    'html[data-dsh-mobile="1"] [role="dialog"][data-dsh-page]{',
+    '  background:var(--dsw-alias-bg-base,#0b0e13)!important;',
+    '  backdrop-filter:none!important;-webkit-backdrop-filter:none!important;',
+    '}',
+    /*
+     * 设置整页往下让开状态栏（2026-11-05 用户："设置页面整体偏高"）。
+     *
+     * 它自己是 position:fixed;inset:0，body 的 padding-top 管不到它 ——
+     * 所以标题「设置」直接顶在状态栏上、右上角 × 有一半在状态栏后面。
+     * 用 --dsh-top-pad（= body 的 padding-top，由 padForStatusBar 每拍写一次）
+     * 整体下移同样的距离，横竖屏/不同状态栏高度都自动对齐。
+     */
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"] [role="dialog"][data-dsh-page]{',
+    '  margin-top:var(--dsh-top-pad,32px)!important;',
+    '  height:calc(100dvh - var(--dsh-top-pad,32px))!important;',
+    '  max-height:calc(100dvh - var(--dsh-top-pad,32px))!important;',
+    '}',
+    'html[data-dsh-mobile="1"] [role="dialog"][data-dsh-page] > *{',
+    '  background-color:var(--dsw-alias-bg-base,#0b0e13);',
+    '}',
+    'html[data-dsh-mobile="1"] [role="treeitem"] [class*="rowActions"]{',
+    '  opacity:1!important;pointer-events:auto!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"] [data-slot="sidebar"] > [role="dialog"]{',
+    '  margin-top:-32px!important;height:calc(100% + 32px)!important;max-height:none!important;',
+    '}',
+    /*
+     * 强制窄屏版式（2026-11-25）：仅当 apply() 判定为手机、但 DSH 原生
+     * @media (max-width:767px) 没命中时，才会有 data-dsh-force-narrow="1"。
+     * 此时把设置弹窗手动掰成原生窄屏的样子：单列 grid、nav 横向 tab、options 吃满宽。
+     * 选择器全部用类名通配（不依赖 CSS Module 哈希），不用 :has()；
+     * 弹窗识别沿用 data-dsh-page 标记（settingsDialog() 打的），0.2.1 旧内核逻辑不动。
+     */
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_panel"]{',
+    '  display:grid!important;',
+    '  grid-template-columns:minmax(0,1fr)!important;',
+    '  grid-template-rows:auto auto minmax(0,1fr)!important;',
+    '  width:100%!important;height:100%!important;',
+    '  max-width:none!important;max-height:none!important;',
+    '  border-radius:0!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_panel"] > *{',
+    '  grid-column:1!important;min-width:0!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_title"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_header"]{',
+    '  display:flex!important;align-items:center!important;',
+    '  width:100%!important;max-width:none!important;box-sizing:border-box!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_nav"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
+    '  width:100%!important;max-width:none!important;min-width:0!important;box-sizing:border-box!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_navList"]{',
+    '  display:flex!important;flex-direction:row!important;',
+    '  overflow-x:auto!important;overflow-y:hidden!important;',
+    '  width:100%!important;max-width:none!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_navList"] button{',
+    '  flex:1 0 auto!important;min-width:108px!important;justify-content:center!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
+    '  padding:0 16px 24px!important;overflow-y:auto!important;',
+    '}',
+    /*
+     * 2) 设置弹窗在 0.2.2 上**完全交给 DSH 原生**。
+     *
+     * 这里原本有三条想把「title / header / options 三项横排」掰成竖排的规则，
+     * 选择器写成了 `:not([data-dsh-v22="1"])[data-dsh-v22="1"]` —— 自相矛盾、
+     * 永远不会命中（一直是死代码）。而 0.2.2 自己就有
+     * `@media (width<=767px)` 的窄屏版式（nav 变横向 tab、options 吃满宽），
+     * 本机 360×780 实测原生就是对的，硬掰反而会把设置页挤坏。
+     * 所以这段直接删掉，别再拿它当"已经修过设置页"的证据。
+     *
+     * 2026-11-22 用户报的「设置界面无法正常显示」，实测根因在内核不在样式：
+     * 0.2.2-rc.1 的设置写盘整条路会抛
+     * `dsh: profile reload requires the root Include entry`，
+     * 于是点保存没反应、页面停在错误态 —— 换到 rc.5 后同一操作正常落盘
+     * （见 KernelUpgrade.BUNDLED_VERSION 的说明）。
+     */
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22="1"]) [class*="sidebarCol"] [role="treeitem"]:not([aria-expanded]) [class*="rowActions"] button:not([aria-label*="的操作"]){',
     '  display:none!important;',
     '}',
     /*
@@ -447,7 +783,80 @@
     'body:has([data-sidebar-right-panel][data-sidebar-right-open]) #dsh-rail-btn,',
     'body:has([data-plugin-panel]) #dsh-rail-btn{',
     '  display:none!important;',
-    '}',  ].join('\n');
+    '}',
+    /*
+     * 同一件事的**老 WebView 兜底**（2026-10-27，和设置弹窗那次同一个根因）：
+     * 上面两条用 `:has()`，Chrome 105 以下整条规则被丢弃 ——
+     * 于是右侧栏/插件页打开时鲸鱼照样压在关闭按钮上。
+     * 属性由 JS 打（tagOverlayState()），任何版本都认。
+     */
+    'body[data-dsh-right-open] #dsh-rail-btn,',
+    'body[data-dsh-plugin-open] #dsh-rail-btn{',
+    '  display:none!important;',
+    '}',
+    /*
+     * ⚠️ 但 0.2.2 的插件页**必须留着鲸鱼**（2026-11-05 用户报「按按钮按不出抽屉」）。
+     *
+     * 那个页面顶部只有「刷新 / 添加插件」，没有任何回到对话或唤出抽屉的控件：
+     * 鲸鱼一藏，左上角就是一个死区 —— 用户怎么点都没反应，只能靠系统返回键。
+     * 新内核的页标题（H1）在 y≈68、鲸鱼在 y=32..72，只压住标题顶部 4px，
+     * 干脆再缩到 32×32（底边 64）就完全让开了。
+     */
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"] body[data-dsh-plugin-open] #dsh-rail-btn,',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"] body:has([data-plugin-panel]) #dsh-rail-btn{',
+    '  display:flex!important;width:32px!important;height:32px!important;min-width:32px!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"] body[data-dsh-plugin-open] #dsh-rail-btn svg,',
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"] body:has([data-plugin-panel]) #dsh-rail-btn svg{',
+    '  width:18px!important;height:18px!important;',
+    '}',
+    /*
+     * 头部左侧已经有 DSH 自己的图标（用户手机上是一枚方形鲸鱼徽标）时，
+     * 我们的浮动鲸鱼就**让位**：那个图标由 JS 接管成抽屉开关（见 patchHeaderLeading）。
+     * 两个图标叠在同一个像素位置，用户看到的就是"畸形"，点下去还得分不清点到了谁。
+     */
+    'html[data-dsh-mobile="1"][data-dsh-v22="1"] body[data-dsh-header-lead="1"] #dsh-rail-btn{',
+    '  display:none!important;',
+    '}',
+    /*
+     * ── 0.2.1-rc.x（data-dsh-v21=1）：自己把它做成覆盖式抽屉 ────────────────
+     *
+     * 新内核 0.2.2 的侧栏是 [data-sidebar-drawer] 抽屉，交给 DSH 自己就行；
+     * 但 0.2.1-rc.x（npm 上 latest 那一档、也是用户机器上实际在跑的那一档）
+     * 侧栏仍是**栅格里的常驻列**：收起 = 56px 图标轨，展开 = 280px 挤在旁边。
+     * 而我们把栅格钉成 `0px 1fr 0px` → 那一列宽度为 0：
+     *   · 图标轨被裁掉，用户看到左上角一片死区；
+     *   · DSH 的「打开侧边栏」按钮也在里面（0×0），点什么都没反应。
+     * 这就是 2026-11-05 用户报的「按按钮打不开抽屉 / 抽屉节点在但点不动」。
+     *
+     * 处理：把它从栅格里拿出来，改成 fixed 覆盖层（和 0.1.x 的抽屉同一套手感），
+     * 开合仍由 body[data-dsh-rail-hidden] 表达 —— 我们的点击逻辑只认这一个真相。
+     */
+    'html[data-dsh-mobile="1"][data-dsh-v21="1"] [data-slot="sidebar"]{display:contents!important;}',
+    'html[data-dsh-mobile="1"][data-dsh-v21="1"] [data-slot="sidebar"] > *{',
+    '  position:fixed!important;left:0;top:0;bottom:0;height:100%!important;',
+    '  width:280px!important;max-width:82vw!important;min-width:0!important;',
+    '  z-index:900!important;overflow:hidden!important;',
+    '  background:var(--dsw-alias-bg-base,#0b0e13)!important;',
+    '  box-shadow:0 0 24px rgba(0,0,0,.35);',
+    '  transition:transform .24s cubic-bezier(.4,0,.2,1);',
+    '  transform:none;visibility:visible!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v21="1"] body[data-dsh-rail-hidden="1"] [data-slot="sidebar"] > *{',
+    '  transform:translateX(-103%);',
+    '}',
+    /*
+     * v21 上鲸鱼必须是"抽屉开 → 藏，抽屉关 → 显"（合上就靠它再打开）。
+     *
+     * ⚠️ 不能沿用上面那条 `body:has([data-dsh-frame]:not([data-sidebar-collapsed]))`：
+     * 0.2.1 的侧栏是常驻列，**内容一旦展开就一直保持展开**（我们只把它滑出屏幕），
+     * 于是 `[data-sidebar-collapsed]` 永远不存在 → 鲸鱼永远被判"抽屉开着"而隐藏，
+     * 用户收回抽屉后就再也点不开（2026-11-05 用户报「收回去之后按钮不会出来了」）。
+     */
+    'html[data-dsh-mobile="1"][data-dsh-v21="1"] body:not([data-dsh-rail-hidden="1"]) #dsh-rail-btn{',
+    '  display:none!important;',
+    '}',
+  ].join('\n');
 
   function ensureStyle() {
     var s = document.getElementById('dsh-mobile-style');
@@ -460,14 +869,108 @@
   }
 
   function isSettingsDialog(el) {
-    return el && el.getAttribute && el.getAttribute('role') === 'dialog'
-        && el.querySelector(':scope > nav') !== null;
+    if (!el || !el.getAttribute || el.getAttribute('role') !== 'dialog') return false;
+    /*
+     * 0.2.2 的**侧栏**本身也是一个 role=dialog 的元素，里面同样有 nav
+     * （data-shortcut-modal="sidebar"、aria-label="导航"）。
+     * 不排除它就会被当成设置弹窗改成「整屏列表 → 详情」两态，
+     * 用户看到的现象正是「会话列表抽屉没了、只剩几个菜单项」（2026-11-05 报障）。
+     */
+    if (el.getAttribute('data-shortcut-modal') === 'sidebar') return false;
+    if (el.getAttribute('aria-label') === '导航') return false;
+    /*
+     * 0.2.2 里**设置弹窗交给 DSH 自己**（2026-11-05 用户要求「先改回去」）。
+     * 0.2.2 本来就为窄屏重排过设置页，我们那套「列表 → 详情」按新结构怎么改都会
+     * 把三栏挤成三条空栏；先别动它，保证"点进去能看见东西"。
+     *
+     * ⚠️ 判据必须用 **v22real**（真 0.2.2+），不能用 v22（2026-11-26 用户报障）：
+     * 0.2.1-rc.x 也带 data-slot="sidebar"（v22=1），但它**没有** data-sidebar-drawer
+     * （v21=1），设置弹窗是旧两栏结构、没有 ≤767px 窄屏适配 —— 交还给原生后
+     * 右栏在手机上塌成一字一行（0.4.10.1 设置面板布局塌陷的根因）。
+     * v21 外壳继续走我们自己的「列表 → 详情」两态。
+     */
+    if (document.documentElement.getAttribute('data-dsh-v22real') === '1') return false;
+    return el.querySelector(':scope > nav') !== null;
   }
 
   function settingsDialog() {
     var ds = document.querySelectorAll('[role="dialog"]');
-    for (var i = 0; i < ds.length; i++) { if (isSettingsDialog(ds[i])) return ds[i]; }
+    for (var i = 0; i < ds.length; i++) {
+      if (isSettingsDialog(ds[i])) {
+        // 顺手打标记：CSS 那套 ::has() 之外的兜底靠这个属性（见 tagSettingsDialogs）
+        if (!ds[i].hasAttribute('data-dsh-settings')) ds[i].setAttribute('data-dsh-settings', '1');
+        return ds[i];
+      }
+    }
+    /*
+     * 真 0.2.2+（v22real）：设置弹窗不再打 data-dsh-settings（版式交还 DSH 原生），
+     * 但**本机入口还得注入** —— 否则「API Key / 手机权限」在设置里彻底消失，
+     * 用户就再也进不去手机控制这些页面了。
+     * 这里只负责"找到那个设置弹窗"，不动它的任何样式。
+     *
+     * ⚠️ 整个第二段只在 v22real 下生效：0.2.1-rc.x（v21=1）的设置弹窗
+     * 已经在上一段被 isSettingsDialog 接管，不能在这里被打 data-dsh-page
+     * （那套「不透明底色 + 原生版式」是给 0.2.2 的新结构准备的）。
+     */
+    if (document.documentElement.getAttribute('data-dsh-v22real') !== '1') return null;
+    for (var k = 0; k < ds.length; k++) {
+      var d = ds[k];
+      if (d.getAttribute('data-shortcut-modal') === 'sidebar') continue;
+      if (d.getAttribute('aria-label') === '导航') continue;
+      if (d.querySelector(':scope > nav')) {
+        /*
+         * 只打一个纯样式标记（2026-11-05）：0.2.2 的设置页是半透明面板，
+         * 底下的聊天壁纸会透上来，插件/模型这些页面的文字直接糊在图上。
+         * 标出来后由 CSS 给它铺不透明底色，版式仍然完全交给 DSH 原生。
+         */
+        if (!d.hasAttribute('data-dsh-page')) d.setAttribute('data-dsh-page', '1');
+        return d;
+      }
+    }
     return null;
+  }
+
+  /**
+   * 给"设置弹窗"打上 `data-dsh-settings="1"`。
+   *
+   * <h3>为什么需要</h3>
+   * 选中设置弹窗的 CSS 用的是 `:has(> nav)`，那要 Chrome 105+。
+   * 老 WebView（用户的 iQOO Neo3 就是）上这批规则**整段静默失效**，
+   * 弹窗退回原生两栏布局、右栏被挤成一字一行的竖条。
+   * 属性选择器任何版本都认，所以用 JS 把"哪个是设置弹窗"直接标出来。
+   *
+   * <h3>为什么挂在 MutationObserver 回调里同步做（不去抖）</h3>
+   * 弹窗弹出来晚一帧加工，就能看到原生布局闪一下。
+   * 平时一次 querySelector 就返回 null（页面上没有被标记的 dialog），成本可忽略。
+   */
+  function tagSettingsDialogs() {
+    try {
+      if (!document.querySelector('[role="dialog"]:not([data-dsh-settings])')) return;
+      var all = document.querySelectorAll('[role="dialog"]:not([data-dsh-settings])');
+      for (var i = 0; i < all.length; i++) {
+        if (isSettingsDialog(all[i])) all[i].setAttribute('data-dsh-settings', '1');
+      }
+    } catch (e) { }
+  }
+
+  /**
+   * 把"右侧栏/插件页是不是开着"写进 body 属性，供老 WebView 兜底用。
+   *
+   * <p>对应 CSS 里 `body[data-dsh-right-open] #dsh-rail-btn{display:none}` ——
+   * 原来那条靠 `:has()`，Chrome 105 以下会被整条丢弃（鲸鱼又压到关闭按钮上）。
+   */
+  function tagOverlayState() {
+    try {
+      var b = document.body;
+      if (!b) return;
+      var hit = document.querySelector('[data-plugin-panel],[data-sidebar-right-panel][data-sidebar-right-open]');
+      var right = !!hit && hit.hasAttribute('data-sidebar-right-panel');
+      var plug = !!hit && !right;
+      if (right) b.setAttribute('data-dsh-right-open', '1');
+      else if (b.hasAttribute('data-dsh-right-open')) b.removeAttribute('data-dsh-right-open');
+      if (plug) b.setAttribute('data-dsh-plugin-open', '1');
+      else if (b.hasAttribute('data-dsh-plugin-open')) b.removeAttribute('data-dsh-plugin-open');
+    } catch (e) { }
   }
 
   function injectBackButton(dlg) {
@@ -711,7 +1214,7 @@
   function patchSidebarExpanded() {
     if (W.__dshExpandDone) return;
     // 手机上抽屉本来就该是收起的（那是另一方 patchSidebar 的活），这里退出
-    if (window.innerWidth < NARROW_PX) { W.__dshExpandDone = true; return; }
+    if (narrowNow()) { W.__dshExpandDone = true; return; }
 
     var side = document.querySelector('[class*="sidebarCol"]');
     if (!side) return;                      // 还没渲染出来，下次 apply 再看
@@ -778,8 +1281,24 @@
       btn.id = 'dsh-rail-btn';
       btn.type = 'button';
       btn.setAttribute('aria-label', '显示侧边栏');
-      var orig = side.querySelector('button[aria-label*="侧边栏"]');
-      if (orig) btn.innerHTML = orig.innerHTML;   // 复用 DSH 自带的鲸鱼图标
+      /*
+       * 图标（2026-11-05 用户要求"换回鲸鱼"）：
+       * 0.2.2 侧栏那个按钮的图标换成了"面板"方块，再复用它就变味了。
+       * 真正的鲸鱼是顶栏 logo 里那只（[data-slot="sidebar.brand.mark"] svg），
+       * 直接克隆它的 svg 塞进来 —— 尺寸、描边、颜色都跟原生一致。
+       */
+      var whale = document.querySelector('[data-slot="sidebar.brand.mark"] svg')
+               || document.querySelector('[data-slot*="brand.mark"] svg');
+      if (whale) {
+        btn.innerHTML = '';
+        var clone = whale.cloneNode(true);
+        clone.setAttribute('width', '24');
+        clone.setAttribute('height', '18');
+        btn.appendChild(clone);
+      } else {
+        var orig = side.querySelector('button[aria-label*="侧边栏"]');
+        if (orig) btn.innerHTML = orig.innerHTML;   // 兜底：老版本没有品牌标记
+      }
       btn.addEventListener('click', function (ev) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -795,6 +1314,27 @@
          */
         requestRail(false, true);
       }, true);
+      /*
+       * 长按鲸鱼 = 打开本 App 的「手机权限」页（2026-11-05 加的兜底入口）。
+       *
+       * 为什么需要：0.2.2 的设置弹窗版式交还 DSH 原生之后，本机入口只能靠注入那两项，
+       * 万一注入失败（DSH 又换结构），用户就再也进不去手机控制/白名单这些页面。
+       * 长按不占视觉、不跟任何原生控件抢位置，是最稳的一条后路。
+       */
+      (function () {
+        var t = 0;
+        btn.addEventListener('pointerdown', function () {
+          t = setTimeout(function () {
+            t = 0;
+            btn.__dshLongPress = true;
+            try { window.DshAndroid && window.DshAndroid.openPhonePerm(); } catch (e) { }
+          }, 650);
+        }, true);
+        var cancel = function () { if (t) { clearTimeout(t); t = 0; } };
+        btn.addEventListener('pointerup', cancel, true);
+        btn.addEventListener('pointercancel', cancel, true);
+        btn.addEventListener('pointerleave', cancel, true);
+      })();
       document.body.appendChild(btn);
     }
 
@@ -1020,6 +1560,46 @@
   }
 
   /**
+   * 帧率探针（2026-10-27 用户要 120Hz 之后加的，诊断用）。
+   *
+   * <p>为什么要它：手机是 120Hz 屏，用户看到"帧数仅仅有 60"。60 这个数字
+   * 只有两种来源 —— ① 窗口/屏幕真的跑在 60Hz（原生侧没请求高刷）；
+   * ② 屏幕是 120 但界面每帧都超时（主线程被占）。rAF 的实测间隔能一眼分开：
+   * ① 稳定 ~16.7ms；② 忽大忽小、`worst` 很高。
+   *
+   * <p>用法：`__dshFps()` → 采 1 秒，结果同时写到 `__dshFpsLast`。
+   *
+   * @param ms 采样时长（毫秒），默认 1000
+   */
+  function fpsProbe(ms) {
+    var dur = ms > 0 ? ms : 1000;
+    var t0 = (window.performance || Date).now();
+    var last = t0, frames = 0, worst = 0, sum = 0;
+    (function loop() {
+      var now = (window.performance || Date).now();
+      if (frames > 0) {
+        var d = now - last;
+        sum += d;
+        if (d > worst) worst = d;
+      }
+      last = now;
+      frames++;
+      if (now - t0 < dur) requestAnimationFrame(loop);
+      else {
+        var avg = frames > 1 ? sum / (frames - 1) : 0;
+        W.__dshFpsLast = {
+          ms: Math.round(now - t0), frames: frames,
+          fps: Math.round((frames - 1) * 1000 / Math.max(1, now - t0)),
+          avgFrameMs: Math.round(avg * 10) / 10, worstFrameMs: Math.round(worst * 10) / 10
+        };
+        try { console.log('[dsh-fps] ' + JSON.stringify(W.__dshFpsLast)); } catch (e) { }
+      }
+    })();
+    return 'sampling ' + dur + 'ms → 结果在 __dshFpsLast';
+  }
+  W.__dshFps = fpsProbe;
+
+  /**
    * 请求抽屉的开/合状态。
    *
    * <h3>★ 第四轮（这一版）：不再自己改属性，改成"点 DSH 的按钮"</h3>
@@ -1055,7 +1635,7 @@
      * 一旦被写进 data-dsh-rail-hidden，就会把内联侧边栏推出屏幕而列宽照样占着，
      * 聊天区被挤成窄缝、侧边栏还调不回来 —— 用户在平板上点一下会话就可能中招。
      */
-    if (typeof window !== 'undefined' && window.innerWidth >= NARROW_PX) {
+    if (typeof window !== 'undefined' && !narrowNow()) {
       W.__dshRailSkippedWide = (W.__dshRailSkippedWide || 0) + 1;
       return false;
     }
@@ -1145,6 +1725,69 @@
      *     这一步是"顺手对齐"，失败了也不影响画面（画面只认属性）。
      *     只有"标签与目标不一致"时才点，否则会把 DSH 状态翻反。
      */
+    /*
+     * 0.2.2（data-dsh-v22=1）：外壳换成了 dialog 版侧栏，
+     * 开合完全由 DSH 自己的 data-sidebar-collapsed 控制，
+     * 本补丁那套「fixed 抽屉 + transform 位移」已经按 v22 关掉了。
+     * 所以这里只做一件事：点 DSH 顶部那个「打开/收起侧边栏」按钮。
+     * （实测：这个按钮在 [data-shell-leading] 里；旧版那个藏在侧栏内部、0×0 的按钮点了没用。）
+     */
+    /*
+     * 0.2.1-rc.x（data-dsh-v21=1）：侧栏还是**栅格里的常驻列**，DSH 自己只有
+     * 「56px 图标轨 ⇄ 280px 展开」两态，没有抽屉。手机上我们要的是覆盖式抽屉，
+     * 所以：位移由我们自己的 body[data-dsh-rail-hidden] 控制（CSS 里给它 fixed），
+     * 内容展开交给 DSH 自己的按钮（不展开就只有一排图标，会话列表根本不渲染）。
+     */
+    if (document.documentElement.getAttribute('data-dsh-v21') === '1') {
+      var wantHide21 = !!hidden;
+      if (wantHide21) {
+        document.body.setAttribute('data-dsh-rail-hidden', '1');
+        railDiag('v21: 收起（属性）');
+        return true;
+      }
+      var fr21 = document.querySelector('[data-dsh-frame]');
+      var collapsed21 = !!(fr21 && fr21.hasAttribute('data-sidebar-collapsed'));
+      var tog21 = document.querySelector('button[aria-label="打开侧边栏"]')
+               || document.querySelector('[data-slot="sidebar"] button[aria-label*="侧边栏"]');
+      railDiag('v21: 展开（DSH collapsed=' + collapsed21 + '，按钮=' + (tog21 ? '有' : '无') + '）');
+      if (collapsed21 && tog21) {
+        var prevD21 = railDelegating;
+        railDelegating = true;
+        try { tog21.click(); } finally { railDelegating = prevD21; }
+      }
+      /*
+       * 等一帧再滑进来：DSH 展开是同步重排（渲染整份会话列表），
+       * 立刻撤属性会在"内容还没长好"时开始滑动，看起来像滑进来一个空抽屉。
+       */
+      setTimeout(function () {
+        try { document.body.removeAttribute('data-dsh-rail-hidden'); } catch (e) { }
+      }, 60);
+      return true;
+    }
+
+    if (document.documentElement.getAttribute('data-dsh-v22') === '1') {
+      var lead = document.querySelector('[data-shell-leading] button[aria-label*="侧边栏"]')
+              || document.querySelector('button[aria-label="打开侧边栏"]')
+              || document.querySelector('button[aria-label="收起侧边栏"]')
+              || document.querySelector('[data-slot="sidebar"] button[aria-label*="侧边栏"]');
+      if (!lead) { railDiag('v22: 找不到侧栏切换按钮'); return false; }
+      var lbl2 = lead.getAttribute('aria-label') || '';
+      var wantCollapse = !!hidden;
+      var isCollapse = lbl2.indexOf('收起') >= 0;
+      railDiag('v22: 按钮="' + lbl2 + '"，目标' + (wantCollapse ? '收起' : '展开'));
+      /*
+       * 按钮标签写的是**动作**：要展开就点「打开」，要收起就点「收起」。
+       * ⚠️ 用 railDelegating 包住这一击：它会再次进入我们自己的 click 监听器，
+       * 不包就会被当成"用户又点了一次"，再递归一轮（0.2.1 上正好把这一击吞掉）。
+       */
+      if (isCollapse === wantCollapse) {
+        var prevD2 = railDelegating;
+        railDelegating = true;
+        try { lead.click(); } finally { railDelegating = prevD2; }
+      }
+      return true;
+    }
+
     var want = hidden ? '1' : '0';
     var cur = document.body.getAttribute('data-dsh-rail-hidden');
     if (cur === want) {
@@ -1322,7 +1965,7 @@
        * 这里必须放过去 —— 否则 collapseRail() 会在平板上去动抽屉状态，
        * 把内联侧边栏推出屏幕（2026-10-21 修）。
        */
-      if (window.innerWidth >= NARROW_PX) return;
+      if (!narrowNow()) return;
       var t = ev.target;
       if (!t || !t.closest) return;
       /*
@@ -1399,8 +2042,25 @@
       }
       if (!isSessionRow && !isNewSession && !isAddWorkspace && !isPanelRow && !isNavRow) return;
 
-      // 先让 DSH 完成切换/开弹窗，再收起抽屉
-      setTimeout(collapseRail, 80);
+      /*
+       * ★★★ 0.4.9.1（用户原话：「切换对话有卡顿感，停顿感来源于"等加载完再回"」）
+       *
+       * 这里原来是 `setTimeout(collapseRail, 80)` —— 先请 DSH 把切换做完，
+       * 80ms 后再开始收抽屉。加上 DSH 那次同步重渲染的 50–100ms，
+       * 用户手感就是"点了一下，先愣一会儿，然后才回"。
+       *
+       * 现在改成 **同一拍就收**：本监听器挂在捕获阶段，比 DSH 自己的 onClick 还早，
+       * 于是这一帧就写属性、抽屉立刻开始滑（纯 transform，不等任何数据）；
+       * DSH 随后在同一拍里切会话、渲染历史，那点阻塞正好落在抽屉滑走的过程中。
+       * 用户要的就是这个顺序：**先回对话页，历史让 DSH 自己慢慢加载**。
+       *
+       * 唯一保留 80ms 延后的是「添加工作区」—— 它弹的是挂到 body 的浮层，
+       * 跟抽屉滑出挤在同一帧会看到浮层"从抽屉里飞出来"。
+       */
+      if (isAddWorkspace) { setTimeout(collapseRail, 80); return; }
+      railDiag('抽屉内点选（' + (isSessionRow ? '会话行' : isNewSession ? '新建会话'
+              : isPanelRow ? '插件' : '导航项') + '）→ 立即收起');
+      collapseRail();
     }, true);
   }
 
@@ -1572,9 +2232,15 @@
       railHandledEv = ev;
       // 编排抽屉期间（插件页返回那条路）不许收 —— 否则一开一合太乱
       if (W.__dshHoldDrawer) return;
-      if (window.innerWidth >= NARROW_PX) return;   // 平板没有抽屉
+      if (!narrowNow()) return;   // 平板没有抽屉
       var t = ev.target;
       if (!t || !t.closest) return;
+      /*
+       * 鲸鱼按钮自己是开关，**不能**再被点空白处收抽屉的逻辑吃掉：
+       * 这个 handler 在捕获阶段先跑，否则会先收一次、再被按钮的 click 打开一次，
+       * 用户看到的就是点了没反应（0.2.2 真机复现）。
+       */
+      if (t.closest('#dsh-rail-btn')) return;
 
       /*
        * ★★★ 第一优先：侧边栏切换按钮的接管。
@@ -1595,6 +2261,17 @@
        */
       var railToggle = t.closest('[class*="sidebarCol"] button[aria-label*="侧边栏"]');
       if (railToggle) {
+        /*
+         * ★ 0.2.x（data-dsh-v22=1）：**一律放行 DSH 自己的点击**。
+         *
+         * 2026-11-05 线上事故（这个让用户"怎么点都打不开抽屉"，重启也没用）：
+         * 新内核把侧栏开关放进了 sidebarCol 里，而下面这段接管逻辑会
+         * `stopImmediatePropagation()` 把它吃掉，再转去点我们自己找的那个按钮 ——
+         * 0.2.1-rc.5 上那个按钮是 0×0 的隐藏件，点什么都没有。
+         * 实测（CDP，把接管临时关掉）：直接让 DSH 处理，collapsed 立刻翻转、
+         * 13 个会话节点全部渲染出来。所以新内核上唯一正确的做法就是**别管**。
+         */
+        if (document.documentElement.getAttribute('data-dsh-v22') === '1') return;
         var rl = railToggle.getAttribute('aria-label') || '';
         /*
          * 开关语义：**当前开着 → 这一击应当收起**，即 wantHide = drawerOpen()。
@@ -1719,7 +2396,7 @@
     function railPointerHandler(ev) {
       if (railDelegating) return;                     // 我们自己派发的那一击
       if (W.__dshHoldDrawer) return;
-      if (window.innerWidth >= NARROW_PX) return;
+      if (!narrowNow()) return;
       if (Date.now() - railLastTapAt < 450) return;   // 同一次触摸的另一个事件，忽略
       if (!drawerOpen()) return;
       var t2 = ev.target;
@@ -2146,7 +2823,8 @@
    */
   function rememberCurrentSession() {
     var sel = document.querySelector(
-      '[class*="sidebarCol"] [role="treeitem"][aria-selected="true"]:not([aria-expanded])');
+      '[data-slot="sidebar"] [role="treeitem"][aria-selected="true"]:not([aria-expanded]),'
+      + ' [class*="sidebarCol"] [role="treeitem"][aria-selected="true"]:not([aria-expanded])');
     if (!sel) return;
     W.__dshLastSession = {
       row: sel,
@@ -2161,12 +2839,12 @@
     pending = true;
     /*
      * 抽屉正在滑：这一下别抢主线程（见 railSettleAt 的注释）。
-     * 只是把这次 apply **推迟到动画结束之后**，不是丢掉 —— 用 max 保证
-     * 最后一次变更对应的那次 apply 一定会跑到。
+     * 低电量模式下 CPU 被系统降频，去抖从 150ms 放宽到 600ms，
+     * 避免 AI 流式输出期间每 150ms 就跑一次全套 DOM 查询与布局读写。
      */
-    var wait = 150;
+    var wait = lowPower ? 600 : 150;
     var now = Date.now();
-    if (railSettleAt > now) wait = railSettleAt - now + 20;
+    if (railSettleAt > now) wait = Math.max(wait, railSettleAt - now + 20);
     setTimeout(function () { pending = false; apply(); }, wait);
   }
 
@@ -2617,9 +3295,180 @@ function patchDownloads() {
   }
 
   function apply() {
+    ensureViewport();
     ensureStyle();
-    var narrow = window.innerWidth < NARROW_PX;
+    var narrow = narrowNow();
     root.setAttribute('data-dsh-mobile', narrow ? '1' : '0');
+    /*
+     * 0.2.2 换了整套外壳：侧栏不再是栅格里的 sidebarCol 列，而是
+     * div[data-slot="sidebar"] > div[role="dialog"][aria-label="导航"]，
+     * 由 DSH 自己的窄屏抽屉逻辑（data-sidebar-drawer / data-sidebar-collapsed）控制。
+     *
+     * 本补丁那套「fixed 280px 抽屉 + 自己写 data-dsh-rail-hidden」是按旧结构写的，
+     * 套到新结构上会把侧栏推出屏幕、又因为 :has(>nav) 误判成设置弹窗，
+     * 于是**会话列表整个消失**（2026-11-05 用户报障）。
+     * 这里打个标记，让旧结构的侧栏 CSS 全部失效，新结构交给 DSH 自己的抽屉，
+     * 本补丁只保留鲸鱼按钮与其它（设置弹窗、输入框等）改造。
+     */
+    var v22 = !!document.querySelector('[data-slot="sidebar"]');
+    if (v22) {
+      root.setAttribute('data-dsh-v22', '1');
+      /*
+       * 0.2.1-rc.x 与 0.2.2-rc.1 的外壳不是一回事（见样式表里 data-dsh-v21 那段）：
+       * 判据就是 frame 上有没有 data-sidebar-drawer —— 有才是"真抽屉"版本。
+       */
+      try {
+        var frD = document.querySelector('[data-dsh-frame]');
+        if (frD && frD.hasAttribute('data-sidebar-drawer')) {
+          root.removeAttribute('data-dsh-v21');
+          /*
+           * v22real = 「真 0.2.2+ 抽屉外壳」：设置弹窗交还 DSH 原生、
+           * 鲸鱼/插件页等按 0.2.2 的新结构处理。
+           * 0.2.1-rc.x（有 sidebar 无 drawer）不打它 —— 它的设置弹窗
+           * 仍走我们自己的「列表 → 详情」两态（2026-11-26 布局塌陷修复）。
+           */
+          root.setAttribute('data-dsh-v22real', '1');
+        } else {
+          root.setAttribute('data-dsh-v21', '1');
+          root.removeAttribute('data-dsh-v22real');
+        }
+      } catch (e0) { }
+      /*
+       * v21 的抽屉是我们自己 fixed 出来的，**上边界要和正文对齐**：
+       * 正文靠 body 的 padding-top 让开状态栏（padForStatusBar 算的），
+       * 而 fixed 元素不吃 body 的 padding —— 不补这一下，抽屉顶会顶进状态栏里，
+       * 顶部那行「deepseek HARNESS」被裁掉（2026-11-05 用户：抽屉整体太高了）。
+       */
+      try {
+        if (root.getAttribute('data-dsh-v21') === '1') {
+          var pnl21 = document.querySelector('[data-slot="sidebar"] > *');
+          if (pnl21) {
+            var padTop21 = Math.max(0, Math.round(parseFloat(getComputedStyle(document.body).paddingTop) || 0));
+            var wantTop = padTop21 + 'px';
+            if (pnl21.style.top !== wantTop) {
+              pnl21.style.setProperty('top', wantTop, 'important');
+              pnl21.style.setProperty('height', 'calc(100% - ' + wantTop + ')', 'important');
+            }
+          }
+        }
+      } catch (e1) { }
+      /*
+       * 插件 / 自动化任务这类**整页视图**（2026-11-05 用户：「插件这个界面整体太偏下」）：
+       * 0.2.2 把它们放在主面板里，主面板顶部给标题栏 + 视图 tab 留了 ~80px chrome，
+       * 于是页面从第二条横线下面才开始，上面空一大条。
+       * 这里量出页面顶部到底差多少，直接用负 margin 顶上去 —— 不写死 80，
+       * 换机型/换字号都不会错位。
+       */
+      try {
+        /*
+         * ⚠️ 选择器必须**精确到主面板的整页容器**（2026-11-05 用户报「顶部畸形延展」）。
+         *
+         * 原来写的是 `[class*="_page_"], section[class*="page"]` —— 那是全文档撒网：
+         * DSH 里带 page 字样的类一大把（pageBar / pageBody / 各种 _page_ 变体），
+         * 谁先被查到就给谁 -40px margin + 一个 calc(100dvh - 40px) 的 min-height。
+         * 于是在启动、切页面这些"还没渲染完"的时刻，被顶上去的可能是聊天页的
+         * 某个容器 —— 头部被拉长、正文从标题栏底下钻出来，就是截图里那条畸形。
+         * 现在只认 [data-slot="main"] 的**直接子级**整页容器，别的一律不碰。
+         */
+        var pg = document.querySelector('[data-slot="main"] > section[class*="page"],'
+                                     + ' [data-slot="main"] > [data-plugin-panel]');
+        var prev = W.__dshShiftEl;
+        if (prev && prev !== pg) {
+          try {
+            prev.style.removeProperty('margin-top');
+            prev.style.removeProperty('min-height');
+          } catch (e0) { }
+          W.__dshShiftEl = null;
+        }
+        if (pg) {
+          /*
+           * 不要顶到 0（2026-11-05 用户：「太靠上了，右边气泡显示不全」）——
+           * 留到「窗口顶 + 8px」，标题行和右上角的按钮才不会被裁掉。
+           * 偏移每轮按实测差值算，不写死；但**只往上顶**，绝不往下推 ——
+           * 一旦算错方向，页面就会被推到标题栏底下（就是上面那条畸形的另一种形态）。
+           */
+          var fr = document.querySelector('[data-dsh-frame]');
+          var base = fr ? Math.max(0, fr.getBoundingClientRect().top) : 0;
+          var target = base + 8;
+          var curM = parseFloat(pg.style.marginTop || '0') || 0;
+          var natural = pg.getBoundingClientRect().top - curM;   // 不我们那份偏移时的原位
+          var want = target - natural;                            // 负数 = 往上顶
+          if (want > 0) want = 0;                                 // 永不往下推
+          if (want < -80) want = -80;
+          if (Math.abs(want) < 2) {
+            if (pg.style.marginTop) pg.style.removeProperty('margin-top');
+          } else {
+            var wantPx = want + 'px';
+            if (pg.style.marginTop !== wantPx) pg.style.setProperty('margin-top', wantPx, 'important');
+          }
+          var wantMinH = 'calc(100dvh - ' + (target + Math.max(0, want)) + 'px)';
+          if (pg.style.minHeight !== wantMinH) pg.style.setProperty('min-height', wantMinH, 'important');
+          W.__dshShiftEl = pg;
+        }
+      } catch (e) { }
+      /*
+       * 头部左侧图标接管成抽屉开关（见样式表 body[data-dsh-header-lead="1"]）。
+       *
+       * 用户手机上 0.2.2 会在标题左侧画一枚方形鲸鱼徽标，位置和我们的浮动鲸鱼
+       * 完全重合：两个图标叠在一起像"畸形"，而且用户按的常常是**它**（它不是按钮，
+       * 按了没反应）—— 这就是"按按钮按不出抽屉"的另一半。
+       * 现在：徽标在 → 藏掉浮动鲸鱼，把徽标本身变成开关；徽标不在 → 浮动鲸鱼照旧。
+       */
+      try {
+        var lead = document.querySelector('header[class*="header"] > [class*="headerLeading"]');
+        var lr = lead ? lead.getBoundingClientRect() : null;
+        // 只接管"看着像图标、但本身不可点"的那种（里面已经有 button/a 就不抢）
+        var usable = !!(lr && lr.width >= 20 && lr.height >= 20
+                      && !lead.querySelector('button,a,input'));
+        var leadVal = usable ? '1' : '0';
+        if (document.body && document.body.getAttribute('data-dsh-header-lead') !== leadVal) {
+          document.body.setAttribute('data-dsh-header-lead', leadVal);
+        }
+        if (usable && !lead.__dshRailTap) {
+          lead.__dshRailTap = 1;
+          lead.style.cursor = 'pointer';
+          lead.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            requestRail(false, true);
+          }, true);
+        }
+      } catch (e) { }
+      /*
+       * 0.2.2 给侧栏列写的是**内联**的 padding-top:32px !important，
+       * 内联 !important 连 CSS 的 !important 都盖不过去，只能在 JS 里清掉。
+       * 不清的话抽屉顶部永远空出一条，看起来像透光（用户 2026-11-05 报的）。
+       */
+      /*
+       * React 每次重渲染都会把它写回去（实测手删 1.5 秒内就回来），
+       * 所以只能挂一个很轻的轮询一直擦 —— 只在真的有这个内联值时才动 DOM。
+       */
+      /*
+       * ⚠️ 这里**不要**去删它的内联 padding-top（2026-11-05 用户报「抽屉在抽搐」）。
+       * React 每次重渲染都会把 padding-top:32px !important 写回来，
+       * 我们删一次它补一次 —— 抽屉就在 32px 上来回跳，看起来像抽搐。
+       * 顶部那条缝改用 CSS 负 margin 补（见样式表里的 margin-top:-32px），不碰内联样式。
+       */
+    } else {
+      root.removeAttribute('data-dsh-v22');
+      root.removeAttribute('data-dsh-v21');
+      root.removeAttribute('data-dsh-v22real');
+    }
+    /*
+     * 强制窄屏版式（2026-11-25）：补丁判定为手机，但 DSH 原生的
+     * @media (max-width:767px) 没命中（viewport 异常、桌面模式、显示大小被调小），
+     * 设置页就会退回桌面左右两栏。这时给 html 打 data-dsh-force-narrow="1"，
+     * 由样式表里仅限 [data-dsh-mobile][data-dsh-v22][data-dsh-force-narrow] 的规则接管；
+     * 原生命中（或不是手机）时移除，完全不影响原生版式。
+     */
+    try {
+      var nativeNarrow = !!(window.matchMedia && window.matchMedia('(max-width:767px)').matches);
+      if (narrow && !nativeNarrow) {
+        if (root.getAttribute('data-dsh-force-narrow') !== '1') root.setAttribute('data-dsh-force-narrow', '1');
+      } else if (root.hasAttribute('data-dsh-force-narrow')) {
+        root.removeAttribute('data-dsh-force-narrow');
+      }
+    } catch (eFn) { }
     /*
      * 宽屏上把手机那套抽屉状态**清干净**（2026-10-21）。
      *
@@ -2669,101 +3518,91 @@ function patchDownloads() {
      * 所以由这边探测、通过 AppBridge.setTheme 推给安卓。必须无条件跑。
      */
     /*
-     * 把左上角浮动鲸鱼（#dsh-rail-btn）推到状态栏下方。
+     * ── 状态栏高度缓存 + 幂等定时校准（2026-11-27 关键性能修复）──
      *
-     * <p>edge-to-edge 之后网页画到状态栏底下，而它的 CSS 是写死的 top:8px，
-     * 结果鲸鱼顶进状态栏、压在时钟上（2026-10-17 用户截图）。
-     * 这里每 800ms 校正一次内联 top：CSS 那条规则优先级不够，
-     * 且按钮可能被 React 重建，用 !important 的内联写法最稳。
+     * ⚠️ 此前 pinRailBelowStatusBar() 与 padForStatusBar() 直接写在 apply() 里且没有幂等守卫：
+     * 每次 DOM 变动触发 apply() 都会**新泄露 2 个永久 setInterval(2000ms)**！
+     * 聊几分钟就会堆积数百个定时器，同时高频同步调 DshAndroid.statusBarHeight()/isLightTheme()
+     * 跨进程桥并无条件 setProperty 强制重排 —— 在低电量降频下直接把 WebView 卡死。
+     *
+     * 现在：① 各自加幂等守卫，整个页面只挂一次定时器和 resize 监听；
+     * ② statusBarHeight 缓存（仅在尺寸/方向变化时刷新），消除每拍同步 IPC；
+     * ③ 仅在实际内联样式值变化或被 React 冲掉时才 setProperty，避免无效重排。
      */
-    (function pinRailBelowStatusBar() {
-      function apply() {
+    var cachedStatusBarH = -1;
+    function readStatusBarHeight(force) {
+      if (!force && cachedStatusBarH >= 0) return cachedStatusBarH;
+      try {
+        if (window.DshAndroid && window.DshAndroid.statusBarHeight) {
+          cachedStatusBarH = window.DshAndroid.statusBarHeight() || 0;
+          return cachedStatusBarH;
+        }
+      } catch (e) { }
+      return 0;
+    }
+    if (!W.__dshRailPinPatched) {
+      W.__dshRailPinPatched = true;
+      var syncRailPin = function (forceH) {
         try {
           var el = document.getElementById('dsh-rail-btn');
-          if (!el || !(window.DshAndroid && window.DshAndroid.statusBarHeight)) return;
-          var h = window.DshAndroid.statusBarHeight() || 0;
+          if (!el) return;
+          var h = readStatusBarHeight(forceH);
           if (h <= 0) return;
-          /*
-           * 以真机截图像素反推（不是套公式）：
-           *   · WebView 顶边 = contentRoot 的顶部内边距 = 114 - 17dp(51) ≈ 63px；
-           *   · 目标：按钮(40dp=120px)垂直中心 = 标题行中线 152px → 顶边 92px；
-           *   · 反推 CSS top = (92 - 63) / 3 ≈ 10px。
-           * 落位后底边 212px，标签行 221px 起 → 留 9px 余量，不压「对话/轨迹」。
-           */
-          /* fixed 元素不吃 body 的 padding，状态栏高度得自己加回来 */
-          /*
-           * 和内容用**同一个 base**（状态栏/倍率 - 6）。
-           * 之前这里写的是 状态栏+8，而 body 的 padding 改成了 -6，
-           * 两边差 14px，鲸鱼就比标题低一截（用户说“扶正不过来”）。
-           */
-          var railBase = Math.max(0, (window.DshAndroid.statusBarHeight() / (window.devicePixelRatio || 1)) - TOP_GAP);
+          var railBase = Math.max(0, (h / (window.devicePixelRatio || 1)) - TOP_GAP);
           var want = railBase + 'px';
           if (el.style.top !== want) el.style.setProperty('top', want, 'important');
-          /*
-           * 深色模式适配（2026-10-17）：原来底色写死 rgba(255,255,255,.94)，
-           * 深色页面上一块亮白方块非常刺眼。这里按 DSH 当前主题换一套：
-           *   浅色 → 白底 + 蓝鲸 + 淡描边
-           *   深色 → 深灰半透底 + 浅蓝鲸 + 亮描边
-           */
           var light = true;
           try {
             if (window.DshAndroid && window.DshAndroid.isLightTheme) light = window.DshAndroid.isLightTheme();
           } catch (e) { }
-          var bg = light ? 'rgba(255,255,255,.94)' : 'rgba(58,62,72,.92)';
-          var fg = light ? '#3b6ef5' : '#8fb4ff';
-          var bd = light ? 'rgba(0,0,0,.07)' : 'rgba(255,255,255,.14)';
-          /*
-           * ⚠️ **不能加"变了才写"的门控**（2026-10-17）。
-           *
-           * 上一版用 dataset.railTheme 记"上次写过的主题"，标记没变就跳过。
-           * 实测退后台再回来时，DSH 重新渲染会把按钮的内联 background 冲掉、
-           * 退回 CSS 默认的浅色底 —— 而标记仍是 'D'，于是永远不再纠正，
-           * 深色页面上就挂着一块白。改回每拍无条件写：幂等，800ms 一次无感。
-           */
-          el.style.setProperty('background', bg, 'important');
-          el.style.setProperty('color', fg, 'important');
-          el.style.setProperty('border-color', bd, 'important');
+          var themeKey = light ? 'L' : 'D';
+          // 只有内联样式缺失（例如退后台被 React 冲掉）或主题真的变了才写，避免 CSSOM 序列化差异导致每拍重写
+          if (el.dataset.dshPinTheme !== themeKey || !el.style.backgroundColor) {
+            var bg = light ? 'rgba(255,255,255,.94)' : 'rgba(58,62,72,.92)';
+            var fg = light ? '#3b6ef5' : '#8fb4ff';
+            var bd = light ? 'rgba(0,0,0,.07)' : 'rgba(255,255,255,.14)';
+            el.style.setProperty('background', bg, 'important');
+            el.style.setProperty('color', fg, 'important');
+            el.style.setProperty('border-color', bd, 'important');
+            el.dataset.dshPinTheme = themeKey;
+          }
         } catch (e) { }
-      }
-      apply();
-      every(guarded(apply), POLL_MS);
-    })();
-    /*
-     * 让开状态栏 —— QQ / DeepSeek 的做法：页面背景一直画到屏幕最顶
-     * （状态栏底下），但内容自己往下让一个状态栏的高度。
-     *
-     * 为什么放在网页侧而不是原生侧：原生侧垫 padding 会在页面上方留一条
-     * "原生底色"的条，它和网页底色永远差一点点 —— 深色下变白条、浅色下变灰条。
-     * 放在网页侧就是同一层背景自己延伸，零接缝。
-     */
-    (function padForStatusBar() {
-      function apply() {
+      };
+      W.__dshSyncRailPin = syncRailPin;
+      syncRailPin(true);
+      every(guarded(function () { syncRailPin(false); }), POLL_MS);
+    }
+    if (!W.__dshStatusPadPatched) {
+      W.__dshStatusPadPatched = true;
+      var syncStatusPad = function (forceH) {
         try {
-          if (!(window.DshAndroid && window.DshAndroid.statusBarHeight)) return;
-          var h = window.DshAndroid.statusBarHeight() || 0;
+          var h = readStatusBarHeight(forceH);
           if (h <= 0) return;
-          /*
-           * 状态 2026-10-17 23:40 版（用户确认能用的那一版）。
-           *
-           * 主界面 + 侧边栏共用同一个 base；微调只改 -6 这一个数。
-           */
-          /*
-           * 横屏时状态栏更矮，再减 TOP_GAP 会让顶部空出一截；直接归零。
-           */
           var landscape = window.innerWidth > window.innerHeight;
           var base = landscape ? 0 : Math.max(0, (h / (window.devicePixelRatio || 1)) - TOP_GAP);
           var px = base + 'px';
-          if (document.body.style.paddingTop !== px) {
+          if (document.body && document.body.style.paddingTop !== px) {
             document.body.style.setProperty('padding-top', px, 'important');
             document.body.style.setProperty('box-sizing', 'border-box', 'important');
           }
+          try {
+            if (document.documentElement.style.getPropertyValue('--dsh-top-pad') !== px) {
+              document.documentElement.style.setProperty('--dsh-top-pad', px);
+            }
+          } catch (e) { }
           var side = document.querySelector('[class*="sidebarCol"]');
           if (side && side.style.paddingTop !== px) side.style.setProperty('padding-top', px, 'important');
         } catch (e) { }
-      }
-      apply();
-      every(guarded(apply), POLL_MS);
-    })();
+      };
+      W.__dshSyncStatusPad = syncStatusPad;
+      syncStatusPad(true);
+      W.addEventListener('resize', function () {
+        cachedStatusBarH = -1;
+        syncStatusPad(true);
+        if (W.__dshSyncRailPin) W.__dshSyncRailPin(true);
+      });
+      every(guarded(function () { syncStatusPad(false); }), POLL_MS);
+    }
     patchThemeReport();
     // 侧边栏工作区名改成"用户选的手机文件夹名"（见 patchWorkspaceNames 的注释）
     patchWorkspaceNames();
@@ -2839,8 +3678,17 @@ function patchDownloads() {
     // 兜底：万一状态丢了，也保证是列表态
     if (!root.getAttribute('data-dsh-view')) root.setAttribute('data-dsh-view', 'list');
     wasOpen = true;
-    injectBackButton(dlg);
-    injectCloseButton(dlg);
+    /*
+     * 0.2.2（2026-11-05 用户报「这么多返回啥意思」）：设置页交还 DSH 原生之后，
+     * 它自己已经有「‹ 设置」返回 + 右上角 ✕，再往里塞「返回 / 关闭」就变成三个返回。
+     * 所以**真 0.2.2+（v22real）**下这两个注入跳过；0.2.1-rc.x 与更老内核
+     * 走两态版式，仍按原样补（2026-11-26：判据从 v22 换成 v22real，
+     * 否则 0.2.1-rc.x 的两态弹窗没有返回/关闭按钮，用户会被困在里面）。
+     */
+    if (root.getAttribute('data-dsh-v22real') !== '1') {
+      injectBackButton(dlg);
+      injectCloseButton(dlg);
+    }
     // 本机入口不在这里注入 —— 见上面：它对平板同样必要，所以已经无条件注入过了。
   }
 
@@ -2848,7 +3696,7 @@ function patchDownloads() {
 
   // 点分类 → 进详情态（捕获阶段，先于 React 处理）
   document.addEventListener('click', function (e) {
-    if (window.innerWidth >= NARROW_PX) return;
+    if (!narrowNow()) return;
     var t = e.target;
     if (!t || !t.closest) return;
     // 我们自己注入的「返回 / 关闭」也在 nav 里，但它们各自有处理器，
@@ -2912,32 +3760,21 @@ function patchDownloads() {
        */
       if (document.querySelector('[data-plugin-panel]')) {
         /*
-         * 插件页占的是**中间栏**，DSH 自己没给返回入口（没按钮、返回键也没用），
-         * 用户点进去就出不来，得由我们替它退。
+         * 5) 插件页返回（2026-11-27 修「从插件页退出后对话反复刷新一次」）：
          *
-         * 【为什么这么绕】DSH 对"点已经选中的那条会话"是 **no-op**，点了插件页照样在。
-         * 所以只能**先切到别的会话把插件页顶掉，再切回来**。
+         * 以前无条件走 0.2.0 的双跳绕路（先点别的会话 other.click() → 等 900ms → 再点回原会话），
+         * 导致在 0.2.2 上每次退出插件页都会先切到第二条会话、1 秒后再刷回原会话。
          *
-         * 【踩过的两个坑，都是真机实测出来的】
-         *  1. "我在哪个会话"在插件页打开时**问不出来** —— 实测进插件页后抽屉里
-         *     所有会话行都没有 `aria-selected`（截图里那几行全不高亮）。
-         *     0.2.0 第一版就栽在这儿：目标找不到 → 走安全退化 → 只把抽屉拉开、
-         *     插件页留着不动，用户看到的正是"按返回了背景还是插件页"。
-         *     解法：在**还能看到高亮的时候**把当前会话记下来，
-         *     见 rememberCurrentSession()（节点 / row-key / 标题前缀三样都存）。
-         *  2. 回切**不能比文本**：相对时间会变（"刚刚" → "1天"），
-         *     拿 innerText 前若干字去比就再也比不中。现在优先用**节点引用**
-         *     （React 按 key 复用元素，切走再回来还是同一个），再依次兜底。
-         *
-         * 编排期间用 __dshHoldDrawer 压住"点会话就收抽屉"（见 patchDrawerAutoClose），
-         * 否则用户看到的是"抽屉先回去、又弹回来、再跟对话一起收"，一开一合很乱：
-         * 全程不开合，只在**最后**收一次。
-         *
-         * 任何一步没把握（没有别的会话可中转、行还没渲染出来）就**安全退化**成
-         * "只拉开抽屉让用户自己点"，绝不把返回键弄坏。
+         * 现在改为「一步直达优先 + 防重入 + 老内核兜底」：
+         *   ① 先直接点目标会话 cur.click() —— 0.2.2 上一次就能退出插件页且不切会话；
+         *   ② 160ms 后若插件页已消失，直接收尾（零闪烁、零重复刷新）；
+         *   ③ 只有插件页仍在（0.2.0/0.2.1 点已选中会话为 no-op 的老内核），才回落到
+         *      双跳中转，并用短轮询一旦退出插件页就立刻回切，不再死等 900ms。
          */
+        if (W.__dshPluginBackBusy) return 'true';
         var rowsOf = function () {
-          var all = document.querySelectorAll('[class*="sidebarCol"] [role="treeitem"]');
+          var all = document.querySelectorAll(
+            '[data-slot="sidebar"] [role="treeitem"], [class*="sidebarCol"] [role="treeitem"]');
           var out = [];
           for (var n = 0; n < all.length; n++) {
             // 工作区节点带 aria-expanded，不是会话行
@@ -2965,36 +3802,60 @@ function patchDownloads() {
             if (b) b.click();
           }
         };
+        var finish = function () {
+          W.__dshHoldDrawer = false;
+          W.__dshPluginBackBusy = false;
+          if (!document.querySelector('[data-plugin-panel]')) collapseRail();
+        };
+        var findHit = function (target) {
+          var back = rowsOf();
+          for (var q = 0; q < back.length; q++) {
+            if (back[q] === target) return back[q];
+            if (last && last.key && keyOf(back[q]) === last.key) return back[q];
+            if (last && last.title && titleOf(back[q]) === last.title) return back[q];
+          }
+          return null;
+        };
         var start = function () {
           var rows = rowsOf();
-          if (!rows.length) { openRail(); return; }
+          if (!rows.length) { W.__dshPluginBackBusy = false; openRail(); return; }
           var cur = null, other = null;
-          for (var n = 0; n < rows.length; n++) { if (isTarget(rows[n])) cur = rows[n]; }
-          // 中转会话：随便另一条真会话都行（列表里只有会话行，没有空白行）
+          for (var n = 0; n < rows.length; n++) { if (isTarget(rows[n])) { cur = rows[n]; break; } }
+          if (!cur) cur = rows[0];
           for (var m = 0; m < rows.length; m++) {
             if (rows[m] !== cur) { other = rows[m]; break; }
           }
-          if (!cur || !other) { openRail(); return; }
+          if (!cur) { W.__dshPluginBackBusy = false; openRail(); return; }
           var target = cur;
           W.__dshHoldDrawer = true;
-          other.click();                        // 切走 → 插件页被顶掉
+          // ① 优先直接点原会话：DSH 0.2.2+ 一步退出插件页，绝不先切到别的对话
+          target.click();
           setTimeout(function () {
-            var back = rowsOf(), hit = null;
-            for (var q = 0; q < back.length; q++) {
-              if (back[q] === target) { hit = back[q]; break; }
-              if (last && last.key && keyOf(back[q]) === last.key) { hit = back[q]; break; }
-              if (last && last.title && titleOf(back[q]) === last.title) { hit = back[q]; break; }
+            if (!document.querySelector('[data-plugin-panel]')) {
+              finish();
+              return;
             }
-            if (hit) hit.click();               // 再切回原来那个会话
-            setTimeout(function () {
+            // ② 仅老内核（点当前会话为 no-op）才走中转兜底
+            if (!other) {
               W.__dshHoldDrawer = false;
-              /*
-               * 只有插件页真的退掉了才收抽屉；
-               * 万一是别的意外（中转没生效），就把抽屉留给用户自己点。
-               */
-              if (!document.querySelector('[data-plugin-panel]')) collapseRail();
-            }, 700);
-          }, 900);
+              W.__dshPluginBackBusy = false;
+              openRail();
+              return;
+            }
+            other.click();
+            var tries = 0;
+            var pollBack = function () {
+              tries++;
+              if (!document.querySelector('[data-plugin-panel]') || tries >= 10) {
+                var hit = findHit(target);
+                if (hit) hit.click();
+                setTimeout(finish, 220);
+                return;
+              }
+              setTimeout(pollBack, 60);
+            };
+            setTimeout(pollBack, 80);
+          }, 160);
         };
         var tryStart = function (left) {
           /*
@@ -3008,7 +3869,8 @@ function patchDownloads() {
           start();
         };
 
-        if (document.body.getAttribute('data-dsh-rail-hidden') !== '1') {
+        W.__dshPluginBackBusy = true;
+        if (rowsOf().length || document.body.getAttribute('data-dsh-rail-hidden') !== '1') {
           tryStart(0);
         } else {
           openRail();
@@ -3038,7 +3900,32 @@ function patchDownloads() {
    * 而不是"少一个 observer"。
    */
   if (document.documentElement) {
-    new MutationObserver(scheduleApply).observe(document.documentElement, {
+    new MutationObserver(function (muts) {
+      // 仅当有元素增删或非纯文本变动时才同步标 dialog/浮层，避免 AI 流式打字每帧扫整棵 DOM
+      var hasElemMut = false;
+      for (var i = 0, lim = Math.min(muts.length, 30); i < lim; i++) {
+        var m = muts[i];
+        if (m.type === 'attributes') { hasElemMut = true; break; }
+        if (m.addedNodes && m.addedNodes.length) {
+          for (var j = 0; j < m.addedNodes.length; j++) {
+            if (m.addedNodes[j].nodeType === 1) { hasElemMut = true; break; }
+          }
+          if (hasElemMut) break;
+        }
+        if (m.removedNodes && m.removedNodes.length) {
+          for (var k = 0; k < m.removedNodes.length; k++) {
+            if (m.removedNodes[k].nodeType === 1) { hasElemMut = true; break; }
+          }
+          if (hasElemMut) break;
+        }
+      }
+      if (hasElemMut) {
+        // 先把"这是设置弹窗"标出来（老 WebView 没有 :has()，全靠这个属性兜底）
+        tagSettingsDialogs();
+        tagOverlayState();
+      }
+      scheduleApply();
+    }).observe(document.documentElement, {
       childList: true, subtree: true, attributes: true,
       attributeFilter: ['class', 'aria-selected'],
     });
@@ -3120,38 +4007,99 @@ function patchDownloads() {
     var nodeHits = 0;
     /** 最后一次"有动静"的时刻。 */
     var lastSignalAt = 0;
+    /** 本轮连续出现真实消息变动的秒数（防止单次弹窗/菜单挂载撑满 4 秒误报思考/完成）。 */
+    var signalTicks = 0;
+    /** 上一拍是否检测到明确的“停止生成”按钮。 */
+    var sawStopBtn = false;
     var lastStage = -2;
     var lastSentAt = 0;
     var lastBusy = -1;
+    var lastThinkSent = '';
+    var lastThinkAt = 0;
     var obs = null;
 
-    /** 这个节点是不是在输入框里 / 在启动卡里（都不算"在干活"）。 */
+    /** 提取页面上最新的思考过程 / 工具动态 / 回复流片段，供原子岛展开实时展示。 */
+    function extractThinkingSnippet() {
+      try {
+        var sels = [
+          '[class*="think" i],[class*="reason" i],[data-slot*="think" i],[data-slot*="reason" i],details',
+          '[class*="tool" i],[data-slot*="tool" i],[data-tool]',
+          'main article,main [class*="message" i],main [class*="markdown" i]'
+        ];
+        for (var s = 0; s < sels.length; s++) {
+          var nodes = document.querySelectorAll(sels[s]);
+          for (var i = nodes.length - 1; i >= Math.max(0, nodes.length - 8); i--) {
+            var el = nodes[i];
+            if (!el || ignoreNode(el)) continue;
+            var txt = (el.innerText || el.textContent || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+            if (txt.length < 6) continue;
+            var prefix = s === 0 ? '💭 ' : (s === 1 ? '⚡ ' : '💬 ');
+            var tail = txt.length > 320 ? '…' + txt.slice(-318) : txt;
+            return prefix + tail;
+          }
+        }
+      } catch (e) { }
+      return '';
+    }
+
+    function pushThinking(now, force) {
+      try {
+        if (!A.pageThinking) return;
+        var minGap = lowPower ? 2500 : 1200;
+        if (!force && (now - lastThinkAt) < minGap) return;
+        var sn = extractThinkingSnippet();
+        if (!sn || sn === lastThinkSent) return;
+        lastThinkSent = sn;
+        lastThinkAt = now;
+        A.pageThinking(sn);
+      } catch (e) { }
+    }
+
+    /** 这个节点是不是在非消息区（输入框、启动卡、侧边栏、顶栏、弹窗、命令菜单均不算 AI 在干活）。 */
     function ignoreNode(node) {
       try {
         var el = node && (node.nodeType === 1 ? node : node.parentElement);
         if (!el || !el.closest) return false;
-        // 输入框：用户打字本身也是文本变化，不能当成模型在干活
-        // 启动卡：那是 DSH 自己的加载动画，跟任务无关
-        return !!el.closest('[contenteditable="true"],input,textarea,[data-dsh-boot]');
+        return !!el.closest(
+          '[contenteditable="true"],input,textarea,[data-dsh-boot],'
+          + '[data-slot="sidebar"],[class*="sidebarCol"],header,[role="dialog"],'
+          + '[role="menu"],[role="listbox"],[role="tooltip"],'
+          + '[data-radix-popper-content-wrapper],[class*="popover" i],[class*="dropdown" i],'
+          + '[class*="composer" i],#dsh-rail-btn'
+        );
       } catch (e) { return false; }
+    }
+
+    /** 检测 DSH 页面里是否存在明确的“正在生成/停止”控件或流式标记。 */
+    function hasGeneratingSignal() {
+      try {
+        if (document.querySelector(
+          'button[aria-label*="停止"],button[aria-label*="Stop"],button[aria-label*="中断"],'
+          + '[data-streaming="true"],[data-status="streaming"],[data-status="running"]'
+        )) return true;
+      } catch (e) { }
+      return false;
     }
 
     try {
       obs = new MutationObserver(function (muts) {
-        // 一次最多处理 160 条：流式输出时变更可能几千条，全处理反而拖慢页面
-        var n = Math.min(muts.length, 160);
+        // 一次最多处理 160 条（低电量模式收紧到 40 条）：流式输出时变更可能几千条，全处理反而拖慢页面
+        var n = Math.min(muts.length, lowPower ? 40 : 160);
+        var hit = false;
         for (var i = 0; i < n; i++) {
           var m = muts[i];
           try {
             if (ignoreNode(m.target)) continue;
             if (m.type === 'characterData') {
               charHits++;
+              hit = true;
             } else if (m.addedNodes && m.addedNodes.length) {
               nodeHits++;
+              hit = true;
             }
           } catch (e) { }
         }
-        if (muts.length) lastSignalAt = Date.now();
+        if (hit) lastSignalAt = Date.now();
       });
       obs.observe(document.body || document.documentElement, {
         childList: true, subtree: true, characterData: true
@@ -3161,43 +4109,47 @@ function patchDownloads() {
     var tick = every(function () {
       try {
         var now = Date.now();
-        var active = (now - lastSignalAt) < 1500;
+        var genBtn = hasGeneratingSignal();
+        var freshHits = charHits + nodeHits;
+        if (freshHits > 0) signalTicks++;
+        else if ((now - lastSignalAt) >= 4000) signalTicks = 0;
+        // 停止按钮存在，或已观察到持续多拍的真实消息增量（单次菜单弹出只有 1 拍，不触发）
+        var domActive = (now - lastSignalAt) < 4000 && (signalTicks >= 2 || charHits >= 4);
+        var active = genBtn || domActive;
+        if (genBtn) sawStopBtn = true;
         var busyBit = active ? 1 : 0;
         if (busyBit !== lastBusy) {
           lastBusy = busyBit;
           try { if (A.pageBusy) A.pageBusy(busyBit); } catch (e) { }
         }
         if (active) {
-          /*
-           * 有字在流 → 模型在生成（思考中）；
-           * 光是块在增删、没有字流 → 多半是在跑工具（干活中）。
-           */
           var st = (charHits >= 3) ? STAGE.THINKING
                  : (nodeHits > 0 ? STAGE.WORKING : STAGE.THINKING);
           charHits = 0;
           nodeHits = 0;
-          /*
-           * 有动静时按**心跳**推送（最多 2 秒一次）：原生那边 6 秒没收到就退回
-           * 自己的判据，心跳停了就自然交接，不会卡在一个死阶段上。
-           */
           if (st !== lastStage || (now - lastSentAt) > 2000) {
             lastStage = st;
             lastSentAt = now;
             try { if (A.pageStage) A.pageStage(st); } catch (e) { }
           }
+          pushThinking(now, false);
         } else if (lastStage !== -2 && lastStage !== STAGE.IDLE && lastStage !== STAGE.DONE) {
-          /*
-           * 刚停下来 → 报一次「已完成」，然后**不再上报**。
-           *
-           * 为什么之后要停：用户可能切到别的 App，页面不再产生 DOM 变化，
-           * 但我们不该因此一直喊"空闲" —— 停发之后原生会退回 CPU 判据，
-           * 后台真正在跑长任务时球仍然是对的。
-           */
-          lastStage = STAGE.DONE;
+          // 只有经历过停止按钮或 >= 3 拍持续输出的任务结束才报 DONE，单次 UI 波动直接回 IDLE
+          var sustained = sawStopBtn || signalTicks >= 3;
+          var nextSt = sustained ? STAGE.DONE : STAGE.IDLE;
+          signalTicks = 0;
+          sawStopBtn = false;
+          lastStage = nextSt;
           lastSentAt = now;
           charHits = 0;
           nodeHits = 0;
-          try { if (A.pageStage) A.pageStage(STAGE.DONE); } catch (e) { }
+          if (sustained) pushThinking(now, true);
+          try { if (A.pageStage) A.pageStage(nextSt); } catch (e) { }
+        } else {
+          if ((now - lastSignalAt) >= 4000) signalTicks = 0;
+          sawStopBtn = false;
+          charHits = 0;
+          nodeHits = 0;
         }
       } catch (e) { }
     }, 1000);
@@ -3255,6 +4207,7 @@ function patchDownloads() {
     var lastGestureAt = 0;    // 最后一次真实手指动作（任意位置）
     var typingAt = 0;         // 最后一次打字（软键盘不一定派发 keydown，所以也认 input）
     var navAt = 0;            // 最后一次"导航类"点击（会话行 / 侧边栏 / 悬浮鲸鱼键）
+    var toolbarSuppressUntil = 0; // 点加号 / 工具栏按钮 / 附件菜单项时的静默输入法窗口
     var allowUntil = 0;       // 我们自己开的窗口（__dshAllowEditorFocus）
     var composing = false;    // 输入法正在组词
     var kicks = 0;            // 我们撤销过多少次（诊断用：W.__dshFocusKicks()）
@@ -3280,6 +4233,45 @@ function patchDownloads() {
       } catch (e) { return false; }
     }
 
+    /** 手指是否直接点在可编辑文本区内部（排除里面的按钮）。 */
+    function isEditorTextTarget(node) {
+      try {
+        var el = node && (node.nodeType === 1 ? node : node.parentElement);
+        if (!el || !el.closest) return false;
+        if (el.closest('button,[role="button"],[role="menuitem"],[role="option"]')) return false;
+        if (el.closest('[contenteditable="true"]')) return true;
+        var inp = el.closest('textarea,input');
+        if (inp) {
+          var tp = (inp.getAttribute('type') || '').toLowerCase();
+          return tp !== 'file' && tp !== 'button' && tp !== 'submit' && tp !== 'checkbox' && tp !== 'radio';
+        }
+        return false;
+      } catch (e) { return false; }
+    }
+
+    /**
+     * 手指点的是不是输入区工具栏按钮（如加号 `+`、权限、模型）或 `/` 菜单项（如「文件 file」）。
+     * DSH 点 `+` 会自动给 contenteditable 聚焦并插入 `/`，若不抑制输入法，
+     * 安卓软键盘会瞬间弹起把输入框和菜单顶飞。
+     */
+    function isComposerActionTarget(node) {
+      try {
+        var el = node && (node.nodeType === 1 ? node : node.parentElement);
+        if (!el || !el.closest) return false;
+        if (isEditorTextTarget(el)) return false;
+        if (el.closest('[role="menu"],[role="listbox"],[role="menuitem"],[role="option"],'
+            + '[data-radix-popper-content-wrapper],[class*="popover" i],[class*="dropdown" i]')) {
+          return true;
+        }
+        var btn = el.closest('button,[role="button"],label');
+        if (!btn) return false;
+        if (btn.closest('[class*="composer" i],[class*="input" i],form,footer')) return true;
+        var r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+        if (r && r.bottom > (W.innerHeight || 0) - 240) return true;
+        return false;
+      } catch (e) { return false; }
+    }
+
     /** 软键盘是否已经弹出来（看可视视口被顶掉多少，不依赖 DSH 的任何内部状态）。 */
     function keyboardVisible() {
       try {
@@ -3289,17 +4281,98 @@ function patchDownloads() {
       } catch (e) { return false; }
     }
 
+    /**
+     * 临时把主编辑器设为 inputmode="none"：
+     * 让 DSH 的 `+` 菜单能够正常聚焦、插入 `/` 并展开菜单，同时彻底阻止安卓弹出软键盘，
+     * 输入框纹丝不动。用户真正点击文本输入区时再立刻恢复。
+     */
+    function suppressComposerIme(targetEl) {
+      try {
+        var list = targetEl ? [targetEl] : document.querySelectorAll('[contenteditable="true"]');
+        for (var i = 0; i < list.length; i++) {
+          var ed = list[i];
+          if (!ed || inFloating(ed)) continue;
+          if (ed.getAttribute('data-dsh-ime-suppressed') !== '1') {
+            var orig = ed.getAttribute('inputmode');
+            ed.setAttribute('data-dsh-orig-im', orig == null ? '' : orig);
+            ed.setAttribute('data-dsh-ime-suppressed', '1');
+            ed.setAttribute('inputmode', 'none');
+          }
+        }
+      } catch (e) { }
+    }
+
+    function restoreComposerIme(targetEl) {
+      var restored = false;
+      try {
+        var list = targetEl ? [targetEl] : document.querySelectorAll('[contenteditable="true"][data-dsh-ime-suppressed="1"]');
+        for (var i = 0; i < list.length; i++) {
+          var ed = list[i];
+          if (!ed || ed.getAttribute('data-dsh-ime-suppressed') !== '1') continue;
+          var orig = ed.getAttribute('data-dsh-orig-im');
+          if (orig) ed.setAttribute('inputmode', orig);
+          else ed.removeAttribute('inputmode');
+          ed.removeAttribute('data-dsh-orig-im');
+          ed.removeAttribute('data-dsh-ime-suppressed');
+          restored = true;
+        }
+      } catch (e) { }
+      return restored;
+    }
+
+    function hideNativeIme() {
+      try {
+        if (W.DshAndroid && W.DshAndroid.hideSoftKeyboard) {
+          W.DshAndroid.hideSoftKeyboard();
+        }
+      } catch (e) { }
+    }
+
     function markGesture(ev) {
       try {
         var now = Date.now();
         if (ev && (ev.type === 'keydown' || ev.type === 'input')) { typingAt = now; return; }
         lastGestureAt = now;
-        if (isNavNode(ev && ev.target)) navAt = now;
+        var t = ev && ev.target;
+        if (isNavNode(t)) navAt = now;
+        if (isEditorTextTarget(t)) {
+          // 用户主动点击输入框文本区：立即恢复输入法，确保一次点开键盘
+          toolbarSuppressUntil = 0;
+          var ed = t && t.closest ? t.closest('[contenteditable="true"]') : null;
+          var wasSuppressed = restoreComposerIme(ed);
+          if (wasSuppressed && ed && document.activeElement === ed) {
+            // 编辑器此前在 inputmode="none" 下已获焦：轻刷一次焦点让 Chromium 重新拉起输入法
+            setTimeout(function () {
+              try {
+                if (W.__dshAllowEditorFocus) W.__dshAllowEditorFocus(1200);
+                ed.blur();
+                ed.focus();
+              } catch (e2) { }
+            }, 0);
+          }
+          return;
+        }
+        if (isComposerActionTarget(t) && !keyboardVisible() && !composing) {
+          // 点击 `+` / 附件菜单项时禁止拉起软键盘，但保留编辑器焦点以便 `/` 菜单正常展开
+          toolbarSuppressUntil = now + 1800;
+          suppressComposerIme(null);
+          hideNativeIme();
+        }
       } catch (e) { }
     }
     ['pointerdown', 'touchstart', 'mousedown', 'keydown', 'input'].forEach(function (t) {
       try { document.addEventListener(t, markGesture, true); } catch (e) { }
     });
+    try {
+      document.addEventListener('focusout', function (ev) {
+        var el = ev && ev.target;
+        if (el && el.isContentEditable) {
+          setTimeout(function () {
+            if (Date.now() >= toolbarSuppressUntil) restoreComposerIme(el);
+          }, 80);
+        }
+      }, true);
+    } catch (e) { }
     /*
      * 组词期间那一下失焦，输入法会把正在拼的字整段丢掉 —— 用户看到的是"打着打着没了"。
      * 这两个事件在 document 上冒泡，捕获阶段接住最稳。
@@ -3330,6 +4403,12 @@ function patchDownloads() {
         var el = ev.target;
         if (!el || !el.isContentEditable) return;
         var now = Date.now();
+        if (now < toolbarSuppressUntil && !composing && !inFloating(el)) {
+          // 由 `+` / 工具栏按钮引发的聚焦：保持焦点不关菜单，但锁定 inputmode="none" 并压住原生软键盘
+          suppressComposerIme(el);
+          hideNativeIme();
+          return;
+        }
         if (keyboardVisible()) return;                 // ① 键盘已经弹着，拦它只会丢字
         if (composing) return;                         // ② 组词中
         if (inFloating(el)) return;                    // ③ 弹窗 / 面板 / 提问卡
@@ -3593,6 +4672,323 @@ function patchDownloads() {
     }
     return last;
   }
+
+  /*
+   * 【拍照入口】"+ → 文件"菜单里，在「文件」旁边加一项「拍照」。
+   *
+   * 做法：点输入框的「添加文件或调用指令」按钮后"武装"8 秒，期间 MutationObserver 一看到
+   * 菜单里有 role=menuitem 且文字是「文件」的项，就克隆它（样式照搬）、改字、换相机图标，插在它后面；
+   * 同一个菜单里已经有就不再插。点击后创建 input[type=file][accept=image/*][capture=environment]，
+   * 原生侧 onShowFileChooser 看到 capture 会直接拉起系统相机。拿到照片后：
+   *   找页面里已有的 input[type=file] → DataTransfer 塞 files → 派发 input/change，
+   *   找不到就退回点原来的「文件」项（走原有文件选择）。
+   * 克隆出来的节点没有 React 的处理器，所以点击由我们自己的监听负责。
+   */
+  (function dshCameraMenuItem() {
+    if (W.__dshCameraMenuPatch) return;
+    W.__dshCameraMenuPatch = true;
+    var armedUntil = 0;
+    var CAM_SVG = "<svg viewBox='0 0 24 24' width='16' height='16' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'><path d='M4 8h3l2-2h6l2 2h3v11H4z'/><circle cx='12' cy='13' r='3.5'/></svg>";
+
+    function textOf(el) { return (el.textContent || '').replace(/\s+/g, ''); }
+
+    function closeMenu() {
+      try {
+        var tgt = document.activeElement || document.body;
+        tgt.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+      } catch (e) { }
+    }
+
+    /** 页面里已有的文件 input（排除我们自己建的）；优先接受图片/不限类型的。 */
+    function pickTargetInput() {
+      var list = document.querySelectorAll('input[type=file]');
+      var fallback = null;
+      for (var i = 0; i < list.length; i++) {
+        var el = list[i];
+        if (el.getAttribute('data-dsh-cam')) continue;
+        var acc = (el.getAttribute('accept') || '').toLowerCase();
+        if (!acc || acc.indexOf('image') >= 0 || acc.indexOf('*') >= 0) return el;
+        if (!fallback) fallback = el;
+      }
+      return fallback;
+    }
+
+    function deliver(file, orig) {
+      var target = pickTargetInput();
+      if (target) {
+        try {
+          var dt = new DataTransfer();
+          dt.items.add(file);
+          target.files = dt.files;
+          target.dispatchEvent(new Event('input', { bubbles: true }));
+          target.dispatchEvent(new Event('change', { bubbles: true }));
+          return;
+        } catch (e) { /* 落到下面的退路 */ }
+      }
+      try { orig.click(); } catch (e2) { }
+    }
+
+    function openCamera(orig) {
+      var inp = document.createElement('input');
+      inp.type = 'file';
+      inp.accept = 'image/*';
+      inp.setAttribute('capture', 'environment');
+      inp.setAttribute('data-dsh-cam', '1');
+      inp.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
+      function cleanup() { setTimeout(function () { try { inp.remove(); } catch (e) { } }, 1000); }
+      inp.addEventListener('change', function () {
+        var f = inp.files && inp.files[0];
+        cleanup();
+        if (f) { deliver(f, orig); closeMenu(); }
+      });
+      inp.addEventListener('cancel', function () { cleanup(); closeMenu(); });
+      document.body.appendChild(inp);
+      inp.click();
+    }
+
+    function build(it) {
+      var c = it.cloneNode(true);
+      c.setAttribute('data-dsh-camera', '1');
+      c.removeAttribute('id');
+      if (c.getAttribute('aria-label')) c.setAttribute('aria-label', '拍照');
+      var walker = document.createTreeWalker(c, NodeFilter.SHOW_TEXT, null, false);
+      var n, done = false;
+      while ((n = walker.nextNode())) {
+        if (!n.nodeValue || !n.nodeValue.trim()) continue;
+        n.nodeValue = done ? '' : '拍照';
+        done = true;
+      }
+      var old = c.querySelector('svg');
+      if (old && old.parentNode) {
+        var box = document.createElement('div');
+        box.innerHTML = CAM_SVG;
+        var ns = box.firstChild;
+        if (ns) {
+          ['class', 'width', 'height', 'style'].forEach(function (k) {
+            var v = old.getAttribute(k);
+            if (v != null) ns.setAttribute(k, v);
+          });
+          old.parentNode.replaceChild(ns, old);
+        }
+      }
+      c.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openCamera(it);
+      }, false);
+      return c;
+    }
+
+    function inject() {
+      var items = document.querySelectorAll('[role=menuitem]');
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (it.getAttribute('data-dsh-camera')) continue;
+        if (textOf(it) !== '文件') continue;
+        var parent = it.parentNode;
+        if (!parent || parent.querySelector('[data-dsh-camera]')) continue;   // 已插入不重复
+        try { parent.insertBefore(build(it), it.nextSibling); } catch (e) { }
+      }
+    }
+
+    // 点「添加文件或调用指令」→ 武装 8 秒，等菜单出现
+    document.addEventListener('click', function (ev) {
+      var t = ev.target;
+      var b = t && t.closest ? t.closest('button') : null;
+      if (!b) return;
+      if ((b.getAttribute('aria-label') || '').indexOf('添加文件') !== 0) return;
+      armedUntil = Date.now() + 8000;
+      setTimeout(inject, 0);
+      setTimeout(inject, 150);
+    }, true);
+
+    new MutationObserver(function () {
+      if (Date.now() < armedUntil) inject();
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  })();
+
+  /*
+   * 【输入框附件缩略图点开放大】
+   *
+   * document 捕获阶段拦 click：命中 [class*=imageItem] 里的 [class*=thumbnail]（且不是移除按钮）、
+   * 并且能取到图片地址（img.src 或 background-image，blob:/data:/http 都行）时，
+   * 阻止 DSH 原有处理，打开全屏预览层（id=dsh-img-preview）。取不到地址就放行，不影响原行为。
+   * 手势：双指缩放 1~6 倍、单指拖动（放大后）、双击放大/还原；点背景 / 右上角 × / Esc 关闭。
+   * 返回键：App 的 onBackPressed 先调 __dshHandleBack，这里把它包一层，预览开着时先关预览。
+   */
+  (function dshImagePreview() {
+    if (W.__dshImgPreviewPatch) return;
+    W.__dshImgPreviewPatch = true;
+    var ID = 'dsh-img-preview';
+    var layer = null, img = null;
+    var s = 1, tx = 0, ty = 0;
+    var lastTap = 0, lastTapX = 0, lastTapY = 0, lastTouch = 0;
+    var mode = '', d0 = 1, s0 = 1, sx = 0, sy = 0, tx0 = 0, ty0 = 0, moved = false;
+
+    function srcOf(btn) {
+      var im = btn.querySelector('img');
+      if (im) {
+        var u0 = im.currentSrc || im.src;
+        if (u0) return u0;
+      }
+      var all = [btn].concat(Array.prototype.slice.call(btn.querySelectorAll('*')));
+      for (var i = 0; i < all.length; i++) {
+        var bg = '';
+        try { bg = getComputedStyle(all[i]).backgroundImage || ''; } catch (e) { }
+        var a = bg.indexOf('url(');
+        if (a < 0) continue;
+        var b = bg.indexOf(')', a);
+        if (b < 0) continue;
+        var u = bg.slice(a + 4, b).replace(/["']/g, '');
+        if (u) return u;
+      }
+      return '';
+    }
+
+    function render() {
+      if (!img) return;
+      img.style.transform = 'translate(-50%,-50%) translate(' + tx + 'px,' + ty + 'px) scale(' + s + ')';
+    }
+    function clampPan() {
+      if (!img) return;
+      var mx = Math.max(0, (img.offsetWidth * s - window.innerWidth) / 2);
+      var my = Math.max(0, (img.offsetHeight * s - window.innerHeight) / 2);
+      tx = Math.max(-mx, Math.min(mx, tx));
+      ty = Math.max(-my, Math.min(my, ty));
+    }
+    function reset() { s = 1; tx = 0; ty = 0; render(); }
+    function toggleZoom() {
+      if (s > 1.05) { reset(); } else { s = 2.5; tx = 0; ty = 0; render(); }
+    }
+    function close() {
+      if (layer) { try { layer.remove(); } catch (e) { } }
+      layer = null; img = null; mode = '';
+      document.removeEventListener('keydown', onKey, true);
+    }
+    function onKey(ev) {
+      if (ev.key === 'Escape' || ev.keyCode === 27) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        close();
+      }
+    }
+    function dist(t) {
+      var dx = t[0].clientX - t[1].clientX, dy = t[0].clientY - t[1].clientY;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+    function isCloseBtn(ev) { return !!(ev.target && ev.target.id === ID + '-close'); }
+
+    function onStart(ev) {
+      if (isCloseBtn(ev)) return;
+      ev.preventDefault();
+      lastTouch = Date.now();
+      var t = ev.touches;
+      if (t.length >= 2) {
+        mode = 'pinch'; d0 = dist(t) || 1; s0 = s; moved = true;
+      } else if (t.length === 1) {
+        mode = 'pan'; moved = false;
+        sx = t[0].clientX; sy = t[0].clientY; tx0 = tx; ty0 = ty;
+      }
+    }
+    function onMove(ev) {
+      if (isCloseBtn(ev)) return;
+      ev.preventDefault();
+      var t = ev.touches;
+      if (mode === 'pinch' && t.length >= 2) {
+        s = Math.max(1, Math.min(6, s0 * dist(t) / d0));
+        clampPan(); render();
+      } else if (mode === 'pan' && t.length === 1) {
+        var dx = t[0].clientX - sx, dy = t[0].clientY - sy;
+        if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true;
+        if (s > 1) { tx = tx0 + dx; ty = ty0 + dy; clampPan(); render(); }
+      }
+    }
+    function onEnd(ev) {
+      if (isCloseBtn(ev)) return;
+      ev.preventDefault();
+      lastTouch = Date.now();
+      var t = ev.touches;
+      if (t.length === 1) {
+        mode = 'pan'; moved = true;
+        sx = t[0].clientX; sy = t[0].clientY; tx0 = tx; ty0 = ty;
+        return;
+      }
+      if (t.length >= 2) return;
+      if (s < 1.02) { s = 1; tx = 0; ty = 0; render(); }
+      if (mode === 'pan' && !moved) {
+        var ct = ev.changedTouches && ev.changedTouches[0];
+        if (ev.target === layer) { close(); return; }
+        if (ct) {
+          var now = Date.now();
+          if (now - lastTap < 300 && Math.abs(ct.clientX - lastTapX) < 30 && Math.abs(ct.clientY - lastTapY) < 30) {
+            lastTap = 0; toggleZoom();
+          } else {
+            lastTap = now; lastTapX = ct.clientX; lastTapY = ct.clientY;
+          }
+        }
+      }
+      mode = '';
+    }
+    function onCancel() { mode = ''; }
+
+    function open(src) {
+      close();
+      layer = document.createElement('div');
+      layer.id = ID;
+      layer.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483000;background:rgba(0,0,0,.88);touch-action:none;overflow:hidden;-webkit-tap-highlight-color:transparent;';
+      img = document.createElement('img');
+      img.id = ID + '-img';
+      img.alt = '';
+      img.draggable = false;
+      img.src = src;
+      img.style.cssText = 'position:absolute;left:50%;top:50%;max-width:100%;max-height:100%;transform-origin:center center;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;will-change:transform;touch-action:none;';
+      var x = document.createElement('button');
+      x.id = ID + '-close';
+      x.type = 'button';
+      x.setAttribute('aria-label', '关闭预览');
+      x.textContent = '×';
+      x.style.cssText = 'position:absolute;top:calc(env(safe-area-inset-top,0px) + 12px);right:12px;width:44px;height:44px;padding:0;border:0;border-radius:22px;background:rgba(255,255,255,.18);color:#fff;font-size:28px;line-height:44px;text-align:center;z-index:2;touch-action:manipulation;';
+      x.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); close(); });
+      layer.addEventListener('click', function (ev) { if (ev.target === layer) close(); });
+      img.addEventListener('dblclick', function (ev) {
+        ev.preventDefault();
+        if (Date.now() - lastTouch > 600) toggleZoom();
+      });
+      layer.addEventListener('touchstart', onStart, { passive: false });
+      layer.addEventListener('touchmove', onMove, { passive: false });
+      layer.addEventListener('touchend', onEnd, { passive: false });
+      layer.addEventListener('touchcancel', onCancel, { passive: false });
+      layer.appendChild(img);
+      layer.appendChild(x);
+      document.documentElement.appendChild(layer);
+      s = 1; tx = 0; ty = 0; render();
+      document.addEventListener('keydown', onKey, true);
+    }
+
+    document.addEventListener('click', function (ev) {
+      var t = ev.target;
+      if (!t || !t.closest) return;
+      if (t.closest('#' + ID)) return;
+      var th = t.closest('[class*=imageItem] [class*=thumbnail]');
+      if (!th) return;
+      if (t.closest('[class*=remove],button[aria-label^=移除]')) return;
+      var src = srcOf(th);
+      if (!src) return;   // 取不到图片地址就放行，走 DSH 原有行为
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+      open(src);
+    }, true);
+
+    // 返回键：预览是最上层。App 的 onBackPressed 先调 __dshHandleBack，这里包一层。
+    var prevBack = W.__dshHandleBack;
+    W.__dshHandleBack = function () {
+      try {
+        if (document.getElementById(ID)) { close(); return 'true'; }
+      } catch (e) { }
+      return typeof prevBack === 'function' ? prevBack.apply(this, arguments) : 'false';
+    };
+  })();
 
   apply();
 

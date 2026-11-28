@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider 允许对外暴露的目录白名单。
+
+  ⚠️ 没登记在这里的路径，getUriForFile() 会直接抛 IllegalArgumentException ——
+  所以下面这几条必须覆盖 App 所有可能被"用别的应用打开"的文件。
+
+  对照关系（左：标签，右：真实目录）：
+    external-path      → /sdcard（Environment.getExternalStorageDirectory）
+                          手机桥写出来的东西都在这儿，比如 /sdcard/dsh/xxx.jpg
+    files-path         → /data/data/<包名>/files
+                          容器整个 rootfs 在这里（files/probe/rootfs/...），
+                          agent 在工作区里造的文件（DSH 看到的是 /root/work/x.png）
+                          解析后就落在这下面
+    cache-path         → /data/data/<包名>/cache
+    external-files-path→ /sdcard/Android/data/<包名>/files
+
+  path="." 表示"该目录下的所有层级"，不限制深度。
+-->
+<paths>
+    <external-path name="sdcard" path="." />
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
+    <external-files-path name="extfiles" path="." />
+</paths>

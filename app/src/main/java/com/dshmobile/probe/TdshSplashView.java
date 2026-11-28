@@ -108,7 +108,7 @@ public class TdshSplashView extends View {
      * 真正被切断的原因是揭幕抢跑，那一条在 MainActivity.onServerReady 里
      * 用 pageOk / endingDone 双条件修掉了。
      */
-    private static final long COLLAPSE_MS = 1150L;
+    private static final long COLLAPSE_MS = 420L;
     /** 收尾时"文字/读数"在整段收尾的前多少比例内淡出干净（之后才轮到几何往回缩）。 */
     private static final float CONTENT_FADE_OUT = 0.25f;
 
@@ -158,7 +158,20 @@ public class TdshSplashView extends View {
         anim.setDuration(1000);
         anim.setRepeatCount(ValueAnimator.INFINITE);
         anim.setInterpolator(new LinearInterpolator());
-        anim.addUpdateListener(a -> { if (!stopped) invalidate(); });
+        /*
+         * 启动期动画节流（2026-11-28）：常规模式节流到 ~30fps（33ms），省电模式 ~16fps（60ms），
+         * 避免在 120Hz 屏幕上全屏抗锯齿重绘与后台 proot + node 争抢大核 CPU 拖慢冷启动。
+         * 收尾动画（collapsing）仅 420ms，放开到 16ms 保持顺滑收拢。
+         */
+        final long[] lastDraw = { 0L };
+        anim.addUpdateListener(a -> {
+            if (stopped) return;
+            long minGap = collapsing ? 16L : (HighFps.isPowerSave(getContext()) ? 60L : 33L);
+            long now = SystemClock.uptimeMillis();
+            if (now - lastDraw[0] < minGap) return;
+            lastDraw[0] = now;
+            invalidate();
+        });
         anim.start();
     }
 
@@ -745,22 +758,25 @@ public class TdshSplashView extends View {
         cv.drawText(String.format(java.util.Locale.ROOT, "%.1f%%", pv * 100f), LW - M, Y_READ, text);
         text.setTextAlign(Paint.Align.LEFT);
 
-        // 24 格：已达成实心、未达成空心
-        final float gap = 3f, gcw = (LW - M * 2 - gap * 23f) / 24f, lit = pv * 24f;
-        for (int i = 0; i < 24; i++) {
-            final float gx = M + i * (gcw + gap);
-            rect.set(gx, Y_GRID, gx + gcw, Y_GRID + 6f);
-            if (i < (int) lit) {
-                p.setStyle(Paint.Style.FILL);
-                p.setColor(cINK);
-                cv.drawRect(rect, p);
-            } else {
-                p.setStyle(Paint.Style.STROKE);
-                p.setStrokeWidth(0.6f);
-                p.setColor(cINK);
-                cv.drawRect(rect, p);
-            }
+        // 细线进度：底轨（次要色、半透明）+ 已完成段（主色）+ 圆头端点
+        final float trackY = Y_GRID + 3f, trackX0 = M, trackX1 = LW - M;
+        final float doneX = trackX0 + (trackX1 - trackX0) * clamp(pv);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeCap(Paint.Cap.ROUND);
+        p.setStrokeWidth(1.2f);
+        p.setColor(cDIM);
+        p.setAlpha((int) (90 * a));
+        cv.drawLine(trackX0, trackY, trackX1, trackY, p);
+        if (doneX > trackX0 + 0.5f) {
+            p.setStrokeWidth(2.2f);
+            p.setColor(cINK);
+            p.setAlpha((int) (255 * a));
+            cv.drawLine(trackX0, trackY, doneX, trackY, p);
+            p.setStyle(Paint.Style.FILL);
+            cv.drawCircle(doneX, trackY, 3f, p);
         }
+        p.setStrokeCap(Paint.Cap.BUTT);
+        p.setAlpha(255);
 
         // 呼吸点：实心/空心互切（不改透明度 → 不产生灰阶糊边）。放在进度格下方靠左
         final float now = (SystemClock.uptimeMillis() % 1500L) / 1500f;

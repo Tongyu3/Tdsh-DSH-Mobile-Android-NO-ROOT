@@ -74,7 +74,12 @@ function bridgeTool(spec) {
       render: (_args, value) => [{ type: 'text', text: String(value) }],
     },
     async execute(args) {
-      return await call(spec.path, spec.map ? spec.map(args) : args)
+      /*
+       * 超时按工具给：看一段（/watch）本身就可能跑十几秒以上，
+       * 用默认 30 秒会在"看 30 秒视频"这种正常用法上就超时 ——
+       * 那正是群友实测踩过的坑（他那边 10 秒花了 15.6 秒）。
+       */
+      return await call(spec.path, spec.map ? spec.map(args) : args, spec.timeoutMs || 30000)
     },
   })
 }
@@ -93,8 +98,42 @@ export function apply(ctx) {
       name: 'phone_screenshot',
       description: '截取当前手机屏幕并存成 PNG，返回文件路径。'
         + '**微信 / QQ 这类屏蔽了控件树的应用，只能靠这个看**：'
-        + '拿到路径后用 read_image 读它，图片才会进入你的视野。' + ALLOW_NOTE,
+        + '拿到路径后用 read_image 读它，图片才会进入你的视野。'
+        // 频率上限：无障碍截图有系统节流（实测间隔 <300ms 开始丢帧），
+        // 所以工具描述里必须写清 —— 不写的话 agent 会连着猛调然后拿到一堆重复帧。
+        + '⚠️ **连续截图请勿快于约 1~2fps**（系统节流，调太快会静默丢帧）；'
+        + '要看一段过程用 phone_watch，比连着截图省得多。' + ALLOW_NOTE,
       path: '/shot',
+    }),
+    /*
+     * phone_watch —— 「挑帧下沉到设备端」。
+     *
+     * ⚠️ 出处：**群友「古德里安」的建议文档《07-建议-让设备端挑帧(3).md》**。
+     * 不是本项目原创。他先量出瓶颈（每帧一次 HTTP + 落盘 + 容器解码，
+     * phone_watch(10 秒) 端到端 15.6 秒、比视频本身还长），再给出这条方案。
+     * 之前只有"群友实测"四个字、没记名也没记文档，无从追溯，这次补上。
+     * 设备端实现见 PhoneBridge.watch() 与 Storyboard.java。
+     */
+    bridgeTool({
+      name: 'phone_watch',
+      description: '**看一段过程**：连续抓一阵屏幕 → 设备端自己按帧间差异挑出关键帧 → '
+        + '拼成一张分镜表，返回那张图的路径 + 每帧的时间戳/差异值。'
+        + '**看视频/看操作流程优先用这个**：一张分镜表就能看完整个流程，'
+        + '比一帧一帧截图省 10~20 倍 token，也不会有"每帧都落盘"的闪存写入。'
+        + '拿到路径后用 read_image 读那张分镜表。'
+        + '参数：seconds（默认 10）、fps（默认 2，**上限 3**）、threshold（默认 8，越大越挑）、'
+        + 'maxFrames（默认 12）、cols（默认 3）、w（每格宽，默认 360）。' + ALLOW_NOTE,
+      path: '/watch',
+      // 看一段最多能跑 60 秒 + 拼图时间，超时必须跟着放大
+      timeoutMs: 120000,
+      parameters: {
+        seconds: { type: 'number', description: '看多少秒，默认 10（最多 60）' },
+        fps: { type: 'number', description: '每秒采样几帧，默认 2（上限 3，再快系统会丢帧）' },
+        threshold: { type: 'number', description: '帧间差异超过它才算"变了"，默认 8' },
+        maxFrames: { type: 'number', description: '最多保留几张关键帧，默认 12' },
+        cols: { type: 'number', description: '分镜表每行几列，默认 3' },
+        w: { type: 'number', description: '每格缩放到多宽（像素），默认 360' },
+      },
     }),
     bridgeTool({
       name: 'phone_ui',
@@ -181,6 +220,40 @@ export function apply(ctx) {
         },
       },
       path: '/ime',
+    }),
+    bridgeTool({
+      name: 'phone_sh',
+      description: '在手机上执行**特权 shell 命令**（需要用户装并授权 Shizuku，或手机已 root）。'
+        + '身份等价于 `adb shell`：能跑 pm / am / appops / settings / dumpsys，'
+        + '能读写 /sdcard 与 /data/local/tmp。\n'
+        + '**注意边界**：`adb shell` 读不到别的应用的私有目录 /data/data/<包名> —— '
+        + '那是 root 域，shell 身份同样进不去，别承诺能做到。\n'
+        + '不传 cmd 时返回当前后端与可用状态（**建议先这样探一次**）。'
+        + '用户可以在「手机权限 → 特权命令」里把这条关掉。',
+      parameters: {
+        cmd: { type: 'string', description: '要执行的命令；留空 = 只查状态' },
+      },
+      path: '/sh',
+      timeoutMs: 60000,
+    }),
+    bridgeTool({
+      name: 'phone_fs',
+      description: '读写手机上的文件。op=ls 列目录 / read 读文本 / write 写文本 / rm 删一个文件。\n'
+        + '**允许的根只有两类**：共享存储 /sdcard（装了「所有文件访问」后含 '
+        + '/sdcard/Android/data 与 obb）和容器内 /root（映射到 App 私有的 rootfs）。'
+        + '其它路径一律被拒绝 —— 这是 App 侧的保护性限制，不要尝试绕过。\n'
+        + 'read 上限 512KB；图片请改用 read_image 或面板预览。',
+      parameters: {
+        op: {
+          type: 'string',
+          enum: ['ls', 'read', 'write', 'rm'],
+          description: '要执行的操作，默认 ls',
+        },
+        path: { type: 'string', required: true, description: '绝对路径，如 /sdcard/dsh 或 /root/.dsh' },
+        data: { type: 'string', description: 'op=write 时写入的文本内容' },
+      },
+      path: '/fs',
+      timeoutMs: 60000,
     }),
   ]
 

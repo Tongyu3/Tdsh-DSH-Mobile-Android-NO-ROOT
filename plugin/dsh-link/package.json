@@ -1,0 +1,31 @@
+{
+  "name": "dsh-link",
+  "version": "1.2.3",
+  "description": "把另一台设备上的 DeepSeek Harness 变成本机 agent 可以指挥的对象：配对链路 + ACP 客户端，纯 host 侧，不注入客户端 UI。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "harness",
+    "acp",
+    "link"
+  ],
+  "license": "MIT"
+}

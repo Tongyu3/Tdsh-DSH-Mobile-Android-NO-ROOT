@@ -1,0 +1,4 @@
+# dsh-mobile-ui 的配置层：把本包挂进 profile（客户端启动图只认 Loader 条目）。
+- insert:
+    - id: mobile-ui
+      name: dsh-mobile-ui

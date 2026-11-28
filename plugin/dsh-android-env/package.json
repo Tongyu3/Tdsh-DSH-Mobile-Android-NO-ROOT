@@ -1,0 +1,31 @@
+{
+  "name": "dsh-android-env",
+  "version": "1.0.2",
+  "description": "告诉 DSH 它跑在安卓手机上：容器环境、路径地图、手机专属工具、以及不能用的东西（systemd/GUI/root），并明确「尽量不要对容器本体进行改动」。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "android",
+    "preset",
+    "environment",
+    "system-prompt"
+  ],
+  "license": "MIT"
+}

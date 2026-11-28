@@ -235,16 +235,51 @@ final class TtsLocal {
                 sLoadedId = null;
             }
             emit(sink, "{\"type\":\"loading\",\"message\":\"加载模型…\"}");
+            /*
+             * ★ 上次加载是不是把这个进程直接崩掉了（2026-11-09 用户报告 P1-1）。
+             *
+             * sherpa 的加载走 native，模型不兼容时是 SIGSEGV —— Java 的 try/catch
+             * 一个字都拦不到，用户看到的就是"点了试听，App 直接退回桌面"，
+             * 而且下次进来还会选回同一个模型，于是无限重崩。
+             *
+             * 做法：native 加载前留一个标记文件，成功才删。下次进来先看标记：
+             * 标记还在 → 上一次就是死在加载里 → 这个模型永久跳过并给出人话提示。
+             */
+            java.io.File mark = crashMark();
+            if (mark.isFile()) {
+                String prev = readFirstLine(mark);
+                long age = System.currentTimeMillis() - mark.lastModified();
+                //noinspection ResultOfMethodCallIgnored
+                mark.delete();
+                if (m.id.equals(prev) && age < 30 * 60_000L) {
+                    sLastError = "这个模型上次加载时把 App 崩掉了（native 崩溃），已跳过 —— 换一个模型，或者重新下载它";
+                    trace("load: skip crash-marked " + m.id);
+                    emit(sink, "{\"type\":\"error\",\"message\":\"" + Tts.esc(sLastError) + "\"}");
+                    return null;
+                }
+            }
+            String missing = missingFiles(m);
+            if (missing != null) {
+                sLastError = "模型文件不完整：" + missing;
+                trace("load: missing " + missing);
+                emit(sink, "{\"type\":\"error\",\"message\":\"" + Tts.esc(sLastError) + "\"}");
+                return null;
+            }
             try {
                 trace("load: " + m.kind + " " + m.name + " dir=" + m.dir);
+                writeCrashMark(m.id);
                 OfflineTts built = TtsModels.KIND_VITS.equals(m.kind)
                         ? buildVits(c, m)
                         : TtsModels.KIND_MATCHA.equals(m.kind) ? buildMatcha(c, m) : buildZipVoice(c, m);
+                //noinspection ResultOfMethodCallIgnored
+                crashMark().delete();
                 trace("load: ok sr=" + built.sampleRate());
                 sTts = built;
                 sLoadedId = m.id;
                 return built;
             } catch (Throwable t) {
+                //noinspection ResultOfMethodCallIgnored
+                crashMark().delete();
                 sLastError = String.valueOf(t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
                 android.util.Log.e(TAG, "加载模型失败: " + m.name, t);
                 emit(sink, "{\"type\":\"error\",\"message\":\"加载模型失败：" + Tts.esc(sLastError) + "\"}");
@@ -361,6 +396,47 @@ final class TtsLocal {
         return a;
     }
 
+    /** "正在加载"的崩溃标记：native 加载成功才删（见 ensure 里的说明）。 */
+    private static java.io.File crashMark() {
+        return new java.io.File("/sdcard/.dsh-phone/.tts-loading");
+    }
+
+    private static String readFirstLine(java.io.File f) {
+        try (java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"))) {
+            String s = br.readLine();
+            return s == null ? "" : s.trim();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static void writeCrashMark(String id) {
+        try {
+            java.io.File f = crashMark();
+            java.io.File dir = f.getParentFile();
+            if (dir != null && !dir.isDirectory()) dir.mkdirs();
+            java.io.FileOutputStream os = new java.io.FileOutputStream(f, false);
+            try {
+                os.write((id + "\n").getBytes("UTF-8"));
+            } finally {
+                os.close();
+            }
+        } catch (Throwable ignore) { }
+    }
+
+    /** 加载前先确认模型引用的文件都在（返回缺的第一个；null = 齐）。 */
+    private static String missingFiles(TtsModels.Model m) {
+        String[] rels = {m.model, m.tokens, m.vocoder, m.encoder, m.decoder,
+                m.lexicon, m.dataDir, m.dictDir};
+        for (String rel : rels) {
+            if (rel == null || rel.isEmpty()) continue;
+            java.io.File f = new java.io.File(path(m, rel));
+            if (!f.exists() || f.length() == 0) return rel;
+        }
+        return null;
+    }
+
     /**
      * 把一行诊断写进 {@code /sdcard/.dsh-phone/tts-local.log}。
      *
@@ -375,8 +451,15 @@ final class TtsLocal {
             java.io.File f = new java.io.File(dir, "tts-local.log");
             if (f.length() > 64 * 1024) f.delete();
             java.io.FileOutputStream fo = new java.io.FileOutputStream(f, true);
-            String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.ROOT)
-                    .format(new java.util.Date());
+            /*
+             * 时间戳带时区（2026-11-09 用户报告 P2-2：日志时间整体 +8 小时）。
+             * 原来是 "HH:mm:ss" + 默认时区 —— App 进程、容器、读日志的人三方时区
+             * 只要有一边不同，看到的就是"看不懂的偏移"，没法对齐其它日志。
+             * 现在写成 ISO8601 带偏移量（例如 2026-11-09T21:42:20+08:00），
+             * 谁读都不会错。
+             */
+            String ts = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX",
+                    java.util.Locale.ROOT).format(new java.util.Date());
             fo.write((ts + "  " + line + "\n").getBytes("UTF-8"));
             fo.close();
         } catch (Throwable ignore) { }

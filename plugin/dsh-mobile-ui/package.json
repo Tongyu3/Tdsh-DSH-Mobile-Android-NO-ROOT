@@ -1,0 +1,30 @@
+{
+  "name": "dsh-mobile-ui",
+  "version": "1.0.2",
+  "description": "Tdsh 手机界面适配：窄屏版式、设置面板两态、抽屉、图片预览、拍照入口、低电量降载。内容由 App 的 tools/patch.js 包装生成，随 APK 打包安装；单独更新本插件即可修界面，不用重装 App。",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT",
+  "exports": {
+    ".": { "default": "./index.js" },
+    "./client": { "default": "./lib/client.js" },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/client.js",
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [],
+      "platform": "web"
+    }
+  },
+  "keywords": ["dsh", "dsh-plugin", "mobile", "tdsh"]
+}

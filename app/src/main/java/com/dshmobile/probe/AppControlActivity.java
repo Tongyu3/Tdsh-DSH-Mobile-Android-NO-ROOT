@@ -79,7 +79,7 @@ public class AppControlActivity extends Activity {
          * "· 无障碍：快，但… · 直接命令：绕开…" 之类的长注释全部删掉，
          * 需要解释的放进卡片标题下面那一行小字里。
          */
-        LinearLayout root = Ui.page(this, "手机控制", v -> finish());
+        LinearLayout root = Ui.scaffold(this, "手机控制", "无障碍、截图、白名单与连接修复", v -> finish());
         int pad = (int) (16 * getResources().getDisplayMetrics().density);
 
         // 先把卡片按顺序摆好，后面各段逻辑只管往对应卡片里塞控件
@@ -95,6 +95,19 @@ public class AppControlActivity extends Activity {
         root.addView(cWhite);
         LinearLayout cMic = Ui.card(this, "麦克风", "只给容器里的 DSH 网页用，不给外部网站");
         root.addView(cMic);
+        /*
+         * 连接修复（2026-10-28 用户要求）。
+         *
+         * 症状："与工作区的连接总是丢失" —— 手机控制桥 127.0.0.1:3099 挂了、
+         * 或者容器里的 /root（= 手机工作区）挂载掉了。原来是只能划掉 App 重开，
+         * 重开还可能因为 sRunning 标志位卡在 true 而起不来（见 PhoneBridge.restart）。
+         * 这里给一个显式的自检 + 重连 + 重启 dsh 的入口，全程不碰会话。
+         */
+        LinearLayout cConn = Ui.card(this, "连接",
+                "手机控制桥 · token · 工作区挂载；断了先点这里，不删任何东西");
+        root.addView(cConn);
+        cConn.addView(Ui.button(this, "修复连接（自检 → 重连 → 重启 dsh）", true,
+                v -> confirmConnFix()));
 
         status = Ui.status(this, "检查中…", Ui.SUB);
         cA11y.addView(status);
@@ -114,8 +127,8 @@ public class AppControlActivity extends Activity {
          */
         guardSwitch = new android.widget.Switch(this);
         guardSwitch.setText("被系统关掉时自动补回来");
-        guardSwitch.setTextSize(13f);
-        guardSwitch.setPadding(0, pad / 2, 0, 0);
+        Ui.styleSwitch(guardSwitch);
+        
         guardSwitch.setChecked(Priv.guardEnabled(this));
         guardSwitch.setOnCheckedChangeListener((v, on) -> {
             Priv.setGuardEnabled(this, on);
@@ -137,7 +150,7 @@ public class AppControlActivity extends Activity {
          * 微信/QQ 会屏蔽控件树，但屏幕像素可截 —— 这就是"看微信"的唯一途径。
          * 默认走无障碍截屏（零授权），无障碍被系统关掉时才需要这里的录屏授权兜底。
          */
-        shotButton = new Button(this);
+        shotButton = Ui.secondaryButton(this, "开启录屏截屏", null);
         shotButton.setOnClickListener(v -> {
             /*
              * 先解释一句再弹系统框。
@@ -182,8 +195,8 @@ public class AppControlActivity extends Activity {
          */
         backendSwitch = new android.widget.Switch(this);
         backendSwitch.setText("用直接命令操作（Shizuku，不依赖无障碍）");
-        backendSwitch.setTextSize(13f);
-        backendSwitch.setPadding(0, pad / 2, 0, 0);
+        Ui.styleSwitch(backendSwitch);
+        
         backendSwitch.setChecked(ShellControl.MODE_SHELL.equals(ShellControl.mode(this)));
         backendSwitch.setOnCheckedChangeListener((v, on) -> {
             ShellControl.setMode(this, on ? ShellControl.MODE_SHELL : ShellControl.MODE_A11Y);
@@ -380,7 +393,7 @@ public class AppControlActivity extends Activity {
     private void refreshStatus() {
         boolean on = DshAccessibilityService.isRunning();
         status.setText(A11yGuard.describe(this));
-        status.setTextColor(on ? Color.parseColor("#4CAF50") : Color.parseColor("#FF7043"));
+        status.setTextColor(on ? Ui.ok() : Ui.WARN);
 
         if (guardSwitch != null) {
             boolean want = Priv.guardEnabled(this);
@@ -403,7 +416,7 @@ public class AppControlActivity extends Activity {
             boolean proj = Screenshot.projectionAlive();
             shotStatus.setText(Screenshot.describe(this));
             shotStatus.setTextColor(a11y || proj
-                    ? Color.parseColor("#4CAF50") : Color.parseColor("#FF7043"));
+                    ? Ui.ok() : Ui.WARN);
             if (shotButton != null) {
                 // 无障碍那条路可用时，录屏只是兜底
                 shotButton.setText(a11y ? "开启录屏截屏（兜底）" : "开启录屏截屏");
@@ -431,8 +444,7 @@ public class AppControlActivity extends Activity {
     }
 
     /** 展示那条一次性的授权命令，并支持一键复制。 */
-    private void showGrantDialog() {
-        String cmd = Priv.grantCommand(this);
+    private void showGrantDialog() {        String cmd = Priv.grantCommand(this);
         String msg = "把手机用数据线连到电脑，在电脑上执行这一条命令：\n\n"
                 + cmd + "\n\n"
                 + "只有这一次需要电脑。授权结果保存在系统里，"
@@ -456,5 +468,66 @@ public class AppControlActivity extends Activity {
                 })
                 .setNegativeButton("关闭", null)
                 .show();
+    }
+    // ── 修复连接（2026-10-28）────────────────────────────────
+
+    /** 点「修复连接」：先说清做什么，再动手。 */
+    private void confirmConnFix() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("修复连接")
+                .setMessage("会依次自检并重连：\n"
+                        + "· 手机控制桥（127.0.0.1:3099）\n"
+                        + "· token 文件（容器里读的就是它）\n"
+                        + "· 工作区目录 / 容器内 /root 挂载\n"
+                        + "最后自动重启 dsh，让挂载重新做一遍。\n\n"
+                        + "不删任何东西：会话、API Key、插件都原样保留。\n"
+                        + "整个过程几十秒，结束后界面会自己重载。")
+                .setPositiveButton("开始修复", (d, w) -> runConnFix())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void runConnFix() {
+        Toast.makeText(this, "正在自检…", Toast.LENGTH_SHORT).show();
+        ConnFix.run(this, (report, ok) -> {
+            // 页面已经关了就别再弹框（否则是一句 BadTokenException）
+            if (isFinishing() || isDestroyed()) return;
+            try {
+                /*
+                 * 不管成功与否都重启 dsh：
+                 * 容器里的 /root 是在 **dsh 进程启动时**由 proot 绑进去的，
+                 * 挂载掉了只能靠重启进程重做 —— 不重启的话这份报告只是"看个热闹"。
+                 * 重启不会碰会话（会话在 /root/.dsh，本来就在工作区里）。
+                 */
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle(ok ? "连接已修复" : "有项目没修好")
+                        .setMessage(report
+                                + (ok ? "\n正在重启 dsh（历史对话不受影响）…"
+                                      : "\n可以再点一次；仍然不行就把这份报告发给开发者。"))
+                        .setPositiveButton("好", (d2, w2) -> {
+                            DshService.requestRestart();
+                            Toast.makeText(this, "已重启 dsh，回到主界面会自动重连",
+                                    Toast.LENGTH_LONG).show();
+                            finish();
+                        })
+                        .setNeutralButton("复制报告", (d2, w2) -> {
+                            try {
+                                android.content.ClipboardManager cm =
+                                        (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                                if (cm != null) {
+                                    cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                                            "Tdsh 连接自检", report));
+                                    Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+                                }
+                            } catch (Throwable ignore) { }
+                        })
+                        .show();
+            } catch (Throwable t) {
+                // 极端情况（页面正在销毁）也不要崩，至少把结论落进日志
+                android.util.Log.w("DSH_CONNFIX", "弹报告失败", t);
+                Toast.makeText(this, ok ? "连接已修复" : "部分项目没修好",
+                        Toast.LENGTH_LONG).show();
+            }
+        });
     }
 }

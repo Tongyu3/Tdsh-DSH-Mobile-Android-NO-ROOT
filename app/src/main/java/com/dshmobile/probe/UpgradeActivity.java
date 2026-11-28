@@ -29,7 +29,7 @@ public class UpgradeActivity extends Activity {
     private TextView current;
     private TextView latest;
     private TextView log;
-    private Button upgradeBtn;
+    private TextView upgradeBtn;
     private RadioGroup channel;
     private RadioButton rbNext;
     private RadioButton rbLatest;
@@ -45,31 +45,28 @@ public class UpgradeActivity extends Activity {
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
 
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setBackgroundColor(Ui.BG);   // 统一成 DSH 那种深色底
-        root.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout root = Ui.scaffold(this, "DSH 内核升级", "检测内核版本，一键升级", v -> finish());
         int pad = (int) (16 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad, pad, pad, pad);
-        scroll.addView(root);
-
-        TextView title = new TextView(this);
-        title.setText("DSH 内核升级");
-        title.setTextSize(20f);
-        root.addView(title);
 
         current = new TextView(this);
-        current.setTextSize(14f);
-        current.setPadding(0, pad / 2, 0, 4);
+        current.setTextSize(17f);
+        current.setTextColor(Ui.TEXT);
+        current.setTypeface(current.getTypeface(), android.graphics.Typeface.BOLD);
+        current.setPadding(Ui.dp(this, 2), 0, 0, Ui.dp(this, 4));
         root.addView(current);
 
         latest = new TextView(this);
-        latest.setTextSize(13f);
-        latest.setPadding(0, 0, 0, pad / 2);
+        latest.setTextSize(12.5f);
+        latest.setTextColor(Ui.SUB);
+        latest.setLineSpacing(Ui.dp(this, 2), 1f);
+        latest.setPadding(Ui.dp(this, 2), 0, 0, Ui.dp(this, 8));
         root.addView(latest);
 
         TextView tip = new TextView(this);
-        tip.setTextSize(11f);
+        tip.setTextSize(12f);
+        tip.setTextColor(Ui.SUB);
+        tip.setLineSpacing(Ui.dp(this, 2), 1f);
+        tip.setPadding(Ui.dp(this, 2), 0, 0, Ui.dp(this, 8));
         tip.setText("· 升级 = 在容器里执行 npm install -g @deepseek-ai/dsh@<版本>\n"
                 + "· 你自己的会话、API Key、插件、白名单都不受影响\n"
                 + "· 装完会自动核对版本号，不对就报错，不会「装完就当成功」\n"
@@ -79,37 +76,38 @@ public class UpgradeActivity extends Activity {
         channel = new RadioGroup(this);
         channel.setOrientation(RadioGroup.VERTICAL);
         rbNext = new RadioButton(this);
-        rbNext.setText("最新预览版（next 标签）—— 版本最新，但通常是 pre-release");
+        rbNext.setText("预览版（next 标签）—— 上游先发在这里，可能不稳");
         rbLatest = new RadioButton(this);
-        rbLatest.setText("稳定版（latest 标签）");
-        channel.addView(rbNext);
+        rbLatest.setText("稳定版（latest 标签）—— 一般选这个");
         channel.addView(rbLatest);
-        rbNext.setChecked(true);      // 默认跟"最新"
+        channel.addView(rbNext);
+        rbLatest.setTextColor(Ui.TEXT);
+        rbNext.setTextColor(Ui.TEXT);
+        rbLatest.setTextSize(14f);
+        rbNext.setTextSize(14f);
+        rbLatest.setChecked(true);    // 默认稳定版（版本锁删掉之后不再钉死某个版本）
         root.addView(channel);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout row = Ui.buttonRow(this);
 
-        Button check = new Button(this);
-        check.setText("检查更新");
-        check.setOnClickListener(v -> check(false));
-        row.addView(check);
+        TextView checkBtn = Ui.inlineButton(this, "检查更新", false, v -> check(false));
+        row.addView(checkBtn);
 
-        upgradeBtn = new Button(this);
-        upgradeBtn.setText("一键升级");
+        upgradeBtn = Ui.inlineButton(this, "一键升级", true, v -> confirmUpgrade());
         upgradeBtn.setEnabled(false);
-        upgradeBtn.setOnClickListener(v -> confirmUpgrade());
+        ((LinearLayout.LayoutParams) upgradeBtn.getLayoutParams()).rightMargin = 0;
         row.addView(upgradeBtn);
         root.addView(row);
 
         log = new TextView(this);
-        log.setTextSize(10f);
-        log.setPadding(0, pad / 2, 0, 0);
+        log.setTextSize(11f);
+        log.setTextColor(Ui.SUB);
+        log.setTypeface(android.graphics.Typeface.MONOSPACE);
+        log.setPadding(Ui.dp(this, 2), pad / 2, 0, pad / 2);
         root.addView(log);
 
         root.addView(buildAppUpdateCard());
 
-        setContentView(scroll);
         check(true);
     }
 
@@ -123,7 +121,8 @@ public class UpgradeActivity extends Activity {
      */
     private LinearLayout buildAppUpdateCard() {
         final TextView state = new TextView(this);
-        state.setTextSize(13f);
+        state.setTextSize(14f);
+        state.setTextColor(Ui.TEXT);
         state.setPadding(0, 8, 0, 8);
         state.setText(AppUpdate.statusText(this));
 
@@ -192,6 +191,17 @@ public class UpgradeActivity extends Activity {
         return rbLatest.isChecked() ? "latest" : "next";
     }
 
+    /**
+     * 这一页当前要装的版本。
+     *
+     * <p>2026-11-05：**版本锁已删**。原来第一个选项是写死的
+     * {@code TARGET_VERSION}（0.2.1-rc.3），升级页默认就往回拽，
+     * 上游发新版也升不上去。现在两个选项就是 npm 上的两个标签：
+     * <ul>
+     *   <li>稳定版 {@code latest}（默认）—— 大多数时候该选这个；</li>
+     *   <li>预览版 {@code next} —— 想先试新版时手动切。</li>
+     * </ul>
+     */
     private String chosenVersion() {
         if (tags == null) return null;
         return rbLatest.isChecked() ? tags.latest : tags.next;
@@ -207,19 +217,18 @@ public class UpgradeActivity extends Activity {
             runOnUiThread(() -> {
                 currentVer = cur;
                 tags = t;
-                current.setText("当前内核：" + (cur == null ? "读不到（容器可能还没装好）" : cur));
+                current.setText("当前内核：" + (cur == null ? "读取中…" : cur));
                 if (t == null) {
-                    latest.setText("查不到最新版本（没网？registry 不通？）");
+                    latest.setText("查不到 npm 标签（没网或镜像不通）—— 联网后再点「检查更新」");
                     upgradeBtn.setEnabled(false);
                     return;
                 }
                 String target = chosenVersion();
-                boolean newer = cur == null || target == null
-                        || KernelUpgrade.compare(target, cur) > 0;
+                boolean differ = cur == null || target == null || !target.equals(cur);
                 latest.setText("npm 上：latest=" + t.latest + "   next=" + t.next
-                        + "\n当前选择的 " + chosenTag() + " = " + target
-                        + (newer ? "  ← 比你现在的新，可以升级" : "  （已经是最新，无需升级）"));
-                upgradeBtn.setEnabled(newer && target != null);
+                        + "\n当前选择（" + chosenTag() + "）= " + target
+                        + (differ ? "  ← 和现在装的不一样，可以替换" : "  （已经是这个版本，无需改动）"));
+                upgradeBtn.setEnabled(differ && target != null);
             });
         }, "dsh-upgrade-check").start();
     }

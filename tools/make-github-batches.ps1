@@ -19,8 +19,8 @@
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$src = Join-Path $root 'DSH-Mobile-Android-源码'
-$out = Join-Path $root '_github上传'
+$src = Join-Path $root 'GitHub\DSH-Mobile-Android-源码'
+$out = Join-Path $root 'GitHub\_github上传'
 
 if (-not (Test-Path $src)) { throw "缺少源码树：$src（先跑 tools\make-source-package.ps1）" }
 if (-not (Test-Path $out)) { New-Item -ItemType Directory -Path $out -Force | Out-Null }
@@ -41,11 +41,19 @@ Copy-Item $src $b1 -Recurse -Force
 Remove-Item (Join-Path $b1 'tools') -Recurse -Force
 Remove-Item (Join-Path $b1 'docs') -Recurse -Force
 Remove-Item (Join-Path $b1 'app\src\main\res') -Recurse -Force
+Remove-Item (Join-Path $b1 'plugin') -Recurse -Force
 
-Write-Host '── 2/4 第 2 批：tools\ 与 docs\（拖到仓库根目录）──'
+Write-Host '── 2/4 第 2 批：tools\、docs\ 与 plugin\（都拖到仓库根目录）──'
 New-Item -ItemType Directory -Path $b2 -Force | Out-Null
 Copy-Item (Join-Path $src 'tools') $b2 -Recurse -Force
 Copy-Item (Join-Path $src 'docs') $b2 -Recurse -Force
+# plugin\ 从 0.3.3 起也挪到这一批 —— 不是整理癖，是**容量**：
+# 第 1 批（仓库根文件 + app 不含 res + gradle + LICENSES）在 0.3.3 变成了 99 个
+# （新增了 OverlayService.java），离网页上传的 100 上限只剩 1 个；
+# 而 plugin\ 只有 20 个纯源码文件，和 tools\/docs\ 一样都是"拖到仓库根"那一类。
+# 挪完之后第 1 批回到 ~79 个，留出真实余量（这个项目已经因为"99 涨到 103 传不上去"
+# 出过一次事，见 make-github-batches.ps1 顶部注释）。
+Copy-Item (Join-Path $src 'plugin') $b2 -Recurse -Force
 
 Write-Host '── 3/6 第 3 批：res\ 里的基础资源 + uu01~uu10（拖到 app/src/main）──'
 Write-Host '── 4/6 第 4 批：res\ 里的 uu11~uu20（同样拖到 app/src/main）──'
@@ -83,6 +91,14 @@ foreach ($b in $batches) {
     $files = Get-ChildItem $b.dir -Recurse -File -Force
     if ($files.Count -ge 100) {
         throw "$($b.label) 有 $($files.Count) 个文件；GitHub 要求**少于** 100，请再拆一批"
+    }
+    # 余量告警（0.3.3 新增）：只顾"少于 100"是不够的 ——
+    # 这个项目已经吃过一次亏：0.2.8.4 加了 4 个文件，第 1 批从 99 变成 103，
+    # 直接传不上去，而且是**用户在上传时才发现**。
+    # 所以到 95 就吵一声，让人在出包时就知道该拆了，而不是等上传失败。
+    if ($files.Count -ge 95) {
+        Write-Host ("  ⚠️ {0} 有 {1} 个文件 —— 离 100 上限只剩 {2} 个，下次加文件前先拆批次" -f `
+            $b.label, $files.Count, (100 - $files.Count))
     }
     foreach ($f in $files) {
         $repoRel = ($b.prefix + (Rel $b.dir $f)).ToLower()

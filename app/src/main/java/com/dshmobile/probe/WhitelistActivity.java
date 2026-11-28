@@ -66,26 +66,28 @@ public class WhitelistActivity extends Activity {
         Ui.applySystemBars(this);
         int pad = (int) (16 * getResources().getDisplayMetrics().density);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setBackgroundColor(Ui.BG);   // 统一成 DSH 那种深色底
+        LinearLayout root = Ui.fixedPage(this, "应用白名单", "只允许 DSH 操作这里勾选的应用", v -> finish());
+        
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
+        
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(android.view.Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("应用白名单");
-        title.setTextSize(20f);
+        title.setText("当前选择");
+        title.setTextSize(13f);
+        title.setTextColor(Ui.SUB);
         head.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         count = new TextView(this);
-        count.setTextSize(13f);
+        Ui.stylePill(count, "已选 0", Ui.ACCENT);
         head.addView(count);
         root.addView(head);
 
         TextView tip = new TextView(this);
-        tip.setTextSize(12f);
+        tip.setTextSize(12.5f);
+        tip.setTextColor(Ui.SUB);
         tip.setPadding(0, pad / 2, 0, pad / 2);
         tip.setText("名单之外的应用，agent 既看不到界面、也点不动，连截图都会被拒绝。");
         root.addView(tip);
@@ -93,19 +95,15 @@ public class WhitelistActivity extends Activity {
         // 两个批量按钮并排放：一个全加、一个全清，语义对称，用户不用在两页之间找
         LinearLayout bulk = new LinearLayout(this);
         bulk.setOrientation(LinearLayout.HORIZONTAL);
+        bulk.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 10));
 
         // 一键添加所有应用（用户明确要求）；和「手机控制」里那个是同一件事
-        Button addAll = new Button(this);
-        addAll.setText("一键添加所有应用");
-        addAll.setOnClickListener(v -> confirmAddAll());
-        bulk.addView(addAll, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView addAll = Ui.inlineButton(this, "一键添加所有应用", false, v -> confirmAddAll());
+        bulk.addView(addAll);
 
-        Button clearAll = new Button(this);
-        clearAll.setText("取消全选");
-        clearAll.setOnClickListener(v -> confirmClearAll());
-        bulk.addView(clearAll, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView clearAll = Ui.inlineButton(this, "取消全选", false, v -> confirmClearAll());
+        ((LinearLayout.LayoutParams) clearAll.getLayoutParams()).rightMargin = 0;
+        bulk.addView(clearAll);
 
         root.addView(bulk);
 
@@ -126,8 +124,7 @@ public class WhitelistActivity extends Activity {
         root.addView(list, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        Button save = new Button(this);
-        save.setText("保存白名单");
+        TextView save = Ui.primaryButton(this, "保存白名单", null);
         save.setOnClickListener(v -> {
             PhoneBridge.setAllowed(this, checked);
             // 用户已经自己处理了，把那条"一键放行"的提示撤掉
@@ -150,7 +147,7 @@ public class WhitelistActivity extends Activity {
         });
         root.addView(save);
 
-        setContentView(root);
+        
 
         checked.addAll(PhoneBridge.allowed(this));
         loadApps();
@@ -329,6 +326,7 @@ public class WhitelistActivity extends Activity {
             cb.setText(allLabels.get(i) + note + "\n" + pkg);
             // 勾选区域做大一点：行高、字距、内边距都放开，手指不容易点错
             cb.setTextSize(14f);
+            cb.setTextColor(Ui.TEXT);
             int v = (int) (10 * getResources().getDisplayMetrics().density);
             cb.setPadding(cb.getPaddingLeft(), v, cb.getPaddingRight(), v);
 

@@ -1,0 +1,30 @@
+{
+  "name": "dsh-vscreen",
+  "version": "1.1.0",
+  "description": "受信任虚拟屏的客户端：后台跑应用、取画面、按坐标操作（守护由群友「如月雨露」制作，随 App 分发）。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "android",
+    "vscreen",
+    "virtual-display"
+  ],
+  "license": "MIT"
+}

@@ -82,16 +82,29 @@ public class VsDaemon {
     }, new Handler(ht.getLooper()));
   }
 
-  static byte[] jpeg(Slot s, int maxW) {
+  /**
+   * 把当前帧编成 JPEG / PNG，可选裁一块、可选按宽缩放。
+   *
+   * <p>2026-11-09 新增（用户需求：让 DSH 侧的脚本**自己认屏**，比像素）：
+   * 容器里没有任何 JPEG 解码器，所以守护必须能直接吐 PNG —— 原来只有 JPEG，
+   * 外面只能再调模型"看一眼"，又慢又贵。
+   *
+   * @param png  true = PNG（无损，指纹稳定），false = JPEG（沿用原来的 70 质量）
+   * @param cx,cy,cw,ch 裁剪区域；cw/ch &lt;= 0 表示整屏
+   * @param maxW 输出最大宽度；&lt;= 0 表示不缩放
+   */
+  static byte[] encode(Slot s, int maxW, boolean png, int cx, int cy, int cw, int ch) {
     synchronized (s.lock) {
       if (s.held == null) return null;
-      if (s.jpeg != null && s.jpegFrame == s.frames && s.jpegW == maxW) return s.jpeg;
+      boolean full = (cx == 0 && cy == 0 && cw <= 0 && ch <= 0);
+      // 只有"整屏 JPEG"走缓存（PNG 与裁剪图每次都不一样，缓存反而占内存）
+      if (full && !png && s.jpeg != null && s.jpegFrame == s.frames && s.jpegW == maxW) return s.jpeg;
       Image img = s.held;
       int w = img.getWidth(), h = img.getHeight();
       Image.Plane pl = img.getPlanes()[0];
       ByteBuffer buf = pl.getBuffer();
       int rs = pl.getRowStride(), ps = pl.getPixelStride();
-      Bitmap bmp = null, out = null;
+      Bitmap bmp = null, part = null, out = null, src = null;
       try {
         if (ps == 4 && rs == w * 4) {
           bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
@@ -104,15 +117,59 @@ public class VsDaemon {
               px[y * w + x] = (0xFF << 24) | ((buf.get(o) & 0xFF) << 16) | ((buf.get(o + 1) & 0xFF) << 8) | (buf.get(o + 2) & 0xFF); } }
           bmp = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888);
         }
-        out = bmp;
-        if (maxW > 0 && w > maxW) { int nh = (int) ((long) h * maxW / w); out = Bitmap.createScaledBitmap(bmp, maxW, nh, true); }
+        src = bmp;
+        if (!full) {
+          int x = Math.max(0, Math.min(cx, w - 1));
+          int y = Math.max(0, Math.min(cy, h - 1));
+          int cw2 = (cw <= 0) ? (w - x) : Math.min(cw, w - x);
+          int ch2 = (ch <= 0) ? (h - y) : Math.min(ch, h - y);
+          part = Bitmap.createBitmap(bmp, x, y, cw2, ch2);
+          src = part;
+        }
+        out = src;
+        if (maxW > 0 && src.getWidth() > maxW) {
+          int nh = (int) ((long) src.getHeight() * maxW / src.getWidth());
+          out = Bitmap.createScaledBitmap(src, maxW, nh, true);
+        }
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        out.compress(Bitmap.CompressFormat.JPEG, 70, bo);
-        s.jpeg = bo.toByteArray(); s.jpegFrame = s.frames; s.jpegW = maxW;
-        return s.jpeg;
-      } catch (Throwable t) { Log.w(TAG, "jpeg", t); return null; }
-      finally { if (out != null && out != bmp) out.recycle(); if (bmp != null) bmp.recycle(); }
+        if (png) out.compress(Bitmap.CompressFormat.PNG, 100, bo);
+        else out.compress(Bitmap.CompressFormat.JPEG, 70, bo);
+        byte[] bytes = bo.toByteArray();
+        if (full && !png) { s.jpeg = bytes; s.jpegFrame = s.frames; s.jpegW = maxW; }
+        return bytes;
+      } catch (Throwable t) { Log.w(TAG, "encode", t); return null; }
+      finally {
+        if (out != null && out != src && out != bmp) out.recycle();
+        if (part != null) part.recycle();
+        if (bmp != null) bmp.recycle();
+      }
     }
+  }
+
+  /** 旧名保留：整屏 JPEG。 */
+  static byte[] jpeg(Slot s, int maxW) { return encode(s, maxW, false, 0, 0, 0, 0); }
+
+  // ── query 解析（frame/crop 用）───────────────────────────────────
+  /** 取 query 里某个参数（没有返回 null）。path 形如 "/0/crop?x=1&fmt=png"。 */
+  static String q(String path, String key) {
+    int i = path.indexOf('?');
+    if (i < 0) return null;
+    for (String kv : path.substring(i + 1).split("&")) {
+      int e = kv.indexOf('=');
+      if (e > 0 && kv.substring(0, e).equals(key)) return kv.substring(e + 1);
+    }
+    return null;
+  }
+
+  static int qi(String path, String key, int def) {
+    String v = q(path, key);
+    if (v == null) return def;
+    try { return Integer.parseInt(v.trim()); } catch (Throwable t) { return def; }
+  }
+
+  static boolean isPng(String path) {
+    String f = q(path, "fmt");
+    return f != null && "png".equalsIgnoreCase(f.trim());
   }
 
   static String listJson() {
@@ -279,11 +336,29 @@ public class VsDaemon {
         body = ("{\"i\":" + idx + ",\"displayId\":" + s.id + ",\"width\":" + s.w + ",\"height\":" + s.h + ",\"frames\":" + s.frames + ",\"trusted\":true}").getBytes("UTF-8");
         ct = "application/json"; }
       else if (sub.startsWith("/frame")) {
-        int maxW = 0; int qi = sub.indexOf("w=");
-        if (qi >= 0) { try { maxW = Integer.parseInt(sub.substring(qi + 2).replaceAll("[^0-9].*$", "")); } catch (Throwable t) {} }
-        byte[] l = jpeg(slots[idx], maxW);
-        if (l == null) { body = "no-frame-yet".getBytes("UTF-8"); ct = "text/plain"; } else { body = l; ct = "image/jpeg"; } }
-      else { body = ("/list  /<i>/info  /<i>/frame[?w=N]  POST /resize  POST /launch   (i=0.." + (slots.length - 1) + ")").getBytes("UTF-8"); ct = "text/plain"; }
+        int maxW = qi(sub, "w", -1);
+        if (maxW < 0) {   // 兼容原来的 ?w=N 写法（没有 = 号也能取到）
+          int qi2 = sub.indexOf("w=");
+          if (qi2 >= 0) { try { maxW = Integer.parseInt(sub.substring(qi2 + 2).replaceAll("[^0-9].*$", "")); } catch (Throwable t) { maxW = 0; } }
+          else maxW = 0;
+        }
+        boolean png = isPng(sub);
+        byte[] l = encode(slots[idx], maxW, png, 0, 0, 0, 0);
+        if (l == null) { body = "no-frame-yet".getBytes("UTF-8"); ct = "text/plain"; }
+        else { body = l; ct = png ? "image/png" : "image/jpeg"; } }
+      else if (sub.startsWith("/crop")) {
+        // 只要一小块：认群只需要标题条（约 636x120），比整屏快十倍。
+        // 坐标以这块虚拟屏自己的坐标系为准（左上角 0,0）。
+        boolean png = isPng(sub);
+        int x = qi(sub, "x", 0), y = qi(sub, "y", 0);
+        int cw = qi(sub, "w", 0), ch = qi(sub, "h", 0);
+        int scale = qi(sub, "scale", 0);          // >0 时输出宽度 = w*scale
+        int maxW = scale > 0 ? cw * scale : qi(sub, "maxw", 0);
+        byte[] l = encode(slots[idx], maxW, png, x, y, cw, ch);
+        if (l == null) { body = "no-frame-yet".getBytes("UTF-8"); ct = "text/plain"; }
+        else { body = l; ct = png ? "image/png" : "image/jpeg"; } }
+      else { body = ("/list  /<i>/info  /<i>/frame[?w=N][&fmt=png]  /<i>/crop?x=&y=&w=&h=[&fmt=png][&scale=N]"
+              + "  POST /resize  POST /launch   (i=0.." + (slots.length - 1) + ")").getBytes("UTF-8"); ct = "text/plain"; }
       OutputStream o = sock.getOutputStream();
       o.write(("HTTP/1.1 200 OK\r\nContent-Type: " + ct + "\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
       o.write(body); o.flush();

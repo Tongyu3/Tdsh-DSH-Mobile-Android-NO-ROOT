@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  用户投稿图标（uu们添加的图标）：Image_1790867088649_67.jpg
+  前景是 108dp 画布、画面占中央 72dp（任何遮罩最多只能看到 72dp），
+  四周那一圈填的是画面自己的边缘色 —— 它永远看不见，只是 JPEG 不能透明，
+  同时 <background> 也指向它，桌面视差放大时背后颜色是接得上的。
+  资源由 tools/make-user-icons.ps1 生成，不要手改。
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/icon_bg_uu06" />
+    <foreground android:drawable="@mipmap/ic_launcher_uu06_fg" />
+</adaptive-icon>

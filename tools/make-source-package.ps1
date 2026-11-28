@@ -3,7 +3,7 @@
 # 权威来源永远是这两个目录，staging 目录只是拼装现场：
 #   DshMobile\            真正的 Gradle 工程（能直接构建出 APK）
 #   tools\patch.js        窄屏补丁的源文件（构建时由 syncMobilePatch 拷进 assets）
-#   分享\                 面向使用者的说明与截图
+#   应用\                 面向使用者的说明与截图
 #
 # 用法（在仓库根目录）:
 #   pwsh -File tools\make-source-package.ps1
@@ -15,8 +15,8 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root 'DshMobile'
-$stage = Join-Path $root 'DSH-Mobile-Android-源码'
-$zip = Join-Path $root 'DSH-Mobile-Android-源码.zip'
+$stage = Join-Path $root 'GitHub\DSH-Mobile-Android-源码'
+$zip = Join-Path $root 'GitHub\DSH-Mobile-Android-源码.zip'
 
 function Copy-Tree($from, $to) {
     if (-not (Test-Path $from)) { throw "缺少来源: $from" }
@@ -118,10 +118,10 @@ Copy-Tree (Join-Path $root 'plugin\build-tgz.ps1') (Join-Path $stage 'plugin\bui
 Write-Host '  plugin\ (dsh-phone + dsh-phone-files + dsh-link + dsh-vscreen 源码 + 打包脚本)'
 
 # 使用者文档：源码包和分享包里是同一份，避免两边说法不一致。
-Copy-Tree (Join-Path $root '分享\安装与使用说明.md') (Join-Path $stage 'docs\安装与使用说明.md')
-Copy-Tree (Join-Path $root '分享\Shizuku授权教程.md') (Join-Path $stage 'docs\Shizuku授权教程.md')
-Copy-Tree (Join-Path $root '分享\插件市场说明.md') (Join-Path $stage 'docs\插件市场说明.md')
-Copy-Tree (Join-Path $root '分享\img') (Join-Path $stage 'docs\img')
+Copy-Tree (Join-Path $root '应用\安装与使用说明.md') (Join-Path $stage 'docs\安装与使用说明.md')
+Copy-Tree (Join-Path $root '应用\Shizuku授权教程.md') (Join-Path $stage 'docs\Shizuku授权教程.md')
+Copy-Tree (Join-Path $root '应用\插件市场说明.md') (Join-Path $stage 'docs\插件市场说明.md')
+Copy-Tree (Join-Path $root '应用\img') (Join-Path $stage 'docs\img')
 Write-Host '  docs\'
 
 Write-Host '── 2/3 敏感文件检查 ──'

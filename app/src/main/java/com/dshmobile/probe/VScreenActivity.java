@@ -40,7 +40,8 @@ public class VScreenActivity extends Activity {
         // 否则会拿到上一个页面留下的颜色。
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
-        LinearLayout root = Ui.page(this, "虚拟屏自动化", v -> finish());
+        LinearLayout root = Ui.scaffold(this, "虚拟屏自动化",
+                "后台开应用、截屏、按坐标点按", v -> finish());
 
         // ── 状态卡 ──
         LinearLayout cStatus = Ui.card(this, "当前状态", null);

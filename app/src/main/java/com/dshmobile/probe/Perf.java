@@ -63,7 +63,7 @@ public final class Perf {
         String mem = Env.execInContainer(c, "free -m 2>/dev/null | head -3", 8000L, null);
         if (mem != null && !mem.trim().isEmpty()) sb.append(mem.trim()).append('\n');
 
-        String text = sb.toString();
+        String text = mask(sb.toString());
         try {
             File dir = new File(DIR);
             if (!dir.exists()) dir.mkdirs();
@@ -85,6 +85,24 @@ public final class Perf {
         return top == null ? "体检完成 → " + OUT
                 : "容器里最吃 CPU 的：" + (top.length() > 90 ? top.substring(0, 90) + "…" : top)
                   + "\n明细已存 " + OUT;
+    }
+
+    /**
+     * 落盘前**脱敏**（2026-11-09 用户报告 P0-1）。
+     *
+     * <p>这份体检会贴到共享存储（/sdcard 任何应用都能读），而 ps 的输出里
+     * 历史上带着容器启动命令行 —— 里面就有 {@code DEEPSEEK_API_KEY=sk-...}。
+     * 用户把 perf.txt 发出来求助，等于把 key 连同报告一起公开。
+     * 现在 API Key / 令牌一律在**写盘前**抹掉；App 内部用的还是真值。
+     */
+    static String mask(String s) {
+        if (s == null) return "";
+        String out = s;
+        out = out.replaceAll("sk-[A-Za-z0-9_-]{6,}", "sk-****（已脱敏）");
+        out = out.replaceAll("(?i)(DEEPSEEK_API_KEY=)\\S+", "$1****");
+        out = out.replaceAll("(?i)([?&]token=)[^\\s&\"']+", "$1****");
+        out = out.replaceAll("(?i)(x-token:\\s*)\\S+", "$1****");
+        return out;
     }
 
     /** 从 App 自己的视角列出容器进程（不依赖容器里的 ps）。 */

@@ -30,8 +30,8 @@ android {
          * 这一支 0.4.2 是主线：插件生态、文件预览与下载、权限扩展、悬浮球改造。
          * versionCode 55 比 0.4.1(53) 高，能覆盖安装且保留数据。
          */
-        versionCode 64
-        versionName "0.4.9"
+        versionCode 110
+        versionName "0.4.10.3"
         /*
          * 只打 arm64-v8a。
          *
@@ -116,6 +116,26 @@ android {
      */
     buildFeatures {
         aidl true
+    }
+
+    /*
+     * 安装包轻量化：开启传统 native lib 压缩打包（useLegacyPackaging = true），
+     * 将 ~30 MB 的 arm64 sherpa-onnx/onnxruntime .so 以 DEFLATE 压缩存进 APK，
+     * 不删任何功能（本地语音/TTS 完整保留），安装包可瘦身约一半。
+     */
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += [
+                'META-INF/*.kotlin_module',
+                'META-INF/AL2.0',
+                'META-INF/LGPL2.1',
+                'DebugProbesKt.bin',
+                'kotlin/**/*.kotlin_builtins'
+            ]
+        }
     }
 
     lint {

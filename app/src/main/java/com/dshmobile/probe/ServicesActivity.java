@@ -38,22 +38,9 @@ public class ServicesActivity extends Activity {
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
 
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setBackgroundColor(Ui.BG);   // 统一成 DSH 那种深色底
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (16 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad, pad, pad, pad);
-        scroll.addView(root);
+        LinearLayout root = Ui.scaffold(this, "容器常驻服务", "让本地代理这类东西在容器里常驻自启", v -> finish());
 
-        TextView title = new TextView(this);
-        title.setText("容器常驻服务");
-        title.setTextSize(20f);
-        root.addView(title);
-
-        hint = new TextView(this);
-        hint.setTextSize(12f);
-        hint.setPadding(0, pad / 2, 0, pad / 2);
+        hint = Ui.hint(this, "");
         hint.setText("给容器里需要一直跑着的东西用（最典型的是本地代理，比如 CLIProxyAPI）：\n"
                 + "· App 启动、容器就绪后自动拉起；\n"
                 + "· 每 60 秒检查一次，挂了自动重拉（连续失败 5 次就停手，免得白烧电）；\n"
@@ -63,16 +50,13 @@ public class ServicesActivity extends Activity {
                 + "日志：容器里 /tmp/dsh-svc-<id>.log");
         root.addView(hint);
 
-        Button add = new Button(this);
-        add.setText("添加服务");
-        add.setOnClickListener(v -> showEdit(null));
-        root.addView(add);
+        root.addView(Ui.primaryButton(this, "添加服务", v -> showEdit(null)));
+        root.addView(Ui.gap(this, 12));
 
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         root.addView(list);
 
-        setContentView(scroll);
     }
 
     @Override
@@ -88,6 +72,7 @@ public class ServicesActivity extends Activity {
         if (items.isEmpty()) {
             TextView empty = new TextView(this);
             empty.setText("还没有配置服务。点上面「添加服务」加一条。");
+            empty.setTextColor(Ui.SUB);
             empty.setPadding(0, 12, 0, 12);
             list.addView(empty);
             return;
@@ -109,53 +94,52 @@ public class ServicesActivity extends Activity {
     }
 
     private View buildRow(final Services.Item it, Map<String, TextView> stateViews) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (10 * getResources().getDisplayMetrics().density);
-        box.setPadding(pad, pad, pad, pad);
+        LinearLayout box = Ui.card(this, null, null);
 
         TextView name = new TextView(this);
         name.setText(it.name + (it.enabled ? "" : "（已停用）"));
         name.setTextSize(15f);
+        name.setTextColor(Ui.TEXT);
+        name.setTypeface(name.getTypeface(), android.graphics.Typeface.BOLD);
         box.addView(name);
 
         TextView state = new TextView(this);
         state.setText("检查中…");
-        state.setTextSize(12f);
+        state.setTextSize(12.5f);
+        state.setTextColor(Ui.SUB);
+        state.setPadding(0, Ui.dp(this, 2), 0, 0);
         box.addView(state);
         stateViews.put(it.id, state);
 
         TextView cmd = new TextView(this);
         cmd.setText(it.cmd);
-        cmd.setTextSize(11f);
-        cmd.setPadding(0, 4, 0, 8);
+        cmd.setTextSize(11.5f);
+        cmd.setTextColor(Ui.TEXT);
+        cmd.setTypeface(android.graphics.Typeface.MONOSPACE);
+        cmd.setBackground(Ui.inputBg(this));
+        cmd.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+        LinearLayout.LayoutParams cmdLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cmdLp.topMargin = Ui.dp(this, 8);
+        cmd.setLayoutParams(cmdLp);
         box.addView(cmd);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout row = Ui.buttonRow(this);
 
-        Button start = new Button(this);
-        start.setText("立即启动");
-        start.setOnClickListener(v -> runAsync("启动", () -> {
+        TextView start = Ui.inlineButton(this, "立即启动", true, v -> runAsync("启动", () -> {
             Services.resetFails(it.id);
             return Services.ensure(getApplicationContext(), it);
         }));
         row.addView(start);
 
-        Button stop = new Button(this);
-        stop.setText("停止");
-        stop.setOnClickListener(v -> runAsync("停止", () ->
+        TextView stop = Ui.inlineButton(this, "停止", false, v -> runAsync("停止", () ->
                 Services.stop(getApplicationContext(), it)));
         row.addView(stop);
 
-        Button edit = new Button(this);
-        edit.setText("编辑");
-        edit.setOnClickListener(v -> showEdit(it));
+        TextView edit = Ui.inlineButton(this, "编辑", false, v -> showEdit(it));
         row.addView(edit);
 
-        Button del = new Button(this);
-        del.setText("删除");
-        del.setOnClickListener(v -> new AlertDialog.Builder(this)
+        TextView del = Ui.inlineButton(this, "删除", false, v -> new AlertDialog.Builder(this)
                 .setTitle("删除服务")
                 .setMessage("确定删除「" + it.name + "」？\n（容器里正在跑的那个也会被停掉）")
                 .setPositiveButton("删除", (d, w) -> {
@@ -218,7 +202,9 @@ public class ServicesActivity extends Activity {
         box.addView(cmd);
 
         TextView tip = new TextView(this);
-        tip.setTextSize(11f);
+        tip.setTextSize(12f);
+        tip.setTextColor(Ui.SUB);
+        tip.setPadding(0, Ui.dp(this, 8), 0, 0);
         tip.setText("命令在容器里执行（root 身份、工作目录 /root）。\n"
                 + "写完建议先关掉 App 的网络代理设置看一眼 —— 它跑起来之后，"
                 + "把 DSH 的模型地址指向 http://127.0.0.1:<端口> 就行。");

@@ -1,0 +1,13 @@
+# dsh-link 的配置层。
+#
+# id 必须与 index.js 里的 `export const name` 完全一致（都是 link），
+# 不一致的话插件会静默不生效 —— 这是最容易踩的坑。
+#
+# 可选的 config（都在这里按需打开）：
+#   host / port      对端地址（也可用 peer_pair / peer_connect 工具现场设置并持久化）
+#   cwd              对端会话的工作目录（对端机器上的绝对路径）
+#   autoApprove      是否自动批准对端的权限请求（默认 true）
+#   askTimeoutMs     单次派活的超时（默认 900000）
+- insert:
+    - id: link
+      name: dsh-link

@@ -33,26 +33,15 @@ public class BallIconActivity extends Activity {
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
 
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setBackgroundColor(Ui.BG);
-        root.setOrientation(LinearLayout.VERTICAL);
         int pad = Ui.dp(this, 16);
-        root.setPadding(pad, pad, pad, pad);
-        scroll.addView(root);
-
-        TextView title = new TextView(this);
-        title.setText("悬浮球图标");
-        title.setTextSize(20f);
-        title.setTextColor(Ui.TEXT);
-        root.addView(title);
+        LinearLayout root = Ui.scaffold(this, "悬浮球图标",
+                "点一张就换，立刻生效，不用重启 App", v -> finish());
 
         TextView tip = new TextView(this);
-        tip.setTextSize(12f);
+        tip.setTextSize(12.5f);
         tip.setTextColor(Ui.SUB);
-        tip.setPadding(0, pad / 2, 0, pad);
-        tip.setText("点一张就换，**立刻生效**（不用重启 App）。\n"
-                + "「uu 投稿的图」是群里大家发来的图，和「桌面图标」用的是同一批。\n"
+        tip.setLineSpacing(Ui.dp(this, 2), 1f);
+        tip.setText("「uu 投稿的图」是群里大家发来的图，和「桌面图标」用的是同一批。\n"
                 + "想加自己的图：把图片发给开发者即可，加进去之后这里会多一张。");
         root.addView(tip);
 
@@ -82,7 +71,6 @@ public class BallIconActivity extends Activity {
             if (++inRow % PER_ROW == 0) row = null;
         }
 
-        setContentView(scroll);
     }
 
     private View buildCell(final BallIcon.Option o, BallIcon.Option cur) {
@@ -96,8 +84,8 @@ public class BallIconActivity extends Activity {
         cell.setPadding(p, Ui.dp(this, 8), p, Ui.dp(this, 8));
 
         boolean selected = o.id.equals(cur.id);
-        cell.setBackground(Ui.round(selected ? 0xFF1E3A5F : 0x00000000,
-                selected ? Ui.ACCENT : 0x00000000, 10, this));
+        cell.setBackground(Ui.round(selected ? Ui.CARD : 0x00000000,
+                selected ? Ui.ACCENT : 0x00000000, 14, this));
 
         ImageView iv = new ImageView(this);
         /*
