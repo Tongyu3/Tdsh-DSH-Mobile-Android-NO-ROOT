@@ -45,6 +45,32 @@ android {
         }
     }
 
+    flavorDimensions "edition"
+    productFlavors {
+        tdsh {
+            dimension "edition"
+            applicationId "com.dshmobile.probe"
+            versionCode 111
+            versionName "0.4.10.4"
+            buildConfigField "boolean", "IS_SU_EDITION", "false"
+            buildConfigField "int", "DEFAULT_DSH_PORT", "3080"
+            buildConfigField "int", "DEFAULT_BRIDGE_PORT", "3099"
+            buildConfigField "String", "SHARED_DIR_NAME", '".dsh-phone"'
+            buildConfigField "String", "APP_BRAND", '"Tdsh"'
+        }
+        su {
+            dimension "edition"
+            applicationId "com.dshmobile.su"
+            versionCode 2
+            versionName "0.1.1-su"
+            buildConfigField "boolean", "IS_SU_EDITION", "true"
+            buildConfigField "int", "DEFAULT_DSH_PORT", "3088"
+            buildConfigField "int", "DEFAULT_BRIDGE_PORT", "3199"
+            buildConfigField "String", "SHARED_DIR_NAME", '".dsh-su"'
+            buildConfigField "String", "APP_BRAND", '"Tdsh—su"'
+        }
+    }
+
     signingConfigs {
         release {
             if (keystorePropsFile.exists()) {
@@ -116,6 +142,7 @@ android {
      */
     buildFeatures {
         aidl true
+        buildConfig true
     }
 
     /*

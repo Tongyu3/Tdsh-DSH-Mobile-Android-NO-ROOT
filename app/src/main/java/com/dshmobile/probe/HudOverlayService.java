@@ -53,7 +53,7 @@ public class HudOverlayService extends Service {
     private static final String PREFS = "dsh_hud";
     private static final String CH_ID = "dsh_hud";
     private static final int NOTIF_ID = 0x4855;   // "HU"
-    private static final String HUD_FILE = "/sdcard/.dsh-phone/hud.json";
+    private static final String HUD_FILE = Env.SHARED_DIR + "/hud.json";
 
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_ALWAYS_SHOW = "always_show";
@@ -179,6 +179,13 @@ public class HudOverlayService extends Service {
         }
     }
 
+    /** DSH 后端思考流推送时立即刷新原子岛（无需等待 1 秒轮询）。 */
+    public static void notifyThinkingUpdated() {
+        HudOverlayService inst = sInstance;
+        if (inst == null || !sRunning || inst.handler == null) return;
+        inst.handler.post(() -> inst.render(inst.resolveState()));
+    }
+
     public static void restore(Context c) {
         if (BallWindow.enabled(c)) {
             if (isEnabled(c)) stop(c);
@@ -209,7 +216,7 @@ public class HudOverlayService extends Service {
         Ui.applySystemBars(this);
         sInstance = this;
         sRunning = true;
-        thinkHeightPx = dp(132);
+        thinkHeightPx = dp(76);
         createChannel();
         startForeground(NOTIF_ID, buildNotification("原子岛运行中"));
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
@@ -244,7 +251,7 @@ public class HudOverlayService extends Service {
 
     public static String start(Context c) {
         if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(c)) {
-            return "没有「显示在其他应用上层」权限：设置 → 应用 → Tdsh → 悬浮窗";
+            return "没有「显示在其他应用上层」权限：设置 → 应用 → " + BuildConfig.APP_BRAND + " → 悬浮窗";
         }
         try { BallWindow.hide(c); } catch (Throwable ignore) { }
         SharedPreferences sp = c.getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -261,7 +268,7 @@ public class HudOverlayService extends Service {
         } catch (Exception e) {
             sp.edit().putBoolean(KEY_ENABLED, previous).apply();
             Log.e(TAG, "启动原子岛失败", e);
-            return "无法启动原子岛，请打开 Tdsh 后重试";
+            return "无法启动原子岛，请打开 " + BuildConfig.APP_BRAND + " 后重试";
         }
         return null;
     }
@@ -370,33 +377,33 @@ public class HudOverlayService extends Service {
             root.addView(compactRow, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            /* ── 2) 展开大卡片（实时思考过程 + 边缘拖拽缩小） ── */
+            /* ── 2) 展开卡片（紧凑灵动岛比例：实时思考过程 + 边缘拖拽缩小） ── */
             expandedBox = new LinearLayout(this);
             expandedBox.setOrientation(LinearLayout.VERTICAL);
-            expandedBox.setPadding(dp(14), dp(12), dp(14), dp(6));
+            expandedBox.setPadding(dp(10), dp(8), dp(10), dp(4));
             expandedBox.setVisibility(View.GONE);
 
-            // 头部行：圆点 + 图标 + 阶段标题 + 计时 + 返回 Tdsh 按钮 + 收起
+            // 头部行：圆点 + 图标 + 阶段标题 + 计时 + 打开按钮 + 收起
             LinearLayout expHead = new LinearLayout(this);
             expHead.setOrientation(LinearLayout.HORIZONTAL);
             expHead.setGravity(Gravity.CENTER_VERTICAL);
 
             expDot = new View(this);
-            LinearLayout.LayoutParams edlp = new LinearLayout.LayoutParams(dp(8), dp(8));
-            edlp.rightMargin = dp(7);
+            LinearLayout.LayoutParams edlp = new LinearLayout.LayoutParams(dp(7), dp(7));
+            edlp.rightMargin = dp(6);
             expHead.addView(expDot, edlp);
 
             expIcon = new TextView(this);
-            expIcon.setTextSize(14f);
+            expIcon.setTextSize(12.5f);
             expIcon.setText("🧠");
             LinearLayout.LayoutParams eilp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            eilp.rightMargin = dp(6);
+            eilp.rightMargin = dp(5);
             expHead.addView(expIcon, eilp);
 
             expTitle = new TextView(this);
             expTitle.setTextColor(Color.WHITE);
-            expTitle.setTextSize(13.5f);
+            expTitle.setTextSize(12f);
             expTitle.setTypeface(Typeface.DEFAULT_BOLD);
             expTitle.setSingleLine(true);
             expTitle.setEllipsize(TextUtils.TruncateAt.END);
@@ -405,9 +412,9 @@ public class HudOverlayService extends Service {
 
             expTimer = new TextView(this);
             expTimer.setTextColor(0xFF93C5FD);
-            expTimer.setTextSize(11f);
+            expTimer.setTextSize(10f);
             expTimer.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            expTimer.setPadding(dp(7), dp(2), dp(7), dp(2));
+            expTimer.setPadding(dp(5), dp(1), dp(5), dp(1));
             GradientDrawable etbg = new GradientDrawable();
             etbg.setCornerRadius(dp(999));
             etbg.setColor(0x2860A5FA);
@@ -415,15 +422,15 @@ public class HudOverlayService extends Service {
             expTimer.setVisibility(View.GONE);
             LinearLayout.LayoutParams etlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            etlp.rightMargin = dp(6);
+            etlp.rightMargin = dp(5);
             expHead.addView(expTimer, etlp);
 
             TextView btnOpen = new TextView(this);
-            btnOpen.setText("返回 Tdsh");
-            btnOpen.setTextSize(11f);
+            btnOpen.setText("打开");
+            btnOpen.setTextSize(10.5f);
             btnOpen.setTextColor(0xFFFFFFFF);
             btnOpen.setTypeface(Typeface.DEFAULT_BOLD);
-            btnOpen.setPadding(dp(9), dp(4), dp(9), dp(4));
+            btnOpen.setPadding(dp(8), dp(3), dp(8), dp(3));
             GradientDrawable obg = new GradientDrawable();
             obg.setCornerRadius(dp(999));
             obg.setColor(0xFF3B82F6);
@@ -433,63 +440,34 @@ public class HudOverlayService extends Service {
 
             TextView btnMin = new TextView(this);
             btnMin.setText("▴");
-            btnMin.setTextSize(14f);
+            btnMin.setTextSize(13f);
             btnMin.setTextColor(0xCCFFFFFF);
-            btnMin.setPadding(dp(10), dp(2), dp(2), dp(2));
+            btnMin.setPadding(dp(8), dp(1), dp(2), dp(1));
             btnMin.setOnClickListener(v -> setExpanded(false));
             expHead.addView(btnMin);
 
             expandedBox.addView(expHead, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            // 细分隔线
-            View sep = new View(this);
-            sep.setBackgroundColor(0x20FFFFFF);
-            LinearLayout.LayoutParams seplp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
-            seplp.topMargin = dp(9);
-            seplp.bottomMargin = dp(8);
-            expandedBox.addView(sep, seplp);
-
-            // 思考过程小标头
-            LinearLayout subHead = new LinearLayout(this);
-            subHead.setOrientation(LinearLayout.HORIZONTAL);
-            subHead.setGravity(Gravity.CENTER_VERTICAL);
-            TextView subLbl = new TextView(this);
-            subLbl.setText("实时思考过程 / 执行动态");
-            subLbl.setTextSize(11f);
-            subLbl.setTextColor(0xFF94A3B8);
-            subHead.addView(subLbl, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
+            // 隐藏保留 expSourceTag 引用（紧凑展开不再单独占一行）
             expSourceTag = new TextView(this);
-            expSourceTag.setText("实时流");
-            expSourceTag.setTextSize(10f);
-            expSourceTag.setTextColor(0xFF7DD3FC);
-            expSourceTag.setPadding(dp(6), dp(1), dp(6), dp(1));
-            GradientDrawable sbg = new GradientDrawable();
-            sbg.setCornerRadius(dp(999));
-            sbg.setColor(0x1E38BDF8);
-            expSourceTag.setBackground(sbg);
-            subHead.addView(expSourceTag);
-            expandedBox.addView(subHead, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            expSourceTag.setVisibility(View.GONE);
 
-            // 思考内容滚动框（支持拖拉边缘实时改变高度）
+            // 思考内容滚动框（紧凑默认高度 76dp，支持拖拉底部边缘缩放）
             thinkScroll = new ScrollView(this);
             thinkScroll.setVerticalScrollBarEnabled(true);
             GradientDrawable tsbg = new GradientDrawable();
-            tsbg.setCornerRadius(dp(14));
+            tsbg.setCornerRadius(dp(11));
             tsbg.setColor(0x9907090F);
             tsbg.setStroke(Math.max(1, dp(1)), 0x1AFFFFFF);
             thinkScroll.setBackground(tsbg);
-            thinkScroll.setPadding(dp(11), dp(8), dp(11), dp(8));
+            thinkScroll.setPadding(dp(9), dp(6), dp(9), dp(6));
 
             thinkText = new TextView(this);
             thinkText.setTextColor(0xFFE5E7EB);
-            thinkText.setTextSize(12f);
-            thinkText.setLineSpacing(dp(3), 1.05f);
-            thinkText.setText("等待任务动态…\n提示：上拉底部边缘可缩小收起，连点两下返回 Tdsh。");
+            thinkText.setTextSize(11.2f);
+            thinkText.setLineSpacing(dp(2), 1.04f);
+            thinkText.setText("等待任务动态…");
             thinkScroll.addView(thinkText, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             LinearLayout.LayoutParams tslp = new LinearLayout.LayoutParams(
@@ -497,25 +475,18 @@ public class HudOverlayService extends Service {
             tslp.topMargin = dp(6);
             expandedBox.addView(thinkScroll, tslp);
 
-            // 底部边缘拖拽缩放手把（上拉缩小并收起，下拉加大阅读区）
+            // 底部极简拖拽手把（上拉收起，下拉微调高度）
             LinearLayout handleWrap = new LinearLayout(this);
             handleWrap.setOrientation(LinearLayout.VERTICAL);
             handleWrap.setGravity(Gravity.CENTER);
-            handleWrap.setPadding(0, dp(8), 0, dp(5));
+            handleWrap.setPadding(0, dp(5), 0, dp(3));
 
             View bar = new View(this);
             GradientDrawable bbg = new GradientDrawable();
             bbg.setCornerRadius(dp(999));
             bbg.setColor(0x66FFFFFF);
             bar.setBackground(bbg);
-            handleWrap.addView(bar, new LinearLayout.LayoutParams(dp(42), dp(4)));
-
-            TextView hint = new TextView(this);
-            hint.setText("拖拉边缘缩放 / 上拉收起 · 双击返回 Tdsh");
-            hint.setTextSize(9.5f);
-            hint.setTextColor(0x70CBD5E1);
-            hint.setPadding(0, dp(4), 0, 0);
-            handleWrap.addView(hint);
+            handleWrap.addView(bar, new LinearLayout.LayoutParams(dp(32), dp(3)));
 
             dragHandleWrap = handleWrap;
             expandedBox.addView(handleWrap, new LinearLayout.LayoutParams(
@@ -568,16 +539,21 @@ public class HudOverlayService extends Service {
                         openTdsh();
                         return true;
                     }
+
+                    @Override
+                    public void onLongPress(MotionEvent e) {
+                        // 长按原子岛胶囊 → 直接进入语音收音、文本分析并命令 DSH
+                        VoiceCommandOverlay.startFromTrigger(HudOverlayService.this, "原子岛");
+                    }
                 });
         target.setOnTouchListener((v, ev) -> {
-            if (!tapToOpen(HudOverlayService.this)) return false;
             gd.onTouchEvent(ev);
             return true;
         });
     }
 
     private void attachExpandedGestures(View header, View box, View handle) {
-        // 头部支持双击回 Tdsh / 单击收起
+        // 头部支持双击回 Tdsh / 单击收起 / 长按语音收音
         final GestureDetector headGd = new GestureDetector(this,
                 new GestureDetector.SimpleOnGestureListener() {
                     @Override
@@ -590,6 +566,11 @@ public class HudOverlayService extends Service {
                     public boolean onDoubleTap(MotionEvent e) {
                         openTdsh();
                         return true;
+                    }
+
+                    @Override
+                    public void onLongPress(MotionEvent e) {
+                        VoiceCommandOverlay.startFromTrigger(HudOverlayService.this, "原子岛");
                     }
                 });
         header.setOnTouchListener((v, ev) -> {
@@ -615,9 +596,9 @@ public class HudOverlayService extends Service {
         handle.setOnTouchListener(new View.OnTouchListener() {
             float downY;
             int startH;
-            final int minCollapseH = dp(64);
-            final int maxH = dp(260);
-            final int defaultH = dp(132);
+            final int minCollapseH = dp(42);
+            final int maxH = dp(164);
+            final int defaultH = dp(76);
 
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
@@ -654,7 +635,7 @@ public class HudOverlayService extends Service {
                             thinkHeightPx = defaultH;
                             setExpanded(false);
                         } else {
-                            thinkHeightPx = Math.max(dp(84), Math.min(maxH, curH));
+                            thinkHeightPx = Math.max(dp(52), Math.min(maxH, curH));
                             ViewGroup.LayoutParams lp = thinkScroll.getLayoutParams();
                             lp.height = thinkHeightPx;
                             thinkScroll.setLayoutParams(lp);
@@ -718,7 +699,7 @@ public class HudOverlayService extends Service {
         if (expanded == exp) return;
         expanded = exp;
         int screenW = getResources().getDisplayMetrics().widthPixels;
-        int expW = Math.min(dp(360), Math.round(screenW * 0.90f));
+        int expW = Math.min(dp(268), Math.round(screenW * 0.72f));
         compactRow.setVisibility(exp ? View.GONE : View.VISIBLE);
         expandedBox.setVisibility(exp ? View.VISIBLE : View.GONE);
         islandRoot.setBackground(islandBg(exp));
@@ -806,8 +787,71 @@ public class HudOverlayService extends Service {
         String recentLogs = DshService.getRecentLinesForHud();
         int elapsed = DshService.getStageElapsedSec();
 
-        // 在 Tdsh 界面内且未常驻且未手动展开时，自动让开顶栏
+        // 在主界面内且未常驻且未手动展开时，自动让开顶栏
         if (!always && !expanded && Foreground.ours()) return null;
+
+        if (Env.IS_SU) {
+            boolean freshStream = DshService.hasFreshThinkingStream();
+            boolean streamActive = DshService.isThinkingStreamActive();
+            String phase = DshService.getThinkingPhase();
+            String tool = DshService.getThinkingTool();
+
+            // Tdsh—su 仅以 DSH 思考/执行状态决定胶囊显示，绝不展示容器启动状态或容器日志
+            if (!freshStream && thinking.isEmpty() && stage == BallStage.IDLE && !expanded) {
+                if (!always) return null;
+            }
+            if (!freshStream && thinking.isEmpty() && stage == BallStage.BOOT && !expanded) {
+                if (!always) return null;
+            }
+
+            IslandState st = new IslandState();
+            st.timerText = (streamActive || stage == BallStage.THINKING || stage == BallStage.WORKING)
+                    ? fmtTimer(elapsed) : "";
+            st.textColor = 0xFFF3F4F6;
+
+            if (freshStream) {
+                st.title = DshService.labelForThinkPhase(phase, tool);
+                switch (phase) {
+                    case "working":
+                        st.kind = "working"; st.icon = "⚡"; st.dotColor = 0xFF4ADE80; st.sourceTag = "工具调用"; break;
+                    case "answering":
+                        st.kind = "thinking"; st.icon = "💬"; st.dotColor = 0xFF38BDF8; st.sourceTag = "模型回复"; break;
+                    case "done":
+                        st.kind = "done"; st.icon = "✨"; st.dotColor = 0xFF38BDF8; st.sourceTag = "思考完成"; break;
+                    case "error":
+                        st.kind = "error"; st.icon = "⚠"; st.dotColor = 0xFFF87171; st.textColor = 0xFFFECACA; st.sourceTag = "模型异常"; break;
+                    default:
+                        st.kind = "thinking"; st.icon = "🧠"; st.dotColor = 0xFF60A5FA; st.sourceTag = "DSH 思考流"; break;
+                }
+                String rawFocus = "answering".equals(phase) ? DshService.getThinkingReply() : DshService.getThinkingText();
+                if (rawFocus == null || rawFocus.isEmpty()) rawFocus = thinking;
+                String oneLine = firstSnippet(rawFocus);
+                st.compactLine = oneLine.isEmpty() ? st.title : (st.title + " · " + oneLine);
+                st.detail = !thinking.isEmpty() ? thinking : ("💭 " + st.title);
+            } else if (!thinking.isEmpty() && stage != BallStage.IDLE) {
+                st.kind = stage == BallStage.WORKING ? "working" : (stage == BallStage.DONE ? "done" : "thinking");
+                st.icon = stage == BallStage.WORKING ? "⚡" : (stage == BallStage.DONE ? "✨" : "🧠");
+                st.dotColor = stage == BallStage.WORKING ? 0xFF4ADE80 : (stage == BallStage.DONE ? 0xFF38BDF8 : 0xFF60A5FA);
+                st.title = (stageText == null || stageText.isEmpty() || stageText.contains("运行环境"))
+                        ? "深度思考中…" : stageText;
+                String oneLine = firstSnippet(thinking);
+                st.compactLine = oneLine.isEmpty() ? st.title : (st.title + " · " + oneLine);
+                st.detail = thinking;
+                st.sourceTag = "DSH 思考流";
+            } else {
+                boolean alive = DshService.isAlive() || (DshService.getUrl() != null && !DshService.getUrl().isEmpty());
+                st.kind = alive ? "idle" : "stopped";
+                st.icon = alive ? "💭" : "⏸";
+                st.dotColor = alive ? 0xFF94A3B8 : 0xFF6B7280;
+                st.title = alive ? (BuildConfig.APP_BRAND + " · 等待思考") : "DSH 未运行";
+                st.compactLine = st.title;
+                st.detail = (alive ? "等待 DSH 开始思考…" : "DSH 服务尚未启动。")
+                        + "\n发送消息后将实时同步思考过程与工具调用。"
+                        + "\n长按语音/输入 · 上拉收起 · 双击打开";
+                st.sourceTag = "待命中";
+            }
+            return st;
+        }
 
         if (stage == BallStage.IDLE && !expanded) {
             if (!always) return null;
@@ -868,10 +912,11 @@ public class HudOverlayService extends Service {
 
     private static String firstSnippet(String s) {
         if (s == null || s.isEmpty()) return "";
-        String t = s.replace("💭", "").replace("⚡", "").replace("💬", "")
+        String t = s.replace("💭 思考过程", "").replace("💬 回复流", "")
+                .replace("💭", "").replace("⚡", "").replace("💬", "")
                 .replace('\n', ' ').replaceAll("\\s+", " ").trim();
-        if (t.length() <= 14) return t;
-        return t.substring(t.length() - 14);
+        if (t.length() <= 16) return t;
+        return t.substring(t.length() - 16);
     }
 
     private IslandState readHudFile() {
@@ -991,7 +1036,7 @@ public class HudOverlayService extends Service {
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null && nm.getNotificationChannel(CH_ID) == null) {
                 NotificationChannel ch = new NotificationChannel(
-                        CH_ID, "Tdsh 原子岛", NotificationManager.IMPORTANCE_MIN);
+                        CH_ID, BuildConfig.APP_BRAND + " 原子岛", NotificationManager.IMPORTANCE_MIN);
                 ch.setShowBadge(false);
                 nm.createNotificationChannel(ch);
             }
@@ -1005,7 +1050,7 @@ public class HudOverlayService extends Service {
         Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
                 ? new Notification.Builder(this, CH_ID)
                 : new Notification.Builder(this);
-        return b.setContentTitle("Tdsh 原子岛")
+        return b.setContentTitle(BuildConfig.APP_BRAND + " 原子岛")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setOngoing(true)

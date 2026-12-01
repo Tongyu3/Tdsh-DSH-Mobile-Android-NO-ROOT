@@ -82,7 +82,7 @@ public final class ContainerRepair {
         final Summary s = new Summary();
         final Context app = c.getApplicationContext();
         try { //noinspection ResultOfMethodCallIgnored
-            new File("/sdcard/.dsh-phone/repair-last.txt").delete(); } catch (Throwable ignore) { }
+            new File(Env.SHARED_DIR + "/repair-last.txt").delete(); } catch (Throwable ignore) { }
         say(log, "==== 容器体检与修复 ====");
         say(log, deep ? "模式：深度修复（可以动内核树）" : "模式：快速修复（不联网、不动内核）");
 
@@ -428,7 +428,7 @@ public final class ContainerRepair {
     private static void say(Log log, String s) {
         android.util.Log.i("DSH_REPAIR", s);
         try {
-            File f = new File("/sdcard/.dsh-phone/repair-last.txt");
+            File f = new File(Env.SHARED_DIR + "/repair-last.txt");
             File d = f.getParentFile();
             if (d != null && !d.exists()) //noinspection ResultOfMethodCallIgnored
                 d.mkdirs();

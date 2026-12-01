@@ -55,7 +55,7 @@ final class HistoryArchive {
 
     /** 自动备份（文件夹形式，SessionBackup 写的）所在目录。 */
     static File autoDir() {
-        return new File("/sdcard/.dsh-phone/backup");
+        return new File(Env.SHARED_DIR + "/backup");
     }
 
     static File dotDsh(Context c) {

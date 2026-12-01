@@ -79,7 +79,43 @@ public final class NodeMigrate {
     // ── 兼容链接 ─────────────────────────────────────────────
 
     /**
-     * 老用户（只有旧 Node 目录）→ 补 opt/新目录名 -> 旧目录名。幂等、毫秒级、纯 Java。
+     * 在 {@code opt/} 下寻找任意旧版 Node 真实目录（覆盖 v22 / v23 等所有旧版，不限于写死的 OLD_DIR）。
+     * 若存在多个旧目录，按字典序取最新版本（例如 node-v23.* 优先于 node-v22.*）。
+     */
+    static File findLegacyNodeDir(File opt) {
+        if (opt == null || !opt.isDirectory()) return null;
+        File[] kids = opt.listFiles();
+        if (kids == null) return null;
+        File best = null;
+        for (File f : kids) {
+            String n = f.getName();
+            if (n.equals(NEW_DIR) || n.equals(STAGING) || n.endsWith(".old")) continue;
+            if (!n.startsWith("node-v")) continue;
+            if (isLink(f) || !f.isDirectory()) continue;
+            if (!new File(f, "bin/node").isFile()) continue;
+            if (best == null || n.compareTo(best.getName()) > 0) best = f;
+        }
+        return best;
+    }
+
+    /** 解析兼容链接实际指向的旧 Node 目录名（兼容 v22 / v23 等任意旧目录）。 */
+    static String resolveLegacyName(File opt) {
+        File nu = new File(opt, NEW_DIR);
+        if (isLink(nu)) {
+            try {
+                String target = Os.readlink(nu.getAbsolutePath());
+                if (target != null && !target.isEmpty()) {
+                    File tf = target.startsWith("/") ? new File(target) : new File(opt, target);
+                    if (new File(tf, "bin/node").isFile()) return tf.getName();
+                }
+            } catch (Throwable ignore) { }
+        }
+        File legacy = findLegacyNodeDir(opt);
+        return legacy != null ? legacy.getName() : OLD_DIR;
+    }
+
+    /**
+     * 老用户（只有旧 Node 目录，如 v22 / v23）→ 补 opt/新目录名 -> 旧目录名。幂等、毫秒级、纯 Java。
      * 由 {@link Env#base} 调用，所以每次取容器根目录都会顺手保证它在。
      */
     public static void ensureCompat(File base) {
@@ -88,10 +124,10 @@ public final class NodeMigrate {
             File opt = optDir(base);
             File nu = new File(opt, NEW_DIR);
             if (lexists(nu)) return;
-            File old = new File(opt, OLD_DIR);
-            if (!new File(old, "bin/node").isFile()) return;
-            Os.symlink(OLD_DIR, nu.getAbsolutePath());
-            Log.i(TAG, "已补兼容链接 " + NEW_DIR + " -> " + OLD_DIR);
+            File old = findLegacyNodeDir(opt);
+            if (old == null) return;
+            Os.symlink(old.getName(), nu.getAbsolutePath());
+            Log.i(TAG, "已补兼容链接 " + NEW_DIR + " -> " + old.getName());
         } catch (Throwable t) {
             Log.w(TAG, "补兼容链接失败", t);
         }
@@ -317,10 +353,11 @@ public final class NodeMigrate {
         return null;
     }
 
-    private static void restoreLink(File opt) {
+    private static void restoreLink(File opt, String legacyName) {
         try {
             File nu = new File(opt, NEW_DIR);
-            if (!lexists(nu)) Os.symlink(OLD_DIR, nu.getAbsolutePath());
+            String tgt = (legacyName != null && !legacyName.isEmpty()) ? legacyName : OLD_DIR;
+            if (!lexists(nu)) Os.symlink(tgt, nu.getAbsolutePath());
         } catch (Throwable t) {
             Log.w(TAG, "恢复兼容链接失败", t);
         }
@@ -336,11 +373,13 @@ public final class NodeMigrate {
     static String migrate(Context c, KernelUpgrade.Progress cb) {
         File base = Env.base(c);
         File opt = optDir(base);
-        File old = new File(opt, OLD_DIR);
+        String legacyName = resolveLegacyName(opt);
+        File old = new File(opt, legacyName);
         File nu = new File(opt, NEW_DIR);
         File stage = new File(opt, STAGING);
         if (!isCompat(base)) return null;
-        if (!new File(old, "bin/node").isFile()) return "旧 Node 不存在，无法迁移";
+        if (!new File(old, "bin/node").isFile()) return "旧 Node（" + legacyName + "）不存在，无法迁移";
+        say(cb, "检测到旧 Node 目录：" + legacyName + " → 准备迁移到 " + NEW_DIR);
         File archive = downloadArchive(c, base, cb);
         if (archive == null) return "Node 下载失败（所有源都不行）";
         deleteTree(stage);
@@ -376,7 +415,7 @@ public final class NodeMigrate {
         try {
             deleteTree(nu);   // 只删兼容链接本身
             if (!ns.renameTo(nu)) {
-                restoreLink(opt);
+                restoreLink(opt, legacyName);
                 deleteTree(stage);
                 return "新 Node 换位失败（rename）";
             }
@@ -388,19 +427,19 @@ public final class NodeMigrate {
             if (v == null || !v.contains("EXIT=0")) {
                 say(cb, "新环境下 dsh 起不来，回滚到旧 Node");
                 deleteTree(nu);
-                restoreLink(opt);
+                restoreLink(opt, legacyName);
                 return "新环境下 dsh 起不来：" + tail(v, 300);
             }
         } catch (Throwable t) {
             Log.w(TAG, "切换异常", t);
             try { deleteTree(nu); } catch (Throwable ignore) { }
-            restoreLink(opt);
+            restoreLink(opt, legacyName);
             return "切换异常：" + t;
         } finally {
             sMigrating = false;
         }
         sSwappedThisProcess = true;
-        say(cb, "Node 已迁移到 " + NodeInfo.NODE_VERSION + "（旧目录暂留，dsh 起来后再清）");
+        say(cb, "Node 已从 " + legacyName + " 迁移到 " + NodeInfo.NODE_VERSION + "（旧目录暂留，dsh 起来后再清）");
         return null;
     }
 
@@ -439,10 +478,17 @@ public final class NodeMigrate {
                 File opt = optDir(base);
                 if (isCompat(base) || sMigrating || sRunning.get()) return;
                 if (!new File(opt, NEW_DIR + "/bin/node").isFile()) return;
-                File old = new File(opt, OLD_DIR);
-                if (lexists(old) && !isLink(old)) {
-                    Log.i(TAG, "清理旧 Node 目录");
-                    deleteTree(old);
+                // 清理所有残留旧版 Node 目录（v22 / v23 / .old 等）
+                File[] kids = opt.listFiles();
+                if (kids != null) {
+                    for (File f : kids) {
+                        String n = f.getName();
+                        if (n.equals(NEW_DIR)) continue;
+                        if (n.startsWith("node-v") && !isLink(f)) {
+                            Log.i(TAG, "清理旧 Node 目录：" + n);
+                            deleteTree(f);
+                        }
+                    }
                 }
                 deleteTree(new File(opt, OLD_KEEP));
                 deleteTree(new File(opt, STAGING));

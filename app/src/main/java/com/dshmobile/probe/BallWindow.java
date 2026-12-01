@@ -387,7 +387,7 @@ public final class BallWindow {
     static void trace(String line) {
         synchronized (TRACE_LOCK) {
             try {
-                java.io.File dir = new java.io.File("/sdcard/.dsh-phone");
+                java.io.File dir = new java.io.File(Env.SHARED_DIR);
                 if (!dir.exists()) dir.mkdirs();
                 java.io.File f = new java.io.File(dir, "ball-stage.log");
                 if (f.length() > 64 * 1024) f.delete();
@@ -441,13 +441,7 @@ public final class BallWindow {
             if (mode != MODE_BUBBLE) return;
             final TextView tv = bubbleText;
             if (tv == null) return;
-            final String s = statusLine();
-            // setText 必须在主线程（调用方 ballLoop 是后台线程）
-            tv.post(() -> {
-                try {
-                    if (bubbleText != null) bubbleText.setText(s);
-                } catch (Throwable ignore) { }
-            });
+            tv.post(this::refreshBubbleAndResizeOnUi);
         } catch (Throwable t) {
             android.util.Log.w("DSH_BALL", "刷新气泡文案失败", t);
         }
@@ -458,6 +452,42 @@ public final class BallWindow {
         BallWindow b = sInstance;
         if (b == null) return;
         b.refreshBubbleText();
+    }
+
+    /**
+     * Tdsh—su：DSH 后端思考流推送时毫秒级同步悬浮球阶段、表情与气泡思考文案。
+     */
+    static void onThinkingStreamPush(int stage, String label) {
+        long now = System.currentTimeMillis();
+        boolean changed = stage != stageNow;
+        stageNow = stage;
+        stageTextNow = (label != null && !label.isEmpty()) ? label : BallStage.text(stage, null);
+        stageAt = now;
+        if (changed) stageChangedAt = now;
+        BallWindow b = sInstance;
+        if (b == null) return;
+        b.ui.post(() -> {
+            try {
+                if (changed) {
+                    b.swapFaceForStage(stage);
+                    b.autoPopOnUi();
+                } else if (b.mode == MODE_BUBBLE) {
+                    b.refreshBubbleAndResizeOnUi();
+                }
+            } catch (Throwable ignore) { }
+        });
+    }
+
+    private void refreshBubbleAndResizeOnUi() {
+        if (mode != MODE_BUBBLE || bubbleText == null || bubbleView == null) return;
+        String s = statusLine();
+        CharSequence prev = bubbleText.getText();
+        if (prev != null && s.equals(prev.toString())) return;
+        bubbleText.setText(s);
+        // 思考文本长度变化时重新测量气泡窗口高度与宽度，避免被旧尺寸裁切
+        int keep = mode;
+        mode = -1;
+        applyMode(keep, false);
     }
 
     // ─────────────────── 阶段变化时自动弹气泡 ───────────────────
@@ -681,7 +711,7 @@ public final class BallWindow {
              */
             Log.w(TAG, "没有悬浮窗权限，悬浮球不显示");
             try {
-                java.io.File dir = new java.io.File("/sdcard/.dsh-phone");
+                java.io.File dir = new java.io.File(Env.SHARED_DIR);
                 if (!dir.exists()) dir.mkdirs();
                 java.io.FileOutputStream fo = new java.io.FileOutputStream(
                         new java.io.File(dir, "ball-icon.log"), true);
@@ -1224,6 +1254,13 @@ public final class BallWindow {
                 openMain();
                 return true;
             }
+
+            @Override
+            public void onLongPress(MotionEvent e) {
+                // 长按悬浮球 → 直接进入语音收音、文本分析并命令 DSH
+                if (tapMovedAway(e)) return;
+                VoiceCommandOverlay.startFromTrigger(app, "悬浮球");
+            }
         });
         ball.setOnTouchListener(new View.OnTouchListener() {
             float downX, downY;
@@ -1528,7 +1565,9 @@ public final class BallWindow {
         bubbleText.setTextSize(11f * bubbleK());
         bubbleText.setTypeface(bubbleText.getTypeface(), android.graphics.Typeface.BOLD);
         bubbleText.setLineSpacing(bdp(2), 1f);
-        bubbleText.setText("正在读取状态…");
+        bubbleText.setMaxLines(4);
+        bubbleText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        bubbleText.setText(Env.IS_SU ? "💭 等待 DSH 思考…" : "正在读取状态…");
         box.addView(bubbleText);
 
         // 点气泡本身 = 收起（用户："再点一次就会隐藏气泡"）
@@ -1537,23 +1576,21 @@ public final class BallWindow {
     }
 
     /**
-     * 气泡**只显示当前进行到哪一步**。
-     *
-     * <h3>为什么砍掉了原来那几行</h3>
-     * 原来这里是四段拼起来：阶段行 + `▸ 最近一行输出` + `DSH：运行中` + 一行操作教程。
-     * 用户的要求是「只显示目前进行到的步骤，实时显示」，并且「操作教程放进设置里面」。
-     * 所以：
-     * <ul>
-     *   <li>明细行（▸ …）—— 删：它是给排查用的，不是"进行到哪一步"；</li>
-     *   <li>运行状态行 —— 删：球在不在、DSH 开没开，用户自己看得见；</li>
-     *   <li>操作教程行 —— 删：搬进「悬浮球设置」页（见 BallSettingsActivity）。</li>
-     * </ul>
-     *
-     * <p>阶段文案本身仍然由 {@link BallStage#detect} 从三类可观测信号算出来
-     * （stdout 最近一行 / 容器 CPU 活跃度 / 服务状态）—— 模型的内部推理不在 App
-     * 能拿到的地方，拿不到的东西不假装有。
+     * 气泡显示内容：
+     * Tdsh—su 优先展示 DSH 真实的思考过程 / 工具调用 / 回复进展，绝不拿容器启动/端口状态充当任务进度。
      */
     private String statusLine() {
+        if (Env.IS_SU) {
+            String thinkBubble = DshService.formatThinkingForBubble();
+            if (thinkBubble != null && !thinkBubble.isEmpty()) return thinkBubble;
+            String stageText = currentStageText();
+            if (stageText != null && !stageText.isEmpty()
+                    && !"空闲".equals(stageText) && !stageText.contains("运行环境")) {
+                return "💭 " + stageText;
+            }
+            boolean alive = DshService.isAlive() || (DshService.getUrl() != null && !DshService.getUrl().isEmpty());
+            return alive ? "💭 等待 DSH 思考…" : "⏸ DSH 未运行";
+        }
         String stageText = currentStageText();
         if (stageText != null && !stageText.isEmpty()) return stageText;
 
@@ -1625,7 +1662,33 @@ public final class BallWindow {
             ws.setMediaPlaybackRequiresUserGesture(false);
             web.setBackgroundColor(0xFF0F0F11);
             web.setWebViewClient(new WebViewClient());
-            web.setWebChromeClient(new WebChromeClient());
+            web.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public void onPermissionRequest(android.webkit.PermissionRequest request) {
+                    if (request == null) return;
+                    try {
+                        android.net.Uri origin = request.getOrigin();
+                        String host = origin == null ? "" : origin.getHost();
+                        boolean local = "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host);
+                        if (!local) {
+                            request.deny();
+                            return;
+                        }
+                        boolean granted = Build.VERSION.SDK_INT < 23
+                                || app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                        if (granted) {
+                            for (String r : request.getResources()) {
+                                if (android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
+                                    request.grant(new String[]{r});
+                                    return;
+                                }
+                            }
+                        }
+                        request.deny();
+                    } catch (Throwable ignore) { }
+                }
+            });
             fullBox.addView(web, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         } catch (Throwable t) {

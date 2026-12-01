@@ -33,7 +33,7 @@ import java.util.Set;
 public final class PhoneBridge {
 
     private static final String TAG = "DSH_PHONE";
-    public static final int PORT = 3099;
+    public static final int PORT = BuildConfig.DEFAULT_BRIDGE_PORT;
     public static final String PREFS = "dsh_phone";
     private static final String KEY_ALLOWED = "allowed_packages";
     private static final String KEY_TOKEN = "token";
@@ -146,11 +146,26 @@ public final class PhoneBridge {
         File d = new File(c.getFilesDir(), "phone");
         //noinspection ResultOfMethodCallIgnored
         d.mkdirs();
+        String tok = token(c);
         File f = new File(d, "token");
         try (FileOutputStream os = new FileOutputStream(f)) {
-            os.write(token(c).getBytes("UTF-8"));
+            os.write(tok.getBytes("UTF-8"));
         } catch (Throwable t) {
             Log.e(TAG, "写 token 失败", t);
+        }
+        // Tdsh—su 裸机模式无 proot bind mount：同步镜像一份到私有 rootfs/run/dsh-phone/token
+        if (Env.IS_SU) {
+            try {
+                File suRun = new File(Env.base(c), "rootfs/run/dsh-phone");
+                //noinspection ResultOfMethodCallIgnored
+                suRun.mkdirs();
+                File suTok = new File(suRun, "token");
+                try (FileOutputStream os = new FileOutputStream(suTok)) {
+                    os.write(tok.getBytes("UTF-8"));
+                }
+                //noinspection ResultOfMethodCallIgnored
+                suTok.setReadable(true, true);
+            } catch (Throwable ignore) { }
         }
         return d.getAbsolutePath();
     }
@@ -205,36 +220,58 @@ public final class PhoneBridge {
     }
 
     private static void handle(Context ctx, Socket s) throws Exception {
-        BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
-        String requestLine = in.readLine();
+        java.io.BufferedInputStream bis = new java.io.BufferedInputStream(s.getInputStream());
+        String requestLine = readAsciiLine(bis);
         if (requestLine == null) return;
         String[] parts = requestLine.split(" ");
         if (parts.length < 2) return;
+        String method = parts[0];
         String path = parts[1];
         String query = "";
         int q = path.indexOf('?');
         if (q >= 0) { query = path.substring(q + 1); path = path.substring(0, q); }
 
+        int contentLen = 0;
+        String hdr;
+        while ((hdr = readAsciiLine(bis)) != null && !hdr.isEmpty()) {
+            int col = hdr.indexOf(':');
+            if (col > 0 && "content-length".equalsIgnoreCase(hdr.substring(0, col).trim())) {
+                try { contentLen = Integer.parseInt(hdr.substring(col + 1).trim()); } catch (Throwable ignore) { }
+            }
+        }
+        String postBody = null;
+        if ("POST".equalsIgnoreCase(method) && contentLen > 0 && contentLen <= 32768) {
+            byte[] buf = new byte[contentLen];
+            int off = 0;
+            while (off < contentLen) {
+                int n = bis.read(buf, off, contentLen - off);
+                if (n < 0) break;
+                off += n;
+            }
+            if (off > 0) postBody = new String(buf, 0, off, "UTF-8");
+        }
+
         java.util.Map<String, String> p = parseQuery(query);
+        if (postBody != null) p.put("__body", postBody);
         String body;
         int code = 200;
 
         if (!token(ctx).equals(p.get("token"))) {
             body = "ERROR 403: token 不正确\n";
             code = 403;
+        } else if ("/thinking".equals(path)) {
+            // 思考流推送是高频纯内存更新：不占用 sInFlight 槽位、不计慢请求
+            body = handleThinkingPush(p);
         } else {
             /*
-             * 关键：dispatch 放到工作线程里跑，本线程最多等 REQUEST_TIMEOUT_MS。
-             *
-             * 为什么必须这样 —— 出过一次**整个控制桥瘫痪**的事故：
-             * 某次调用卡在一个不会返回的 binder 调用上，请求线程就一直挂着；
-             * 而 accept 队列只有 16 个位置，几个卡住的请求就把队列占满，
-             * 于是**所有** phone 命令（连 /status 这种纯内存查询）全部无响应。
-             * agent 那边看到的就是"手机控制突然整个失灵"，且不会自己恢复。
-             *
-             * 现在即使某个操作真的卡死，也只是**这一个请求**超时返回一句人话，
-             * 控制桥本身继续服务其它请求。
+             * 关键：dispatch 放到工作线程里跑，本线程最多等 timeoutMs。
+             * 对 /mic 和 /watch 按 seconds 参数放宽超时上限，防止 30~60 秒录音/录屏被 25s 误杀。
              */
+            long timeoutMs = REQUEST_TIMEOUT_MS;
+            if ("/mic".equals(path) || "/watch".equals(path)) {
+                int sec = clampInt(p.get("seconds"), 8, 1, 60);
+                timeoutMs = Math.max(REQUEST_TIMEOUT_MS, Math.min(75_000L, (sec + 15L) * 1000L));
+            }
             if (sInFlight.get() >= MAX_IN_FLIGHT) {
                 body = "ERROR 控制桥繁忙：同时有 " + sInFlight.get()
                      + " 个操作没返回。请稍后重试。\n";
@@ -243,8 +280,6 @@ public final class PhoneBridge {
                 sInFlight.incrementAndGet();
                 final String[] result = new String[1];
                 final java.util.Map<String, String> params = p;
-                // path 在上面被重新赋值过（剥掉 query），所以不是 effectively final，
-                // 不能直接进 lambda —— 先拷一份 final 的
                 final String fpath = path;
                 final Context fctx = ctx;
                 Thread worker = new Thread(() -> {
@@ -259,15 +294,10 @@ public final class PhoneBridge {
                 worker.setDaemon(true);
                 long t0 = System.currentTimeMillis();
                 worker.start();
-                worker.join(REQUEST_TIMEOUT_MS);
+                worker.join(timeoutMs);
                 long cost = System.currentTimeMillis() - t0;
                 if (result[0] == null) {
-                    /*
-                     * 超时。工作线程会继续挂着（Java 没法安全地杀掉线程），
-                     * 但 sInFlight 限制了它能堆积多少个，所以不会无限增长。
-                     * 这里必须**照常回一句**，绝不能让调用方干等。
-                     */
-                    body = "ERROR 操作超时（" + REQUEST_TIMEOUT_MS + "ms 未返回）："
+                    body = "ERROR 操作超时（" + timeoutMs + "ms 未返回）："
                          + path + " 卡住了，已放弃等待。\n"
                          + "控制桥仍然可用，可以重试，或改用别的方式完成这一步。\n";
                     code = 504;
@@ -287,6 +317,43 @@ public final class PhoneBridge {
         os.write(header.getBytes("UTF-8"));
         os.write(bytes);
         os.flush();
+    }
+
+    private static String readAsciiLine(java.io.InputStream in) throws Exception {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(128);
+        int b;
+        boolean any = false;
+        while ((b = in.read()) != -1) {
+            any = true;
+            if (b == '\n') break;
+            if (b != '\r') bos.write(b);
+            if (bos.size() > 8192) break;
+        }
+        return any ? new String(bos.toByteArray(), "UTF-8") : null;
+    }
+
+    /** 接收 su-preload.cjs 实时推送的 DSH 思考过程 / 工具调用 / 生成流状态。 */
+    private static String handleThinkingPush(java.util.Map<String, String> p) {
+        try {
+            String rawBody = p.get("__body");
+            String phase = p.get("phase");
+            String tool = p.get("tool");
+            String thinking = p.get("thinking");
+            String reply = p.get("reply");
+            String turnId = p.get("turnId");
+            if (rawBody != null && !rawBody.trim().isEmpty()) {
+                org.json.JSONObject o = new org.json.JSONObject(rawBody);
+                phase = o.optString("phase", phase == null ? "" : phase);
+                tool = o.optString("tool", tool == null ? "" : tool);
+                thinking = o.optString("thinking", thinking == null ? "" : thinking);
+                reply = o.optString("reply", reply == null ? "" : reply);
+                turnId = o.optString("turnId", turnId == null ? "" : turnId);
+            }
+            DshService.updateThinkingStream(phase, tool, thinking, reply, turnId);
+            return "OK\n";
+        } catch (Throwable t) {
+            return "ERROR " + t.getMessage() + "\n";
+        }
     }
 
     private static java.util.Map<String, String> parseQuery(String q) {
@@ -1257,6 +1324,10 @@ public final class PhoneBridge {
                  + "  取根节点在途: " + DshAccessibilityService.rootInFlight() + "\n";
         }
 
+        if ("/net/resolve".equals(path)) {
+            return handleNetResolve(ctx, p.get("host"), p.get("family"));
+        }
+
         /*
          * 插件市场用：列出/安装/卸载 DSH 插件。
          *
@@ -1585,10 +1656,14 @@ public final class PhoneBridge {
                 return CamMic.capture(ctx, facing, maxW) + "\n";
             }
             case "/mic": {
+                String op = p.getOrDefault("op", "record").trim().toLowerCase(java.util.Locale.US);
                 int sec = 8;
                 try {
                     sec = Integer.parseInt(p.getOrDefault("seconds", "8").trim());
                 } catch (Throwable ignore) { }
+                if ("start".equals(op)) return CamMic.startInteractiveMic(ctx, sec) + "\n";
+                if ("stop".equals(op)) return CamMic.stopInteractiveMic() + "\n";
+                if ("status".equals(op)) return CamMic.interactiveMicStatus() + "\n";
                 return CamMic.recordMic(ctx, sec) + "\n";
             }
             case "/mictest": {
@@ -1714,6 +1789,52 @@ public final class PhoneBridge {
                      + "/sh?cmd=命令 /fs?op=ls|read|write|rm&path=路径\n"
                      + "提示: 连续截图请勿快于约 1~2fps（无障碍截图有系统节流，"
                      + "间隔小于 ~300ms 会静默丢帧）；要看一段就直接用 /watch。\n";
+        }
+    }
+
+    /**
+     * 宿主 Android 系统 DNS 解析接口（供 su-preload.cjs 兜底使用，覆盖私有 DNS / VPN / DNS64）。
+     * 返回格式：每行 {@code 4 <ipv4>} 或 {@code 6 <ipv6>}。
+     */
+    private static String handleNetResolve(Context ctx, String host, String familyParam) {
+        if (host == null) return "ERROR 400: missing host\n";
+        String h = host.trim().toLowerCase();
+        if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if (h.isEmpty() || h.length() > 253 || !h.matches("[a-z0-9._-]+")) {
+            return "ERROR 400: invalid host\n";
+        }
+        int wantFam = 0;
+        if ("4".equals(familyParam)) wantFam = 4;
+        else if ("6".equals(familyParam)) wantFam = 6;
+        try {
+            InetAddress[] addrs = null;
+            try {
+                android.net.ConnectivityManager cm =
+                        (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    android.net.Network active = cm.getActiveNetwork();
+                    if (active != null) addrs = active.getAllByName(h);
+                }
+            } catch (Throwable ignore) { }
+            if (addrs == null || addrs.length == 0) {
+                addrs = InetAddress.getAllByName(h);
+            }
+            StringBuilder sb = new StringBuilder();
+            for (InetAddress a : addrs) {
+                boolean is4 = a instanceof java.net.Inet4Address;
+                boolean is6 = a instanceof java.net.Inet6Address;
+                if (wantFam == 4 && !is4) continue;
+                if (wantFam == 6 && !is6) continue;
+                String ip = a.getHostAddress();
+                if (ip == null || ip.isEmpty()) continue;
+                int pct = ip.indexOf('%');
+                if (pct > 0) ip = ip.substring(0, pct);
+                sb.append(is4 ? "4 " : "6 ").append(ip).append('\n');
+            }
+            if (sb.length() == 0) return "ERROR 404: no matching address\n";
+            return sb.toString();
+        } catch (Throwable t) {
+            return "ERROR 502: resolve failed: " + t.getMessage() + "\n";
         }
     }
 }

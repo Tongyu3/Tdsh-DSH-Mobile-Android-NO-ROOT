@@ -388,7 +388,7 @@ public final class KernelUpgrade {
      * 而且用户/维护者可以用 adb 直接替换，不用重装 APK。
      */
     public static File offlinePkg() {
-        return new File("/sdcard/.dsh-phone/kernel.tgz");
+        return new File(Env.SHARED_DIR + "/kernel.tgz");
     }
 
     /**
@@ -903,7 +903,17 @@ public final class KernelUpgrade {
         // 探之前先把可执行位补回来（见 repairExecBits 的说明）
         int fixed = repairExecBits(c);
         if (fixed > 0) say(cb, "可执行位丢失 → 已修复 " + fixed + " 个（dsh/node/npm）");
-        String script = "/opt/" + Env.NODE_DIR + "/bin/dsh --version 2>&1; echo \"PROBE_EXIT=$?\"";
+        String dshCmd;
+        if (Env.IS_SU) {
+            File base = Env.base(c);
+            dshCmd = "\"" + SuRuntime.ldSo(base).getAbsolutePath() + "\" --library-path \""
+                    + SuRuntime.libDir(base).getAbsolutePath() + "\" \""
+                    + SuRuntime.nodeBin(base).getAbsolutePath() + "\" \""
+                    + SuRuntime.dshBinJs(base).getAbsolutePath() + "\"";
+        } else {
+            dshCmd = "/opt/" + Env.NODE_DIR + "/bin/dsh";
+        }
+        String script = dshCmd + " --version 2>&1; echo \"PROBE_EXIT=$?\"";
         String out = Env.execInContainer(c, script, 3 * 60 * 1000L, line -> say(cb, line));
         if (out == null) return "内核自检超时（容器没起来？）";
         if (!out.contains("PROBE_EXIT=0")) {

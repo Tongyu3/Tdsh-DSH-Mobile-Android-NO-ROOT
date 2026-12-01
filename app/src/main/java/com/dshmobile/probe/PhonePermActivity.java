@@ -47,6 +47,50 @@ public class PhonePermActivity extends Activity {
         root.addView(grp(nav("🧩", Ui.ACCENT, "插件市场",
                 "从 npm 搜索并安装 DSH 插件", PluginMarketActivity.class)));
 
+        // Tdsh—su 专属测试能力控制台（#1 切网连接回收 / #2 双栈 DNS / #5 MT 私有目录直读 / 长按语音指令）
+        if (Env.IS_SU) {
+            java.util.List<View> suItems = new java.util.ArrayList<>();
+            boolean asrReady = SherpaAsr.isModelReady(this);
+            suItems.add(Ui.item(this, "🎙", Ui.ACCENT, "真实麦克风语音指令（长按悬浮球/原子岛）",
+                    asrReady ? "底部极简语音/文字双用气泡 · 硬件真麦 + 离线 SenseVoice（后台静默发送不跳页）"
+                             : "底部极简语音/文字双用气泡 · 硬件真麦直采 + 点气泡打字（后台静默发送不跳页）",
+                    Ui.pill(this, "立即试音", Ui.ACCENT),
+                    v -> VoiceCommandOverlay.startFromTrigger(this, "设置测试")));
+            suItems.add(Ui.item(this, "🔊", Ui.ACCENT, "麦克风硬件自检（新架构适配检测）",
+                    "实测原生 AudioRecord 采样率、峰值与分贝 · 同步适配 /mic、phone mic 与 WebView",
+                    Ui.pill(this, "自检", Ui.ACCENT),
+                    v -> new Thread(() -> {
+                        String report = MicProbe.run(getApplicationContext());
+                        runOnUiThread(() -> new android.app.AlertDialog.Builder(this)
+                                .setTitle("麦克风硬件自检")
+                                .setMessage(report)
+                                .setPositiveButton("确定", null)
+                                .show());
+                    }, "su-mic-probe").start()));
+            final String curDns = NetworkEpochMonitor.dnsMode(this);
+            suItems.add(Ui.item(this, "🌐", Ui.ACCENT, "双栈 DNS 解析模式（#2）",
+                    "当前：" + dnsModeLabel(curDns) + " · 点击切换（下次重启生效）",
+                    Ui.pill(this, curDns, Ui.ACCENT),
+                    v -> cycleDnsMode()));
+            final boolean netOn = NetworkEpochMonitor.isNetEpochEnabled(this);
+            suItems.add(Ui.item(this, "🔁", Ui.ACCENT, "切网自动回收僵尸连接（#1）",
+                    "代次 " + NetworkEpochMonitor.currentEpoch() + " · 已感知切网 "
+                            + NetworkEpochMonitor.switchCount() + " 次",
+                    Ui.pill(this, netOn ? "已开启" : "已关闭", netOn ? Ui.ok() : Ui.SUB),
+                    v -> toggleNetEpoch()));
+            suItems.add(Ui.item(this, "📂", Ui.ACCENT, "私有目录直读（#5 DocumentsProvider）",
+                    "在 MT 管理器 / 系统「文件」侧栏可直接浏览「Tdsh—su 数据与会话」与「运行环境」",
+                    Ui.pill(this, "已就绪", Ui.ok()),
+                    v -> android.widget.Toast.makeText(this,
+                            "打开 MT 管理器侧栏 → 添加本地/外部存储 → 选「Tdsh—su 数据与会话」即可免 Root 直读",
+                            android.widget.Toast.LENGTH_LONG).show()));
+            root.addView(folderCard("su_lab", "⚡", Ui.ACCENT,
+                    "Tdsh—su 极速版实验室",
+                    "零 Ubuntu · 零 proot · 端口 " + Env.DSH_PORT + " · 完全隔离于主版 Tdsh",
+                    Ui.pill(this, BuildConfig.VERSION_NAME, Ui.ok()),
+                    true, suItems));
+        }
+
         /* ═══════════ 📁 文件夹 1：权限与手机控制 ═══════════ */
         int allowN = PhoneBridge.allowed(this).size();
         boolean recNow = AudioCapture.isRecording();
@@ -719,5 +763,33 @@ public class PhonePermActivity extends Activity {
                 copyText(out);
             });
         }, "dsh-perf").start();
+    }
+
+    private static String dnsModeLabel(String mode) {
+        if (NetworkEpochMonitor.DNS_IPV4.equals(mode)) return "纯 IPv4（兼容残缺 IPv6 运营商）";
+        if (NetworkEpochMonitor.DNS_NATIVE.equals(mode)) return "原生解析";
+        return "auto（双栈 IPv4 优先 + 宿主兜底）";
+    }
+
+    private void cycleDnsMode() {
+        String cur = NetworkEpochMonitor.dnsMode(this);
+        String next = NetworkEpochMonitor.DNS_AUTO.equals(cur)
+                ? NetworkEpochMonitor.DNS_IPV4
+                : (NetworkEpochMonitor.DNS_IPV4.equals(cur)
+                        ? NetworkEpochMonitor.DNS_NATIVE
+                        : NetworkEpochMonitor.DNS_AUTO);
+        NetworkEpochMonitor.setDnsMode(this, next);
+        android.widget.Toast.makeText(this, "DNS 模式已切为：" + dnsModeLabel(next) + "（重启后生效）",
+                android.widget.Toast.LENGTH_SHORT).show();
+        recreate();
+    }
+
+    private void toggleNetEpoch() {
+        boolean next = !NetworkEpochMonitor.isNetEpochEnabled(this);
+        NetworkEpochMonitor.setNetEpochEnabled(this, next);
+        android.widget.Toast.makeText(this,
+                next ? "已开启切网自动回收僵尸连接（重启后生效）" : "已关闭切网连接回收（重启后生效）",
+                android.widget.Toast.LENGTH_SHORT).show();
+        recreate();
     }
 }

@@ -54,7 +54,7 @@ final class CamMic {
     private CamMic() { }
 
     static File dir(Context c) {
-        File d = new File(Env.SDCARD_HOST + "/.dsh-phone/vision");
+        File d = new File(Env.SHARED_DIR + "/vision");
         //noinspection ResultOfMethodCallIgnored
         d.mkdirs();
         return d;
@@ -215,8 +215,100 @@ final class CamMic {
 
     // ── 录音 ────────────────────────────────────────────────────
 
+    /** 单次开麦结果（支持多音频源与多采样率自动回退）。 */
+    static final class OpenedMic {
+        final AudioRecord rec;
+        final int rate;
+        final int source;
+        final int bufShorts;
+        OpenedMic(AudioRecord rec, int rate, int source, int bufShorts) {
+            this.rec = rec;
+            this.rate = rate;
+            this.source = source;
+            this.bufShorts = bufShorts;
+        }
+    }
+
     /**
-     * 录一段麦克风，写 WAV，返回路径。
+     * 打开真实硬件麦克风（按 VOICE_RECOGNITION → MIC → DEFAULT，16kHz → 44.1kHz → 48kHz 自动回退）。
+     * 供 {@link #recordMic}、交互式录音以及长按语音浮窗共用。
+     */
+    static OpenedMic openBestMic() {
+        int[] sources = {
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.DEFAULT
+        };
+        int[] rates = {16000, 44100, 48000};
+        for (int rate : rates) {
+            int min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            if (min <= 0) continue;
+            int bufBytes = Math.max(min * 4, 8192);
+            for (int src : sources) {
+                AudioRecord rec = null;
+                try {
+                    rec = new AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT, bufBytes);
+                    if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
+                        return new OpenedMic(rec, rate, src, Math.max(min / 2, 1024));
+                    }
+                } catch (Throwable ignore) { }
+                if (rec != null) {
+                    try { rec.release(); } catch (Throwable ignore) { }
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 把任意采样率的单声道 PCM 线性重采样到 16kHz（语音识别标准输入）。 */
+    static short[] resampleTo16k(short[] src, int len, int srcRate) {
+        if (src == null || len <= 0) return new short[0];
+        if (srcRate <= 0 || srcRate == 16000) {
+            short[] out = new short[len];
+            System.arraycopy(src, 0, out, 0, len);
+            return out;
+        }
+        int outLen = Math.max(1, (int) Math.round(len * 16000.0 / srcRate));
+        short[] out = new short[outLen];
+        double ratio = (double) (len - 1) / Math.max(1, outLen - 1);
+        for (int i = 0; i < outLen; i++) {
+            double pos = i * ratio;
+            int idx = (int) pos;
+            double frac = pos - idx;
+            short s0 = src[Math.min(idx, len - 1)];
+            short s1 = src[Math.min(idx + 1, len - 1)];
+            int v = (int) Math.round(s0 + (s1 - s0) * frac);
+            if (v > 32767) v = 32767;
+            if (v < -32768) v = -32768;
+            out[i] = (short) v;
+        }
+        return out;
+    }
+
+    static double rmsDbOf(short[] buf, int n) {
+        if (buf == null || n <= 0) return -90.0;
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) {
+            double v = buf[i];
+            sum += v * v;
+        }
+        double rms = Math.sqrt(sum / n);
+        if (rms < 1.0) return -90.0;
+        return 20.0 * Math.log10(rms / 32768.0);
+    }
+
+    static int peakOf(short[] buf, int n) {
+        int pk = 0;
+        for (int i = 0; i < n; i++) {
+            int a = Math.abs((int) buf[i]);
+            if (a > pk) pk = a;
+        }
+        return pk;
+    }
+
+    /**
+     * 录一段麦克风，写 16kHz 单声道 WAV，返回含真实音量峰值与静音诊断的 JSON。
      *
      * @param seconds 1~60
      */
@@ -226,46 +318,190 @@ final class CamMic {
         }
         if (seconds <= 0) seconds = 8;
         if (seconds > 60) seconds = 60;
-        final int rate = 16000, ch = AudioFormat.CHANNEL_IN_MONO;
-        AudioRecord rec = null;
+        OpenedMic opened = openBestMic();
+        if (opened == null) {
+            return "ERROR 麦克风初始化失败（可能被别的应用占着或系统禁用）";
+        }
+        AudioRecord rec = opened.rec;
+        final int nativeRate = opened.rate;
         try {
-            int min = AudioRecord.getMinBufferSize(rate, ch, AudioFormat.ENCODING_PCM_16BIT);
-            if (min <= 0) min = 4096;
-            rec = new AudioRecord(MediaRecorder.AudioSource.MIC, rate, ch,
-                    AudioFormat.ENCODING_PCM_16BIT, min * 4);
-            if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
-                return "ERROR 麦克风初始化失败（可能被别的应用占着）";
-            }
-            long total = (long) rate * seconds;
-            short[] buf = new short[Math.max(min, 2048)];
-            ArrayList<short[]> chunks = new ArrayList<>();
+            long total = (long) nativeRate * seconds;
+            short[] buf = new short[Math.max(opened.bufShorts, 2048)];
+            ArrayList<short[]> chunks16k = new ArrayList<>();
+            long t0 = System.currentTimeMillis();
             rec.startRecording();
-            long got = 0;
-            while (got < total) {
-                int n = rec.read(buf, 0, (int) Math.min(buf.length, total - got));
-                if (n <= 0) break;
-                short[] copy = new short[n];
-                System.arraycopy(buf, 0, copy, 0, n);
-                chunks.add(copy);
-                got += n;
+            long gotNative = 0;
+            long got16k = 0;
+            int maxPeak = 0;
+            double sumSq = 0.0;
+            long deadline = t0 + seconds * 1000L + 1500L;
+            while (gotNative < total && System.currentTimeMillis() < deadline) {
+                int want = (int) Math.min(buf.length, total - gotNative);
+                int n = rec.read(buf, 0, want);
+                if (n <= 0) {
+                    if (n == AudioRecord.ERROR_INVALID_OPERATION || n == AudioRecord.ERROR_BAD_VALUE) break;
+                    continue;
+                }
+                int pk = peakOf(buf, n);
+                if (pk > maxPeak) maxPeak = pk;
+                for (int i = 0; i < n; i++) {
+                    double v = buf[i];
+                    sumSq += v * v;
+                }
+                short[] c16 = resampleTo16k(buf, n, nativeRate);
+                chunks16k.add(c16);
+                gotNative += n;
+                got16k += c16.length;
             }
+            long actualMs = Math.max(1L, System.currentTimeMillis() - t0);
             try { rec.stop(); } catch (Throwable ignore) { }
-            if (got <= 0) return "ERROR 没录到数据（麦克风可能被静音）";
+            if (got16k <= 0) return "ERROR 没录到数据（麦克风可能被占用或静音）";
 
             File f = new File(dir(c), "mic-" + stamp() + ".wav");
-            writeWav(f, chunks, (int) got, rate);
+            writeWav(f, chunks16k, (int) got16k, 16000);
+            double rms = Math.sqrt(sumSq / Math.max(1L, gotNative));
+            double rmsDb = rms < 1.0 ? -90.0 : (20.0 * Math.log10(rms / 32768.0));
+            boolean silent = maxPeak < 12;
             return "{\"ok\":true,\"path\":\"" + f.getAbsolutePath() + "\",\"seconds\":"
-                    + seconds + ",\"samples\":" + got + ",\"bytes\":" + f.length() + "}";
+                    + seconds + ",\"actualMs\":" + actualMs + ",\"sampleRate\":16000"
+                    + ",\"nativeRate\":" + nativeRate + ",\"samples\":" + got16k
+                    + ",\"bytes\":" + f.length() + ",\"peak\":" + maxPeak
+                    + ",\"rmsDb\":" + String.format(Locale.US, "%.1f", rmsDb)
+                    + ",\"silent\":" + silent + "}";
         } catch (Throwable t) {
             return "ERROR 录音失败：" + t.getClass().getSimpleName() + ": " + t.getMessage();
         } finally {
-            if (rec != null) {
-                try { rec.release(); } catch (Throwable ignore) { }
-            }
+            try { rec.release(); } catch (Throwable ignore) { }
         }
     }
 
-    private static void writeWav(File f, List<short[]> chunks, int samples, int rate) throws Exception {
+    // ── 交互式开始/停止真实麦克风录音（供 PhoneBridge /mic?op=start|stop|status 与 WebView 桥共用） ──
+
+    private static final Object LIVE_LOCK = new Object();
+    private static volatile boolean sLiveRecording = false;
+    private static volatile Thread sLiveThread;
+    private static volatile AudioRecord sLiveRec;
+    private static volatile long sLiveStartMs = 0L;
+    private static volatile int sLivePeak = 0;
+    private static volatile double sLiveLastDb = -90.0;
+    private static volatile String sLiveLastResultJson = "";
+    private static volatile File sLiveOutFile = null;
+
+    static String startInteractiveMic(Context c, int maxSeconds) {
+        if (!granted(c, Manifest.permission.RECORD_AUDIO)) {
+            return "ERROR 还没有录音权限：去「手机控制 → 麦克风」授权一次";
+        }
+        synchronized (LIVE_LOCK) {
+            if (sLiveRecording) {
+                return "{\"ok\":true,\"recording\":true,\"elapsedMs\":"
+                        + Math.max(0L, System.currentTimeMillis() - sLiveStartMs)
+                        + ",\"peak\":" + sLivePeak + "}";
+            }
+            final int capSec = maxSeconds <= 0 ? 60 : Math.min(maxSeconds, 120);
+            final OpenedMic opened = openBestMic();
+            if (opened == null) {
+                return "ERROR 麦克风初始化失败（可能被别的应用占用）";
+            }
+            final File outFile = new File(dir(c), "mic-" + stamp() + ".wav");
+            sLiveRec = opened.rec;
+            sLiveOutFile = outFile;
+            sLivePeak = 0;
+            sLiveLastDb = -90.0;
+            sLiveLastResultJson = "";
+            sLiveStartMs = System.currentTimeMillis();
+            sLiveRecording = true;
+
+            Thread th = new Thread(() -> {
+                ArrayList<short[]> chunks16k = new ArrayList<>();
+                long got16k = 0;
+                long gotNative = 0;
+                double sumSq = 0.0;
+                int maxPeak = 0;
+                long deadline = sLiveStartMs + capSec * 1000L;
+                try {
+                    short[] buf = new short[Math.max(opened.bufShorts, 2048)];
+                    opened.rec.startRecording();
+                    while (sLiveRecording && System.currentTimeMillis() < deadline) {
+                        int n = opened.rec.read(buf, 0, buf.length);
+                        if (n <= 0) {
+                            if (n == AudioRecord.ERROR_INVALID_OPERATION || n == AudioRecord.ERROR_BAD_VALUE) break;
+                            continue;
+                        }
+                        int pk = peakOf(buf, n);
+                        if (pk > maxPeak) maxPeak = pk;
+                        sLivePeak = maxPeak;
+                        sLiveLastDb = rmsDbOf(buf, n);
+                        for (int i = 0; i < n; i++) {
+                            double v = buf[i];
+                            sumSq += v * v;
+                        }
+                        short[] c16 = resampleTo16k(buf, n, opened.rate);
+                        chunks16k.add(c16);
+                        gotNative += n;
+                        got16k += c16.length;
+                    }
+                    try { opened.rec.stop(); } catch (Throwable ignore) { }
+                    long actualMs = Math.max(1L, System.currentTimeMillis() - sLiveStartMs);
+                    if (got16k > 0) {
+                        writeWav(outFile, chunks16k, (int) got16k, 16000);
+                        double rms = Math.sqrt(sumSq / Math.max(1L, gotNative));
+                        double rmsDb = rms < 1.0 ? -90.0 : (20.0 * Math.log10(rms / 32768.0));
+                        sLiveLastResultJson = "{\"ok\":true,\"recording\":false,\"path\":\""
+                                + outFile.getAbsolutePath() + "\",\"actualMs\":" + actualMs
+                                + ",\"sampleRate\":16000,\"samples\":" + got16k
+                                + ",\"bytes\":" + outFile.length() + ",\"peak\":" + maxPeak
+                                + ",\"rmsDb\":" + String.format(Locale.US, "%.1f", rmsDb)
+                                + ",\"silent\":" + (maxPeak < 12) + "}";
+                    } else {
+                        sLiveLastResultJson = "{\"ok\":false,\"recording\":false,\"error\":\"未采集到有效音频\"}";
+                    }
+                } catch (Throwable t) {
+                    sLiveLastResultJson = "{\"ok\":false,\"recording\":false,\"error\":\""
+                            + t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";
+                } finally {
+                    sLiveRecording = false;
+                    try { opened.rec.release(); } catch (Throwable ignore) { }
+                    synchronized (LIVE_LOCK) {
+                        if (sLiveRec == opened.rec) sLiveRec = null;
+                    }
+                }
+            }, "dsh-mic-live");
+            th.setDaemon(true);
+            sLiveThread = th;
+            th.start();
+            return "{\"ok\":true,\"recording\":true,\"path\":\"" + outFile.getAbsolutePath()
+                    + "\",\"maxSeconds\":" + capSec + ",\"nativeRate\":" + opened.rate + "}";
+        }
+    }
+
+    static String stopInteractiveMic() {
+        Thread th;
+        synchronized (LIVE_LOCK) {
+            sLiveRecording = false;
+            try { if (sLiveRec != null) sLiveRec.stop(); } catch (Throwable ignore) { }
+            th = sLiveThread;
+        }
+        if (th != null) {
+            try { th.join(2500L); } catch (InterruptedException ignore) { }
+        }
+        String res = sLiveLastResultJson;
+        if (res == null || res.isEmpty()) {
+            return "{\"ok\":false,\"recording\":false,\"error\":\"当前没有进行中的录音\"}";
+        }
+        return res;
+    }
+
+    static String interactiveMicStatus() {
+        boolean rec = sLiveRecording;
+        long elapsed = rec ? Math.max(0L, System.currentTimeMillis() - sLiveStartMs) : 0L;
+        String path = sLiveOutFile == null ? "" : sLiveOutFile.getAbsolutePath();
+        return "{\"ok\":true,\"recording\":" + rec + ",\"elapsedMs\":" + elapsed
+                + ",\"peak\":" + sLivePeak
+                + ",\"rmsDb\":" + String.format(Locale.US, "%.1f", sLiveLastDb)
+                + ",\"path\":\"" + path + "\"}";
+    }
+
+    static void writeWav(File f, List<short[]> chunks, int samples, int rate) throws Exception {
         try (FileOutputStream os = new FileOutputStream(f)) {
             int dataLen = samples * 2;
             byte[] h = new byte[44];

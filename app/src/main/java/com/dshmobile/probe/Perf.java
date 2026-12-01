@@ -27,7 +27,7 @@ import java.io.FileOutputStream;
  */
 public final class Perf {
 
-    private static final String DIR = "/sdcard/.dsh-phone";
+    private static final String DIR = Env.SHARED_DIR;
     private static final String OUT = DIR + "/perf.txt";
 
     private Perf() { }

@@ -530,6 +530,10 @@ public class MainActivity extends Activity {
      */
     private int insTop = 0;      // 安全区顶部（已扣除 DSH 头部自带内边距）
     private int insBottom = 0;   // 输入法 / 导航栏占的底部
+    /** 原生侧实时记录的软键盘可见状态（比网页 visualViewport 更准确，因为 contentRoot 会随键盘缩放）。 */
+    private volatile boolean imeVisible = false;
+    /** 点加号 `+` / 附件菜单时的原生输入法静默窗口（uptimeMillis），窗口内拦截 WebView 弹键盘。 */
+    private volatile long imeSuppressUntil = 0L;
 
     /** 把上下两个值合并写进 contentRoot；任一值变化都走这里。 */
     private void applyContentPadding() {
@@ -548,16 +552,31 @@ public class MainActivity extends Activity {
     private void decorPostInsets() {
         try {
             final android.view.View decor = getWindow().getDecorView();
+            final int imeThreshold = (int) (100f * getResources().getDisplayMetrics().density);
             decor.setOnApplyWindowInsetsListener((v, insets) -> {
-                int bottom;
+                int navBottom = 0;
+                int imeBottom = 0;
+                boolean imeNow;
                 if (android.os.Build.VERSION.SDK_INT >= 30) {
-                    bottom = Math.max(
-                            insets.getInsets(android.view.WindowInsets.Type.ime()).bottom,
-                            insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom);
+                    navBottom = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom;
+                    imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+                    imeNow = insets.isVisible(android.view.WindowInsets.Type.ime()) || imeBottom > imeThreshold;
                 } else {
-                    bottom = insets.getSystemWindowInsetBottom();
+                    int sysBot = insets.getSystemWindowInsetBottom();
+                    imeNow = sysBot > imeThreshold;
+                    if (imeNow) imeBottom = sysBot;
+                    else navBottom = sysBot;
                 }
-                insBottom = bottom;
+                if (imeNow && android.os.SystemClock.uptimeMillis() < imeSuppressUntil) {
+                    // 处于点 `+` 菜单后的原生静默窗口：立刻压回软键盘且不把布局顶起
+                    imeVisible = false;
+                    insBottom = navBottom;
+                    applyContentPadding();
+                    hideSoftKeyboardOnUi();
+                    return insets;
+                }
+                imeVisible = imeNow;
+                insBottom = Math.max(imeBottom, navBottom);
                 applyContentPadding();
                 return insets;
             });
@@ -1054,10 +1073,123 @@ public class MainActivity extends Activity {
         t.start();
     }
 
+    public static final String EXTRA_VOICE_CMD = "tdsh_voice_cmd";
+    private static volatile String sPendingVoiceCmd = null;
+    private static volatile MainActivity sLiveActivity = null;
+
+    /**
+     * 从悬浮球 / 原子岛底部气泡派发指令到 DSH WebView。
+     * 全程静默在后台投递，绝不把用户从当前应用拽回 Tdsh 主界面。
+     */
+    public static void dispatchVoiceCommand(Context ctx, String text) {
+        if (ctx == null || text == null) return;
+        final String clean = text.trim();
+        if (clean.isEmpty()) return;
+        sPendingVoiceCmd = clean;
+
+        final MainActivity act = sLiveActivity;
+        if (act != null && !act.isFinishing()) {
+            act.runOnUiThread(() -> {
+                if (!act.tryFlushPendingVoiceCmd(0)) {
+                    android.widget.Toast.makeText(ctx.getApplicationContext(),
+                            "🎙 已暂存指令，稍后返回 " + BuildConfig.APP_BRAND + " 自动发送",
+                            android.widget.Toast.LENGTH_SHORT).show();
+                }
+            });
+            return;
+        }
+        android.widget.Toast.makeText(ctx.getApplicationContext(),
+                "🎙 已暂存指令，打开 " + BuildConfig.APP_BRAND + " 后自动发送",
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    /** 尝试将暂存的语音指令投递到当前 DSH 页面；若编辑器尚未挂载则延迟重试。 */
+    private boolean tryFlushPendingVoiceCmd(final int attempt) {
+        final String cmd = sPendingVoiceCmd;
+        if (cmd == null || cmd.isEmpty()) return false;
+        if (webView == null || !isDshAppUrl(webView.getUrl())) return false;
+        try {
+            String jsText = org.json.JSONObject.quote(cmd);
+            String js = "(function(){if(typeof window.__dshVoiceCommand==='function'){"
+                    + "return window.__dshVoiceCommand(" + jsText + ", true);"
+                    + "}return 'NO_HOOK';})()";
+            webView.evaluateJavascript(js, val -> {
+                if (val != null && val.contains("OK")) {
+                    if (cmd.equals(sPendingVoiceCmd)) sPendingVoiceCmd = null;
+                    android.widget.Toast.makeText(getApplicationContext(),
+                            "🎙 已命令 DSH：" + (cmd.length() > 22 ? cmd.substring(0, 22) + "…" : cmd),
+                            android.widget.Toast.LENGTH_SHORT).show();
+                } else if (attempt < 8 && cmd.equals(sPendingVoiceCmd)) {
+                    uiHandler.postDelayed(() -> tryFlushPendingVoiceCmd(attempt + 1), 650L);
+                }
+            });
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "投递语音指令失败", t);
+            return false;
+        }
+    }
+
+    /**
+     * Tdsh—su 专属：即使随包插件 dsh-mobile-ui@1.0.2 已经加载并跳过 dsh-mobile.js，
+     * 仍确保 window.__dshVoiceCommand 始终就绪，使悬浮球/原子岛语音指令 100% 可投递到输入框。
+     */
+    private void injectSuVoiceAndThinkingHooks(WebView view) {
+        if (view == null) return;
+        final String js = "(function(){"
+                + "if(window.__dshSuVoiceHookV2)return;"
+                + "window.__dshSuVoiceHookV2=true;"
+                + "window.__dshVoiceCommand=function(text,autoSend){"
+                + "try{"
+                + "var msg=String(text||'').trim();if(!msg)return 'EMPTY';"
+                + "var editors=document.querySelectorAll('[contenteditable=\"true\"],textarea');"
+                + "var target=null;"
+                + "for(var i=editors.length-1;i>=0;i--){"
+                + "var el=editors[i];var r=el.getBoundingClientRect();"
+                + "if(r.width>40&&r.height>16){target=el;break;}"
+                + "}"
+                + "if(!target)return 'NO_EDITOR';"
+                + "window.__dshAllowVoiceFocusUntil=Date.now()+2500;"
+                + "try{target.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));}catch(e){}"
+                + "try{target.dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));}catch(e){}"
+                + "target.focus();"
+                + "if(target.tagName==='TEXTAREA'||target.tagName==='INPUT'){"
+                + "var d=Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value');"
+                + "if(d&&d.set)d.set.call(target,msg);else target.value=msg;"
+                + "target.dispatchEvent(new Event('input',{bubbles:true}));"
+                + "}else{"
+                + "try{var s=window.getSelection();var rg=document.createRange();rg.selectNodeContents(target);s.removeAllRanges();s.addRange(rg);}catch(e){}"
+                + "var ok=false;try{ok=document.execCommand('insertText',false,msg);}catch(e){}"
+                + "if(!ok){target.textContent=msg;target.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:msg}));}"
+                + "}"
+                + "if(autoSend!==false){setTimeout(function(){try{"
+                + "var sc=target,btn=null;"
+                + "var sel='button[type=\"submit\"],button[aria-label*=\"发送\"],button[aria-label*=\"Send\"],button[title*=\"发送\"],button[title*=\"Send\"]';"
+                + "for(var k=0;k<8&&sc;k++){if(sc.querySelector){var cs=sc.querySelectorAll(sel);"
+                + "for(var c=cs.length-1;c>=0;c--){var b=cs[c],br=b.getBoundingClientRect();"
+                + "if(br.width>12&&br.height>12&&!b.disabled){btn=b;break;}}if(btn)break;}sc=sc.parentElement;}"
+                + "if(btn){btn.click();}else{"
+                + "target.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));"
+                + "}"
+                + "}catch(e){}},180);}"
+                + "return 'OK';"
+                + "}catch(e){return 'ERR:'+e;}"
+                + "};"
+                + "})();";
+        try {
+            view.evaluateJavascript(js, null);
+        } catch (Throwable ignore) { }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);        // 跟随 DSH 主题：必须在建任何 View 之前设定，
         // 否则会拿到上一个页面留下的颜色。
+        sLiveActivity = this;
+        try {
+            String vc = getIntent() != null ? getIntent().getStringExtra(EXTRA_VOICE_CMD) : null;
+            if (vc != null && !vc.trim().isEmpty()) sPendingVoiceCmd = vc.trim();
+        } catch (Throwable ignore) { }
         bootT0 = android.os.SystemClock.uptimeMillis();
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
@@ -1354,40 +1486,23 @@ public class MainActivity extends Activity {
          * 比看到一屏报错还糟（这正是本 App 之前踩过的"插件把界面卡住"那类问题）。
          * 所以：失败路径、超时、以及用户点击，三条路都能收掉它。
          */
-        splash = new TdshSplashView(this);
-        splash.setOnClickListener(v -> dismissSplash());   // 点一下就能看日志
-        /*
-         * 把主题告诉开屏（它自己只能读到系统 uiMode，而 DSH 的内定主题可能与系统相反）。
-         * 这里的 lightMode 已经是"DSH 内定优先、系统次之"算出来的值。
-         */
-        splash.setLightTheme(shouldUseLight());
-        /*
-         * 开屏上那个"设置按钮"已按用户要求去掉，所以这里不再绑定它的动作。
-         * 设置入口仍在右上角「设置」，以及 DSH 设置页里的「API Key（本机）」。
-         */
-        /*
-         * ⚠️ 开屏**不再挂在 stack 里**（2026-10-17，用户要求"做成真正的全屏"）。
-         *
-         * 原来它和日志/WebView 同属 stack，而 stack 在 root 里只占 bar 下面那一块，
-         * 于是开屏顶部永远露着一条状态栏/工具栏 —— 不是真全屏，交接时还会有个视觉断层。
-         *
-         * 现在挂到**窗口级**的 windowRoot（下面 setContentView 前的最后一步），
-         * 它盖住整块窗口，也就能顺手盖住 DSH 自己的"Loading plugins…"转圈 ——
-         * 动画收尾时直接露出已经画好的 DSH 页面，中间不留空窗。
-         */
-        splashShownAt = SystemClock.uptimeMillis();
-
-        /*
-         * 开屏期间**把顶部那条状态栏藏掉**（用户要求"去掉上面那一栏"）。
-         *
-         * 注意这里只改 alpha 不改 GONE：因为「重试」按钮就在这条栏上，
-         * 万一启动失败，dismissSplash() 会把它恢复出来（见 restoreTopBarForSplash）。
-         * 直接 GONE 会让失败时连重试都点不到 —— 那才是真的把人卡住。
-         */
-        if (topBar != null) {
-            topBar.animate().cancel();
-            topBar.setVisibility(View.VISIBLE);
-            topBar.animate().alpha(0f).setDuration(260).start();
+        if (!Env.IS_SU) {
+            splash = new TdshSplashView(this);
+            splash.setOnClickListener(v -> dismissSplash());   // 点一下就能看日志
+            /*
+             * 把主题告诉开屏（它自己只能读到系统 uiMode，而 DSH 的内定主题可能与系统相反）。
+             * 这里的 lightMode 已经是"DSH 内定优先、系统次之"算出来的值。
+             */
+            splash.setLightTheme(shouldUseLight());
+            splashShownAt = SystemClock.uptimeMillis();
+            if (topBar != null) {
+                topBar.animate().cancel();
+                topBar.setVisibility(View.VISIBLE);
+                topBar.animate().alpha(0f).setDuration(260).start();
+            }
+        } else {
+            // Tdsh—su 极速版已去除开屏动画，直接无遮挡进入界面
+            splash = null;
         }
 
         // DSH 的 Web UI 最终显示在这里。
@@ -1409,7 +1524,17 @@ public class MainActivity extends Activity {
                 WebView.setWebContentsDebuggingEnabled(true);
             }
         } catch (Throwable ignore) { }
-        webView = new WebView(this);
+        webView = new WebView(this) {
+            @Override
+            public android.view.inputmethod.InputConnection onCreateInputConnection(
+                    android.view.inputmethod.EditorInfo outAttrs) {
+                if (android.os.SystemClock.uptimeMillis() < imeSuppressUntil) {
+                    hideSoftKeyboardOnUi();
+                    return null;
+                }
+                return super.onCreateInputConnection(outAttrs);
+            }
+        };
         // 窄屏适配补丁：由 prestart 线程异步加载，不阻塞 onCreate 主线程读取 250KB asset。
         final String webCompatShim = readAssetText("webview-shim.js");
         webView.setWebViewClient(new WebViewClient() {
@@ -1502,7 +1627,13 @@ public class MainActivity extends Activity {
                                     + mp
                                     + "\n}", null);
                 }
+                if (Env.IS_SU && isDshAppUrl(url)) {
+                    injectSuVoiceAndThinkingHooks(view);
+                }
                 if (isDshAppUrl(url)) syncLowPowerToWeb();
+                if (isDshAppUrl(url) && sPendingVoiceCmd != null) {
+                    uiHandler.postDelayed(() -> tryFlushPendingVoiceCmd(0), 500L);
+                }
                 reportWebViewVersion(view);
             }
 
@@ -2069,7 +2200,7 @@ public class MainActivity extends Activity {
             long ms = System.currentTimeMillis() - provisionStartedAt;
             String step = sCurrentStep == null ? "" : sCurrentStep;
             if (step.length() > 18) step = step.substring(0, 18) + "…";
-            InitUi.status(statusBar, "Tdsh · 初始化中 " + fmtDuration(ms), step, shouldUseLight());
+            InitUi.status(statusBar, BuildConfig.APP_BRAND + " · 初始化中 " + fmtDuration(ms), step, shouldUseLight());
             uiHandler.postDelayed(this, 1000);
         }
     };
@@ -2238,6 +2369,13 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         try {
+            if (intent != null && intent.hasExtra(EXTRA_VOICE_CMD)) {
+                String vc = intent.getStringExtra(EXTRA_VOICE_CMD);
+                if (vc != null && !vc.trim().isEmpty()) {
+                    sPendingVoiceCmd = vc.trim();
+                    uiHandler.postDelayed(() -> tryFlushPendingVoiceCmd(0), 250L);
+                }
+            }
             String url = DshService.getUrl();
             if (webView != null && url != null && !url.isEmpty() && webView.getUrl() == null) {
                 webView.loadUrl(url);
@@ -2717,7 +2855,7 @@ public class MainActivity extends Activity {
         final String savedPath = saveFailureReport(msg, state, port, recent, t);
 
         runOnUiThread(() -> {
-            statusBar.setText("Tdsh · 初始化失败：" + firstLine(msg));
+            statusBar.setText(BuildConfig.APP_BRAND + " · 初始化失败：" + firstLine(msg));
             InitUi.failed(statusBar, firstLine(msg), !dshWasRunning, shouldUseLight());
             // 顶部栏可能已经被 onServerReady 收起来了，这里必须重新亮出来，
             // 否则「重试」按钮根本点不到。
@@ -3115,7 +3253,7 @@ public class MainActivity extends Activity {
             sb.append(seen <= 0 ? "（这条提示只出现一次，以后可在「设置 → 手机权限 → 更新日志」里翻）" : "（从第 " + seen + " 版升上来的，这条提示只出现一次）");
             this.appendReport("  · 首次进入 v" + cur.version + "（第 " + now + " 版，上次 " + (seen <= 0 ? "未记录" : String.valueOf(seen)) + "），已展示更新内容\n");
             Log.i((String)TAG, (String)("展示更新日志 v" + cur.version + " seen=" + seen));
-            new AlertDialog.Builder(this).setTitle((seen <= 0 ? "欢迎使用 · v" + cur.version : "已更新到 v" + cur.version)).setMessage(sb.toString()).setPositiveButton("知道了", null).setNeutralButton("全部更新日志", (d, w) -> {
+            new AlertDialog.Builder(this).setTitle((seen <= 0 ? "欢迎使用 " + BuildConfig.APP_BRAND + " · v" + cur.version : BuildConfig.APP_BRAND + " 已更新到 v" + cur.version)).setMessage(sb.toString()).setPositiveButton("知道了", null).setNeutralButton("全部更新日志", (d, w) -> {
                 try {
                     this.startActivity(new Intent(this, ChangelogActivity.class));
                 }
@@ -3957,6 +4095,11 @@ public class MainActivity extends Activity {
         }
         sForceFullTest = false;
 
+        if (Env.IS_SU) {
+            runSuProvision(base, r);
+            return;
+        }
+
         r.append("TEST 1 · 执行私有目录里的二进制\n");
         String t1 = testExecCopiedBinary(base); r.append(t1).append('\n');
         appendReport("TEST 1 · 执行私有目录里的二进制\n" + t1 + "\n");
@@ -4046,19 +4189,161 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             String cur = output.getText().toString();
             if (sLastFailure != null) {
-                /*
-                 * ⚠️ 失败时**只能追加，不能整段替换**。
-                 *
-                 * onProvisionFailed 在 awaitUrl 超时时已经把"为什么失败"写进了日志区，
-                 * 而这里原来是 setText(cur + r) —— 会把那段原因整个擦掉，
-                 * 用户屏幕上就只剩"初始化失败"四个字，看不到任何线索
-                 * （朋友截图里就是这个现象）。
-                 */
                 output.setText(cur + r);
             } else {
                 output.setText(cur.replace("检查中…\n", "") + r);
             }
         });
+    }
+
+    /**
+     * Tdsh—su 专属零 Ubuntu / 零 proot 极速初始化链：
+     *   1. 解压内置 4 MB 精简 arm64 glibc + busybox + bash + CA 证书（~0.4s）
+     *   2. 下载/验证官方 arm64 Node 24（直接走 ld-linux-aarch64.so.1，零 proot）
+     *   3. 纯 Java 并发拉取并解压 DSH 0.2.2-rc.5（零 npm / 零 proot）
+     *   4. 直接启动前台服务并打开 WebView（之后每次冷启动 1.5–3s 秒开）
+     */
+    private void runSuProvision(File base, StringBuilder r) {
+        File rootfs = new File(base, "rootfs");
+        try {
+            // 1. 精简 glibc 运行时
+            r.append("SU 1 · 准备精简 arm64 glibc 运行时（零 Ubuntu / 零 proot）\n");
+            splashProgress(0.18f);
+            long t0 = System.currentTimeMillis();
+            SuRuntime.ensureRuntime(this, base);
+            String step1 = "  ✅ 精简 glibc + busybox + CA 就绪（" + (System.currentTimeMillis() - t0) + "ms）\n";
+            r.append(step1);
+            appendReport("SU 1 · 精简 glibc\n" + step1);
+            splashProgress(0.28f);
+
+            // 2. 官方 arm64 Node 24（直接通过 ld-linux-aarch64.so.1 验证）
+            r.append("SU 2 · 准备官方 arm64 Node " + NODE_VERSION + "\n");
+            StringBuilder nodeLog = new StringBuilder();
+            File nodeBin = SuRuntime.nodeBin(base);
+            if (!(nodeBin.isFile() && nodeBin.length() > 0)) {
+                String space = spaceProblem(base, 260L * 1024 * 1024);
+                if (space != null) {
+                    onProvisionFailed(new IllegalStateException(space));
+                    return;
+                }
+                File archive = new File(base, NODE_DIR + ".tar.gz");
+                if (archive.exists() && archive.length() < NODE_MIN_BYTES) {
+                    Env.deleteRecursively(archive);
+                }
+                if (!(archive.exists() && archive.length() >= NODE_MIN_BYTES)) {
+                    String[] urls = Region.nodeUrls(this);
+                    boolean ok = false;
+                    for (int i = 0; i < urls.length && !ok; i++) {
+                        try {
+                            progress(nodeLog, "  下载 Node（源 " + (i + 1) + "/" + urls.length + "）: " + urls[i] + "\n");
+                            download(urls[i], archive, NODE_MIN_BYTES);
+                            ok = true;
+                        } catch (Throwable t) {
+                            progress(nodeLog, "  该源失败: " + t.getMessage() + "\n");
+                            Env.deleteRecursively(new File(archive.getAbsolutePath() + ".part"));
+                            Env.deleteRecursively(archive);
+                        }
+                    }
+                    if (!ok) {
+                        onProvisionFailed(new IllegalStateException("Node 下载失败（所有源均不可用）"));
+                        return;
+                    }
+                }
+                progress(nodeLog, "  解压 Node 到 rootfs/opt …\n");
+                Env.deleteRecursively(new File(rootfs, "opt/" + NODE_DIR));
+                extractTarGz(archive, new File(rootfs, "opt"));
+            } else {
+                nodeLog.append("  Node 已就位，跳过下载\n");
+            }
+            // 直跑 node --version（零 proot！）
+            String nodeVerOut = "";
+            int nodeExit = -1;
+            try {
+                java.util.List<String> args = java.util.Collections.singletonList("--version");
+                Process np = SuRuntime.buildDirectNodeProcess(this, base, args, PhoneBridge.tokenDir(this)).start();
+                StringBuilder outSb = new StringBuilder();
+                try (java.io.BufferedReader br = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(np.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+                    String ln;
+                    while ((ln = br.readLine()) != null) outSb.append(ln).append('\n');
+                }
+                Proc.waitFor(np, 15000L);
+                try { nodeExit = np.exitValue(); } catch (Throwable ignore) { }
+                nodeVerOut = outSb.toString().trim();
+            } catch (Throwable t) {
+                nodeVerOut = "ERR: " + t.getMessage();
+            }
+            nodeLog.append("  直跑验证 : [exit=").append(nodeExit).append("] ").append(oneLine(nodeVerOut)).append('\n');
+            if (!nodeVerOut.contains(NODE_VERSION)) {
+                r.append(nodeLog);
+                appendReport("SU 2 失败\n" + nodeLog);
+                onProvisionFailed(new IllegalStateException("直跑 Node 校验失败（exit=" + nodeExit + "）：" + oneLine(nodeVerOut)));
+                return;
+            }
+            nodeLog.append("  ✅ PASS — Node 直跑通过（零 proot）\n");
+            r.append(nodeLog);
+            appendReport("SU 2 · Node\n" + nodeLog);
+            splashProgress(0.55f);
+
+            // 3. 纯 Java 安装 DSH 0.2.2-rc.5（零 npm / 零 proot）
+            r.append("SU 3 · 安装 DSH " + KernelUpgrade.BUNDLED_VERSION + "（纯 Java 并发）\n");
+            StringBuilder dshLog = new StringBuilder();
+            File dshJs = SuRuntime.dshBinJs(base);
+            if (!dshJs.isFile() && KernelUpgrade.hasOfflinePkg() && KernelUpgrade.offlinePkgFresh()) {
+                progress(dshLog, "  发现离线内核包 → 直接解压…\n");
+                String oe = KernelUpgrade.installFromTgz(this, KernelUpgrade.offlinePkg(),
+                        line -> progress(dshLog, "    " + line + "\n"));
+                if (oe != null) progress(dshLog, "  离线包跳过: " + oe + "\n");
+            }
+            if (!dshJs.isFile()) {
+                KernelUpgrade.beginInstall(this);
+                try {
+                    String err = PureKernelInstall.install(getApplicationContext(),
+                            new PureKernelInstall.ProgressListener() {
+                                @Override public void onLine(String line) {
+                                    progress(dshLog, "    " + line + "\n");
+                                }
+                                @Override public void onFraction(float f) {
+                                    splashProgress(0.55f + 0.33f * f);
+                                }
+                            });
+                    if (err != null) {
+                        r.append(dshLog);
+                        appendReport("SU 3 失败: " + err + "\n");
+                        onProvisionFailed(new IllegalStateException("DSH 安装失败：" + firstLine(err)));
+                        return;
+                    }
+                } finally {
+                    KernelUpgrade.endInstall(this);
+                }
+            } else {
+                dshLog.append("  DSH 内核已就位，跳过安装\n");
+            }
+            KernelUpgrade.repairExecBits(this);
+            KernelUpgrade.ensureDshLauncher(this);
+            SuRuntime.ensureRuntime(this, base); // 刷新 bin/dsh 包装脚本
+            dshLog.append("  ✅ PASS — DSH 内核就绪\n");
+            r.append(dshLog);
+            appendReport("SU 3 · DSH\n" + dshLog);
+            splashProgress(0.90f);
+
+            // 4. 启动前台服务并秒开 WebView
+            Env.ensureStorageMounts(base);
+            r.append("Phase 2 · 启动 Tdsh—su 极速服务（端口 " + Env.DSH_PORT + "）\n");
+            splashProgress(0.95f);
+            r.append(startWebAndWait());
+            markVerified();
+
+            final String finalText = r.toString();
+            runOnUiThread(() -> {
+                String cur = output.getText().toString();
+                if (sLastFailure != null) output.setText(cur + finalText);
+                else output.setText(cur.replace("检查中…\n", "") + finalText);
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "runSuProvision failed", t);
+            onProvisionFailed(t);
+        }
     }
 
     // ── TEST 10 · 手机存储访问 ────────────────────────────────
@@ -5382,6 +5667,20 @@ public class MainActivity extends Activity {
              * 只在用户明确要装 alpha 时才调用。
              */
             NodeMigrate.cleanupOld(this);   // 只是删残留目录，低优先级、无网络
+            /*
+             * 老用户容器真正迁移到 Node v24.22.3（覆盖 v22 / v23 等任意旧目录）：
+             * 延后 12 秒再在低优先级后台线程启动，不与首屏渲染和启动 IO 争抢；
+             * 迁完验证新 Node + dsh 均可运行才原子替换并重启一次，失败则原地保留旧 Node。
+             */
+            if (!Env.IS_SU && NodeMigrate.pending(this)) {
+                uiHandler.postDelayed(() -> {
+                    try {
+                        if (!isFinishing() && NodeMigrate.pending(MainActivity.this)) {
+                            maybeMigrateNode();
+                        }
+                    } catch (Throwable ignore) { }
+                }, 12_000L);
+            }
             // ⚠️ 内核升级已前移到启动 dsh 之前（runAllTests），绝不在 DSH 运行期间热替换 @deepseek-ai
             // 二分排查：这次起来了 → 刚才放回来的那半数插件是干净的
             bisectOnBootOk();
@@ -6268,10 +6567,38 @@ public class MainActivity extends Activity {
             return HighFps.isPowerSave(MainActivity.this);
         }
 
+        /** 当前系统软键盘是否真的处于弹出状态（基于原生 WindowInsets，精准无误）。 */
+        @android.webkit.JavascriptInterface
+        public boolean isKeyboardVisible() {
+            return imeVisible;
+        }
+
         /** 点加号 / 附件菜单项时主动压住原生软键盘，防止输入框被顶起跳动。 */
         @android.webkit.JavascriptInterface
         public void hideSoftKeyboard() {
             runOnUiThread(MainActivity.this::hideSoftKeyboardOnUi);
+        }
+
+        /** 开启一段原生输入法静默窗口（拦截 Chromium 异步弹键盘，防止点 `+` 后把菜单顶飞）。 */
+        @android.webkit.JavascriptInterface
+        public void suppressSoftKeyboard(int ms) {
+            int clamped = Math.max(200, Math.min(ms, 4000));
+            imeSuppressUntil = android.os.SystemClock.uptimeMillis() + clamped;
+            runOnUiThread(() -> {
+                hideSoftKeyboardOnUi();
+                uiHandler.postDelayed(() -> {
+                    if (android.os.SystemClock.uptimeMillis() < imeSuppressUntil) hideSoftKeyboardOnUi();
+                }, 70L);
+                uiHandler.postDelayed(() -> {
+                    if (android.os.SystemClock.uptimeMillis() < imeSuppressUntil) hideSoftKeyboardOnUi();
+                }, 180L);
+            });
+        }
+
+        /** 用户主动点击输入框文本区时立即解除静默窗口，确保一次点开键盘。 */
+        @android.webkit.JavascriptInterface
+        public void allowSoftKeyboard() {
+            imeSuppressUntil = 0L;
         }
 
         @android.webkit.JavascriptInterface
@@ -6316,6 +6643,51 @@ public class MainActivity extends Activity {
         public void pageThinking(String text) {
             try {
                 DshService.setLiveThinking(text);
+            } catch (Throwable ignore) { }
+        }
+
+        /** 原生硬件麦克风实时收音（兼容旧版 WebView 语音/插件接口）。 */
+        @android.webkit.JavascriptInterface
+        public String micStart(int maxSeconds) {
+            try {
+                return CamMic.startInteractiveMic(getApplicationContext(), maxSeconds);
+            } catch (Throwable t) {
+                return "{\"ok\":false,\"error\":\"" + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        public String micStop() {
+            try {
+                return CamMic.stopInteractiveMic();
+            } catch (Throwable t) {
+                return "{\"ok\":false,\"error\":\"" + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        public String micStatus() {
+            try {
+                return CamMic.interactiveMicStatus();
+            } catch (Throwable t) {
+                return "{\"ok\":false,\"error\":\"" + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        public String micTest() {
+            try {
+                return MicProbe.run(getApplicationContext());
+            } catch (Throwable t) {
+                return "ERROR " + t.getMessage();
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        public void openVoiceCommand(String source) {
+            try {
+                VoiceCommandOverlay.startFromTrigger(getApplicationContext(),
+                        (source == null || source.trim().isEmpty()) ? "页面入口" : source.trim());
             } catch (Throwable ignore) { }
         }
 
@@ -7867,6 +8239,9 @@ public class MainActivity extends Activity {
          * 放在前台才跑：退回后台时前台服务在跑容器，不需要 Activity 操心。
          */
         startHeartbeat();
+        if (Env.IS_SU && sPendingVoiceCmd != null) {
+            uiHandler.postDelayed(() -> tryFlushPendingVoiceCmd(0), 250L);
+        }
     }
 
     @Override
@@ -7902,6 +8277,7 @@ public class MainActivity extends Activity {
         // 注意：这里**不能**杀 dsh 进程 —— 它属于前台服务。
         // 早先的版本在 onDestroy 里 destroy() 它，会导致一退出 App 容器就死。
         // 需要真正停止时用 stopService()。
+        if (sLiveActivity == this) sLiveActivity = null;
         setKeepAwake(false);
         try { unregisterReceiver(screenOffReceiver); } catch (Throwable ignore) { }
         stopHeartbeat();

@@ -81,7 +81,11 @@ public final class IconSwitcher {
      */
     public static synchronized List<Variant> all(Context c) {
         if (sAll == null) {
-            String p = c.getPackageName();
+            // Activity-alias 类名按 namespace（com.dshmobile.probe）解析，
+            // 即使 applicationId 为 com.dshmobile.su，类名仍以 com.dshmobile.probe 开头。
+            String p = IconSwitcher.class.getPackage() != null
+                    ? IconSwitcher.class.getPackage().getName()
+                    : "com.dshmobile.probe";
             List<Variant> l = new ArrayList<>();
             // ── 预置配色：同一只鲸鱼，换背景色 ──
             l.add(v(c, "white", "经典白", GROUP_COLOR, p, R.color.icon_bg_white, R.color.icon_accent_white));

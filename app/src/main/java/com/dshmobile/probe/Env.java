@@ -32,8 +32,12 @@ public final class Env {
      * 这里保留一个同名别名，是免得改所有既有引用点。
      */
     public static final String NODE_DIR = NodeInfo.NODE_DIR;
-    /** dsh web 的监听端口（回环）。 */
-    public static final int DSH_PORT = 3080;
+    /** 是否为独立测试版 Tdsh—su（直跑精简 glibc，免 Ubuntu / 免 proot）。 */
+    public static final boolean IS_SU = BuildConfig.IS_SU_EDITION;
+    /** 共享存储辅助目录（主版 /sdcard/.dsh-phone，Tdsh—su /sdcard/.dsh-su，完全隔离）。 */
+    public static final String SHARED_DIR = "/sdcard/" + BuildConfig.SHARED_DIR_NAME;
+    /** dsh web 的监听端口（回环，主版 3080，Tdsh—su 3088）。 */
+    public static final int DSH_PORT = BuildConfig.DEFAULT_DSH_PORT;
 
     /**
      * 实际使用的端口。默认 {@link #DSH_PORT}，但**被别的进程占用时会自动往后找一个**。
@@ -210,7 +214,8 @@ public final class Env {
             boolean isDsh = (cmd.contains("/bin/dsh") || cmd.contains("@deepseek-ai/dsh"))
                     && cmd.contains("--profile");
             boolean isOurProot = cmd.contains("proot") && cmd.contains(rootfsPath);
-            if (isDsh || isOurProot) {
+            boolean isOurSuLd = IS_SU && cmd.contains("ld-linux-aarch64") && cmd.contains(rootfsPath);
+            if (isDsh || isOurProot || isOurSuLd) {
                 try {
                     android.os.Process.sendSignal(pid, 9);
                     killed++;
@@ -750,11 +755,16 @@ public final class Env {
             File base = base(c);
             String tokenDir = PhoneBridge.tokenDir(c);
             String apiKey = DshService.getApiKey(c);
-            java.util.List<String> args = new java.util.ArrayList<>();
-            args.add("-lc");
-            args.add(script);
-            String[] cmd = containerCommandDetached(base, apiKey, tokenDir, "/usr/bin/bash", args);
-            ProcessBuilder pb = buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
+            ProcessBuilder pb;
+            if (IS_SU) {
+                pb = SuRuntime.buildDirectShellProcess(c, base, script, tokenDir, apiKey);
+            } else {
+                java.util.List<String> args = new java.util.ArrayList<>();
+                args.add("-lc");
+                args.add(script);
+                String[] cmd = containerCommandDetached(base, apiKey, tokenDir, "/usr/bin/bash", args);
+                pb = buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
+            }
             final Process p = pb.start();
             final StringBuilder sb = new StringBuilder();
             Thread reader = new Thread(() -> {
@@ -983,7 +993,7 @@ public final class Env {
      * <p>兜底：插件没装/没加载时，App 仍会在 onPageFinished 里注入同一份补丁；
      * 两条路以 {@code window.__dshMobileUiActive} 互斥，不会重复注册监听器。
      */
-    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.2.tgz";
+    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.4.tgz";
     public static final String MOBILE_UI_NAME = "dsh-mobile-ui";
     /**
      * 随 APK 内置的插件：{tarball 名, 包名}。
@@ -2499,6 +2509,9 @@ public final class Env {
      * <p>{@code bin/sh} 是 merged-/usr 的符号链接，顺手验证符号链接有没有正确还原。
      */
     public static boolean isInstalled(File base) {
+        if (IS_SU) {
+            return SuRuntime.isInstalled(base);
+        }
         return new File(base, "rootfs/usr/bin/bash").exists()
                 && new File(base, "rootfs/usr/bin/env").exists()
                 && new File(base, "rootfs/bin/sh").exists()

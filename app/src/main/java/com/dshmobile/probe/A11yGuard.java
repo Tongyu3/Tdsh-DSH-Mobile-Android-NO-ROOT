@@ -323,7 +323,7 @@ public final class A11yGuard {
     static void trace(String line) {
         synchronized (TRACE_LOCK) {
             try {
-                java.io.File dir = new java.io.File("/sdcard/.dsh-phone");
+                java.io.File dir = new java.io.File(Env.SHARED_DIR);
                 if (!dir.exists()) dir.mkdirs();
                 java.io.File f = new java.io.File(dir, "a11y-guard.log");
                 if (f.length() > 64 * 1024) f.delete();

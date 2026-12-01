@@ -86,7 +86,7 @@ final class InitLog {
 
         // 品牌名
         TextView brand = new TextView(c);
-        brand.setText("Tdsh");
+        brand.setText(BuildConfig.APP_BRAND);
         brand.setTextSize(22f);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
         brand.setTextColor(ink);
@@ -126,7 +126,7 @@ final class InitLog {
         String kVer = KernelUpgrade.installedVersion(c);
         if (kVer == null || kVer.isEmpty()) kVer = KernelUpgrade.BUNDLED_VERSION;
         chipsRow.addView(metaChip(c, "ARM64", base, sub, light, false));
-        chipsRow.addView(metaChip(c, "Ubuntu proot", base, sub, light, false));
+        chipsRow.addView(metaChip(c, Env.IS_SU ? "零 proot · glibc 直跑" : "Ubuntu proot", base, sub, light, false));
         chipsRow.addView(metaChip(c, "DSH " + kVer, base, accent, light, true));
         LinearLayout.LayoutParams crlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);

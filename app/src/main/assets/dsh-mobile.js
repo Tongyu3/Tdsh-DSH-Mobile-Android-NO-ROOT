@@ -219,6 +219,7 @@
     'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"]:not([data-shortcut-modal="sidebar"]):has(>nav){',
     '  width:100vw!important;max-width:100vw!important;',
     '  height:100dvh!important;max-height:100dvh!important;',
+    '  padding-top:var(--dsh-top-pad,0px)!important;box-sizing:border-box!important;',
     '  border-radius:0!important;margin:0!important;',
     '  display:flex!important;flex-direction:row!important;',
     '}',
@@ -306,6 +307,7 @@
     'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [role="dialog"][data-dsh-settings]{',
     '  width:100vw!important;max-width:100vw!important;',
     '  height:100vh!important;max-height:100vh!important;',
+    '  padding-top:var(--dsh-top-pad,0px)!important;box-sizing:border-box!important;',
     '  border-radius:0!important;margin:0!important;',
     '  display:flex!important;flex-direction:row!important;',
     '}',
@@ -530,7 +532,10 @@
      * 于是按钮既看不见也点不到 —— 用户报的「鲸鱼没了、会话打不开」就是它。
      */
     'html[data-dsh-mobile="1"] #dsh-rail-btn{',
-    '  z-index:1200!important;top:56px!important;left:10px!important;',
+    '  z-index:1200!important;left:10px!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] #dsh-rail-btn{',
+    '  top:56px!important;',
     '}',
     /*
      * 隐藏 DSH 的浮动提示气泡（Tooltip 组件的 .bubble）。
@@ -641,7 +646,7 @@
      * 0.2.0 的 rowActions 里还多了「归档会话」「置顶会话」两个内联按钮，
      * 三个图标并排太挤，这里只留「…」（归档/置顶在菜单里也有）。
      */
-    'html[data-dsh-mobile="1"]:not([data-dsh-v22="1"]) [class*="sidebarCol"] [role="treeitem"]:not([aria-expanded]) [class*="rowActions"]{',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [class*="sidebarCol"] [role="treeitem"]:not([aria-expanded]) [class*="rowActions"]{',
     '  display:inline-flex!important;',
     '}',
     /*
@@ -702,7 +707,7 @@
      * 用 --dsh-top-pad（= body 的 padding-top，由 padForStatusBar 每拍写一次）
      * 整体下移同样的距离，横竖屏/不同状态栏高度都自动对齐。
      */
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"] [role="dialog"][data-dsh-page]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]{',
     '  margin-top:var(--dsh-top-pad,32px)!important;',
     '  height:calc(100dvh - var(--dsh-top-pad,32px))!important;',
     '  max-height:calc(100dvh - var(--dsh-top-pad,32px))!important;',
@@ -713,7 +718,7 @@
     'html[data-dsh-mobile="1"] [role="treeitem"] [class*="rowActions"]{',
     '  opacity:1!important;pointer-events:auto!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"] [data-slot="sidebar"] > [role="dialog"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [data-slot="sidebar"] > [role="dialog"]{',
     '  margin-top:-32px!important;height:calc(100% + 32px)!important;max-height:none!important;',
     '}',
     /*
@@ -721,9 +726,9 @@
      * @media (max-width:767px) 没命中时，才会有 data-dsh-force-narrow="1"。
      * 此时把设置弹窗手动掰成原生窄屏的样子：单列 grid、nav 横向 tab、options 吃满宽。
      * 选择器全部用类名通配（不依赖 CSS Module 哈希），不用 :has()；
-     * 弹窗识别沿用 data-dsh-page 标记（settingsDialog() 打的），0.2.1 旧内核逻辑不动。
+     * 弹窗识别沿用 data-dsh-page 标记（settingsDialog() 打的），0.2.1 及更老内核逻辑不动。
      */
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_panel"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_panel"]{',
     '  display:grid!important;',
     '  grid-template-columns:minmax(0,1fr)!important;',
     '  grid-template-rows:auto auto minmax(0,1fr)!important;',
@@ -731,27 +736,27 @@
     '  max-width:none!important;max-height:none!important;',
     '  border-radius:0!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_panel"] > *{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_panel"] > *{',
     '  grid-column:1!important;min-width:0!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_title"],',
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_header"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_title"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_header"]{',
     '  display:flex!important;align-items:center!important;',
     '  width:100%!important;max-width:none!important;box-sizing:border-box!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_nav"],',
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_nav"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
     '  width:100%!important;max-width:none!important;min-width:0!important;box-sizing:border-box!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_navList"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_navList"]{',
     '  display:flex!important;flex-direction:row!important;',
     '  overflow-x:auto!important;overflow-y:hidden!important;',
     '  width:100%!important;max-width:none!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_navList"] button{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_navList"] button{',
     '  flex:1 0 auto!important;min-width:108px!important;justify-content:center!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
     '  padding:0 16px 24px!important;overflow-y:auto!important;',
     '}',
     /*
@@ -770,7 +775,7 @@
      * 于是点保存没反应、页面停在错误态 —— 换到 rc.5 后同一操作正常落盘
      * （见 KernelUpgrade.BUNDLED_VERSION 的说明）。
      */
-    'html[data-dsh-mobile="1"]:not([data-dsh-v22="1"]) [class*="sidebarCol"] [role="treeitem"]:not([aria-expanded]) [class*="rowActions"] button:not([aria-label*="的操作"]){',
+    'html[data-dsh-mobile="1"]:not([data-dsh-v22real="1"]) [class*="sidebarCol"] [role="treeitem"]:not([aria-expanded]) [class*="rowActions"] button:not([aria-label*="的操作"]){',
     '  display:none!important;',
     '}',
     /*
@@ -815,7 +820,7 @@
      * 我们的浮动鲸鱼就**让位**：那个图标由 JS 接管成抽屉开关（见 patchHeaderLeading）。
      * 两个图标叠在同一个像素位置，用户看到的就是"畸形"，点下去还得分不清点到了谁。
      */
-    'html[data-dsh-mobile="1"][data-dsh-v22="1"] body[data-dsh-header-lead="1"] #dsh-rail-btn{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] body[data-dsh-header-lead="1"] #dsh-rail-btn{',
     '  display:none!important;',
     '}',
     /*
@@ -853,7 +858,8 @@
      * 于是 `[data-sidebar-collapsed]` 永远不存在 → 鲸鱼永远被判"抽屉开着"而隐藏，
      * 用户收回抽屉后就再也点不开（2026-11-05 用户报「收回去之后按钮不会出来了」）。
      */
-    'html[data-dsh-mobile="1"][data-dsh-v21="1"] body:not([data-dsh-rail-hidden="1"]) #dsh-rail-btn{',
+    'html[data-dsh-mobile="1"][data-dsh-v21="1"] body:not([data-dsh-rail-hidden="1"]) #dsh-rail-btn,',
+    'html[data-dsh-mobile="1"][data-dsh-v21="1"] body[data-dsh-plugin-open]:not([data-dsh-rail-hidden="1"]) #dsh-rail-btn{',
     '  display:none!important;',
     '}',
   ].join('\n');
@@ -1013,8 +1019,9 @@
       ev.stopPropagation();
       var all = dlg.querySelectorAll('button');
       for (var i = 0; i < all.length; i++) {
-        // 原关闭按钮的文字藏在隐藏 label 里，textContent 仍包含「关闭」
-        if ((all[i].textContent || '').indexOf('关闭') >= 0) { all[i].click(); return; }
+        // 原关闭按钮的文字藏在隐藏 label 里，兼容中英文 locale
+        var txt = (all[i].textContent || '') + ' ' + (all[i].getAttribute('aria-label') || '');
+        if (/关闭|close/i.test(txt) && !all[i].hasAttribute('data-dsh-close')) { all[i].click(); return; }
       }
       // 兜底：多数弹窗支持 Esc 关闭
       document.dispatchEvent(new KeyboardEvent('keydown',
@@ -1247,7 +1254,7 @@
    * （平板走的是上面 patchSidebarExpanded —— 方向正好相反：大屏要常驻。）
    */
   function patchSidebar() {
-    var side = document.querySelector('[class*="sidebarCol"]');
+    var side = document.querySelector('[class*="sidebarCol"]') || document.querySelector('[data-slot="sidebar"]');
     if (!side || !document.body) return;
     var frame = side.parentElement;
     if (frame) frame.setAttribute('data-dsh-frame', '1');   // 供 CSS 定位/加动画
@@ -1296,8 +1303,12 @@
         clone.setAttribute('height', '18');
         btn.appendChild(clone);
       } else {
-        var orig = side.querySelector('button[aria-label*="侧边栏"]');
-        if (orig) btn.innerHTML = orig.innerHTML;   // 兜底：老版本没有品牌标记
+        var orig = side.querySelector('button[aria-label*="侧边栏"], button[aria-label*="sidebar" i]');
+        if (orig && orig.innerHTML) {
+          btn.innerHTML = orig.innerHTML;   // 兜底：老版本没有品牌标记
+        } else {
+          btn.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>';
+        }
       }
       btn.addEventListener('click', function (ev) {
         ev.preventDefault();
@@ -1745,10 +1756,14 @@
         railDiag('v21: 收起（属性）');
         return true;
       }
-      var fr21 = document.querySelector('[data-dsh-frame]');
-      var collapsed21 = !!(fr21 && fr21.hasAttribute('data-sidebar-collapsed'));
+      var fr21 = document.querySelector('[data-dsh-frame]') || document.querySelector('[data-sidebar-collapsed]');
+      var collapsed21 = !!(fr21 && fr21.hasAttribute('data-sidebar-collapsed'))
+                     || !!document.querySelector('[class*="sidebarCol"] [class*="collapsed"]');
       var tog21 = document.querySelector('button[aria-label="打开侧边栏"]')
-               || document.querySelector('[data-slot="sidebar"] button[aria-label*="侧边栏"]');
+               || document.querySelector('button[aria-label="Open sidebar" i]')
+               || document.querySelector('[data-shell-leading] button[aria-label*="侧边栏"], [data-shell-leading] button[aria-label*="sidebar" i]')
+               || document.querySelector('[data-slot="sidebar"] button[aria-label*="侧边栏"], [data-slot="sidebar"] button[aria-label*="sidebar" i]')
+               || document.querySelector('[class*="sidebarCol"] button[aria-label*="侧边栏"], [class*="sidebarCol"] button[aria-label*="sidebar" i]');
       railDiag('v21: 展开（DSH collapsed=' + collapsed21 + '，按钮=' + (tog21 ? '有' : '无') + '）');
       if (collapsed21 && tog21) {
         var prevD21 = railDelegating;
@@ -1900,17 +1915,28 @@
        * 这个 bug 之所以难查：读错了元素却**不报错**，只是静默不动作。
        * 所以下面每一步都留痕，catch 里也留痕（不再吞异常）。
        */
-      var rootEl = document.querySelector('[class*="sidebarCol"] [class*="hHd-Xa_root"]');
-      var dshCollapsed = !!(rootEl && rootEl.className.indexOf('collapsed') >= 0);
+      /*
+       * 低版本内核兼容：不要写死单个 CSS Module 哈希（hHd-Xa_root 会在不同 0.1.x/0.2.0 构建里变化）。
+       * 优先读 frame 上的 data-sidebar-collapsed，再兜底查 sidebarCol 里的 *collapsed* 类名。
+       */
+      var frameEl = document.querySelector('[data-dsh-frame]') || document.querySelector('[data-sidebar-collapsed]');
+      var rootEl = document.querySelector('[class*="sidebarCol"] [class*="_root"]')
+                || document.querySelector('[class*="sidebarCol"] > div');
+      var dshCollapsed = !!(
+        (frameEl && frameEl.hasAttribute('data-sidebar-collapsed'))
+        || (rootEl && /collapsed/i.test(rootEl.className || ''))
+        || document.querySelector('[class*="sidebarCol"] [class*="collapsed"]')
+      );
       /* 我们要收起 → DSH 应当处于 collapsed；要展开 → 不应处于 collapsed */
       var needFlip = (hidden !== dshCollapsed);
       railDiag('  ↳ DSH同步检查: rootEl=' + (rootEl ? 'ok' : 'null')
                + ' dshCollapsed=' + dshCollapsed + ' 目标hidden=' + hidden
                + ' needFlip=' + needFlip);
       if (needFlip) {
-        var tog = (rootEl && rootEl.querySelector('button[aria-label*="侧边栏"]'))
-               || document.querySelector('[class*="sidebarCol"] button[aria-label*="侧边栏"]')
-               || document.querySelector('button[aria-label*="侧边栏"]');
+        var tog = (rootEl && rootEl.querySelector('button[aria-label*="侧边栏"], button[aria-label*="sidebar" i]'))
+               || document.querySelector('[data-shell-leading] button[aria-label*="侧边栏"], [data-shell-leading] button[aria-label*="sidebar" i]')
+               || document.querySelector('[class*="sidebarCol"] button[aria-label*="侧边栏"], [class*="sidebarCol"] button[aria-label*="sidebar" i]')
+               || document.querySelector('button[aria-label*="侧边栏"], button[aria-label*="sidebar" i]');
         railDiag('  ↳ 找到切换按钮: ' + (tog ? ((tog.getAttribute('aria-label') || tog.tagName)) : 'null'));
         if (tog) {
           var prevD = railDelegating;
@@ -1982,7 +2008,7 @@
        * 在那条 return **之前**，见那里的注释。
        */
 
-      var side = t.closest('[class*="sidebarCol"]');
+      var side = t.closest('[class*="sidebarCol"], [data-slot="sidebar"]');
       if (!side) return;
 
       /*
@@ -2099,17 +2125,13 @@
    * 事件委托不改 DOM 结构，风险最小 —— 宁可少改，也不要加不可靠的判断逻辑。
    */
   function drawerOpen() {
-    var side = document.querySelector('[class*="sidebarCol"]');
+    if (document.documentElement.getAttribute('data-dsh-v22real') === '1') {
+      var frReal = document.querySelector('[data-sidebar-drawer]') || document.querySelector('[data-dsh-frame]');
+      return !!(frReal && !frReal.hasAttribute('data-sidebar-collapsed'));
+    }
+    var side = document.querySelector('[class*="sidebarCol"], [data-slot="sidebar"]');
     if (!side) return false;
-    /*
-     * ★ 唯一真相：这个属性。
-     *
-     * 逐帧实测（tools/rail-who-moves.js）确认：
-     *   设 attr=1 → tx=-280（真收起）；清掉 → tx=0（真展开）；
-     *   而点 DSH 自己的按钮 20 次，tx 恒为 0 —— 它的状态**不驱动画面**。
-     * 所以画面状态只能由这个属性表达，别再去读 DSH 的按钮标签。
-     */
-    return !document.body.hasAttribute('data-dsh-rail-hidden');
+    return document.body.getAttribute('data-dsh-rail-hidden') !== '1';
   }
 
   function patchWindowTapToCloseRail() {
@@ -2259,37 +2281,19 @@
        * 而且 **DSH 的状态不驱动画面**（逐帧实测点它 20 次 tx 都是 0）——
        * 点它什么都不会发生，这就是"打不开 / 关不掉"。
        */
-      var railToggle = t.closest('[class*="sidebarCol"] button[aria-label*="侧边栏"]');
+      var railToggle = t.closest('[class*="sidebarCol"] button[aria-label*="侧边栏"], [class*="sidebarCol"] button[aria-label*="sidebar" i], [data-slot="sidebar"] button[aria-label*="侧边栏"], [data-slot="sidebar"] button[aria-label*="sidebar" i]');
       if (railToggle) {
         /*
-         * ★ 0.2.x（data-dsh-v22=1）：**一律放行 DSH 自己的点击**。
-         *
-         * 2026-11-05 线上事故（这个让用户"怎么点都打不开抽屉"，重启也没用）：
-         * 新内核把侧栏开关放进了 sidebarCol 里，而下面这段接管逻辑会
-         * `stopImmediatePropagation()` 把它吃掉，再转去点我们自己找的那个按钮 ——
-         * 0.2.1-rc.5 上那个按钮是 0×0 的隐藏件，点什么都没有。
-         * 实测（CDP，把接管临时关掉）：直接让 DSH 处理，collapsed 立刻翻转、
-         * 13 个会话节点全部渲染出来。所以新内核上唯一正确的做法就是**别管**。
+         * ★ 仅真 0.2.2+（data-dsh-v22real=1）放行 DSH 自己的原生抽屉切换；
+         * 0.1.x / 0.2.0 / 0.2.1-rc.x（v21=1 或旧外壳）由本补丁接管收起，
+         * 否则点侧栏里的「收起侧边栏」会把 DSH 内容缩成窄轨却不写 data-dsh-rail-hidden="1"，
+         * 导致 280px 抽屉死锁在屏幕上关不掉。
          */
-        if (document.documentElement.getAttribute('data-dsh-v22') === '1') return;
+        if (document.documentElement.getAttribute('data-dsh-v22real') === '1') return;
         var rl = railToggle.getAttribute('aria-label') || '';
-        /*
-         * 开关语义：**当前开着 → 这一击应当收起**，即 wantHide = drawerOpen()。
-         * ⚠️ 这里我写错过一次（写成 !drawerOpen()），现象是"点关闭反而想展开"，
-         * 抽屉纹丝不动。布尔值写反靠读代码很容易漏，所以保留打出方向的诊断。
-         */
         var wantHide = drawerOpen();
         railDiag('侧边栏切换按钮被点: aria=' + rl + ' → ' + (wantHide ? '收起' : '展开'));
         requestRail(wantHide, true);
-        /*
-         * ★ 必须把这一击**吃掉**（2026-10-21）。
-         *
-         * 以前这里直接 return，事件继续传给 DSH —— 它的 onClick 立刻把侧边栏切成
-         * `collapsed`，于是内容**在我们滑动的同时**重排：实测 collapsed 在 t=271ms
-         * 翻转，而外层此刻才滑掉 90%，看起来就是"里面的抽屉后回去"。
-         * 现在滑动的时序由 requestRail 统一安排（先滑完、再同步 DSH 内容），
-         * DSH 自己那一次必须挡掉，否则又变回两套动画。
-         */
         ev.stopImmediatePropagation();
         ev.stopPropagation();
         return;
@@ -2297,6 +2301,7 @@
 
       // 以下是"点空白收起"的路径：抽屉本来就是收起的话没什么可收
       if (!drawerOpen()) return;
+      if (document.documentElement.getAttribute('data-dsh-v22real') === '1') return;
 
       /*
        * 说明：侧边栏切换按钮的接管已经**提到所有守卫之前**（见本函数上方），
@@ -2305,25 +2310,14 @@
        */
 
       // 抽屉里的其它点击交给 patchDrawerAutoClose 判（它有"点会话行才收"的细分规则）
-      if (t.closest('[class*="sidebarCol"]')) return;
+      if (t.closest('[class*="sidebarCol"], [data-slot="sidebar"]')) return;
       // 兜底：从抽屉里长按/拖出去的浮层也不该被动到
       if (t.closest('[role="dialog"]')) return;
 
-      /*
-       * ★ 判据是"**点在侧边栏右侧那块可见区域**"，不是"祖先链里有 centerCol"。
-       *
-       * 这一条是真实触摸测出来的（改之前用假事件测，一直测不出来）：
-       * 屏幕上经常盖着**不属于 centerCol 的浮层** —— 例如底部那张提示卡
-       * （`uV2eYG_card`，祖先链是 root/row/card，压根没有 centerCol）。
-       * 用户在它上面点一下，旧的判据判定"这不是对话区"，于是**什么都不做**，
-       * 抽屉就一直开着 —— 用户看到的就是"点空白处回不去／像又弹回来了"。
-       *
-       * 新判据只要求两件事，都不依赖 DOM 结构：
-       *   · 抽屉开着（上面已判）；
-       *   · 点落在侧边栏**右边缘之右**、且在当前视口内。
-       * 结构怎么嵌套、上面盖着什么，都不影响 —— 这正是我们要的"点对话区就收"。
-       */
-      var side = document.querySelector('[class*="sidebarCol"]');
+      var side = (document.documentElement.getAttribute('data-dsh-v21') === '1'
+                  ? document.querySelector('[data-slot="sidebar"] > *')
+                  : null)
+              || document.querySelector('[class*="sidebarCol"]');
       if (!side) return;
       var sr = side.getBoundingClientRect();
       /*
@@ -2399,10 +2393,14 @@
       if (!narrowNow()) return;
       if (Date.now() - railLastTapAt < 450) return;   // 同一次触摸的另一个事件，忽略
       if (!drawerOpen()) return;
+      if (document.documentElement.getAttribute('data-dsh-v22real') === '1') return;
       var t2 = ev.target;
-      if (t2 && t2.closest && t2.closest('[class*="sidebarCol"]')) return;
+      if (t2 && t2.closest && t2.closest('[class*="sidebarCol"], [data-slot="sidebar"]')) return;
       if (t2 && t2.closest && t2.closest('[role="dialog"]')) return;
-      var s2 = document.querySelector('[class*="sidebarCol"]');
+      var s2 = (document.documentElement.getAttribute('data-dsh-v21') === '1'
+                ? document.querySelector('[data-slot="sidebar"] > *')
+                : null)
+            || document.querySelector('[class*="sidebarCol"]');
       if (!s2) return;
       if (ev.clientX <= s2.getBoundingClientRect().right + 2) return;
       if (ev.clientY < 0 || ev.clientY > window.innerHeight) return;
@@ -3314,19 +3312,19 @@ function patchDownloads() {
     if (v22) {
       root.setAttribute('data-dsh-v22', '1');
       /*
-       * 0.2.1-rc.x 与 0.2.2-rc.1 的外壳不是一回事（见样式表里 data-dsh-v21 那段）：
-       * 判据就是 frame 上有没有 data-sidebar-drawer —— 有才是"真抽屉"版本。
+       * 0.2.1-rc.x 与 0.2.2-rc.1+ 的外壳判据：
+       * 直接查 DOM 上的 [data-sidebar-drawer]（不依赖 patchSidebar() 先打 data-dsh-frame，
+       * 消除首帧竞态与宽屏漏判）。
        */
       try {
-        var frD = document.querySelector('[data-dsh-frame]');
-        if (frD && frD.hasAttribute('data-sidebar-drawer')) {
+        var sideNode = document.querySelector('[class*="sidebarCol"]') || document.querySelector('[data-slot="sidebar"]');
+        var frD = document.querySelector('[data-dsh-frame]')
+               || (sideNode ? sideNode.parentElement : null)
+               || document.querySelector('[data-sidebar-drawer]');
+        var hasDrawer = !!(document.querySelector('[data-sidebar-drawer]')
+                        || (frD && frD.hasAttribute('data-sidebar-drawer')));
+        if (hasDrawer) {
           root.removeAttribute('data-dsh-v21');
-          /*
-           * v22real = 「真 0.2.2+ 抽屉外壳」：设置弹窗交还 DSH 原生、
-           * 鲸鱼/插件页等按 0.2.2 的新结构处理。
-           * 0.2.1-rc.x（有 sidebar 无 drawer）不打它 —— 它的设置弹窗
-           * 仍走我们自己的「列表 → 详情」两态（2026-11-26 布局塌陷修复）。
-           */
           root.setAttribute('data-dsh-v22real', '1');
         } else {
           root.setAttribute('data-dsh-v21', '1');
@@ -3415,10 +3413,11 @@ function patchDownloads() {
        * 现在：徽标在 → 藏掉浮动鲸鱼，把徽标本身变成开关；徽标不在 → 浮动鲸鱼照旧。
        */
       try {
-        var lead = document.querySelector('header[class*="header"] > [class*="headerLeading"]');
+        var isReal22 = root.getAttribute('data-dsh-v22real') === '1';
+        var lead = isReal22 ? document.querySelector('header[class*="header"] > [class*="headerLeading"]') : null;
         var lr = lead ? lead.getBoundingClientRect() : null;
-        // 只接管"看着像图标、但本身不可点"的那种（里面已经有 button/a 就不抢）
-        var usable = !!(lr && lr.width >= 20 && lr.height >= 20
+        // 只在真 0.2.2+ 上接管"看着像图标、但本身不可点"的那种（里面已经有 button/a 就不抢）
+        var usable = !!(isReal22 && lr && lr.width >= 20 && lr.height >= 20
                       && !lead.querySelector('button,a,input'));
         var leadVal = usable ? '1' : '0';
         if (document.body && document.body.getAttribute('data-dsh-header-lead') !== leadVal) {
@@ -4249,16 +4248,44 @@ function patchDownloads() {
       } catch (e) { return false; }
     }
 
+    /** 手指点的是不是发送 / 停止按钮（键盘弹起时绝不能拦截或提前收键盘）。 */
+    function isSendButton(node) {
+      try {
+        var el = node && (node.nodeType === 1 ? node : node.parentElement);
+        if (!el || !el.closest) return false;
+        var btn = el.closest('button,[role="button"]');
+        if (!btn) return false;
+        var tp = (btn.getAttribute('type') || '').toLowerCase();
+        if (tp === 'submit') return true;
+        var label = ((btn.getAttribute('aria-label') || '') + ' '
+            + (btn.getAttribute('title') || '') + ' '
+            + (btn.textContent || '')).trim();
+        if (/发送|提交|send|submit|停止|stop|中断|abort/i.test(label)) return true;
+        // 兜底：输入栏右下角最右侧的图标发送键（排除左侧加号/模型/权限等按钮）
+        var comp = btn.closest('[class*="composer" i],[class*="input" i],form,footer');
+        if (comp && btn.querySelector && btn.querySelector('svg')) {
+          var r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+          var cr = comp.getBoundingClientRect ? comp.getBoundingClientRect() : null;
+          if (r && cr && r.width > 12 && r.width <= 68 && cr.width > 160 && (cr.right - r.right) < 40) {
+            return true;
+          }
+        }
+        return false;
+      } catch (e) { return false; }
+    }
+
     /**
      * 手指点的是不是输入区工具栏按钮（如加号 `+`、权限、模型）或 `/` 菜单项（如「文件 file」）。
      * DSH 点 `+` 会自动给 contenteditable 聚焦并插入 `/`，若不抑制输入法，
      * 安卓软键盘会瞬间弹起把输入框和菜单顶飞。
+     * 注意：显式排除发送/停止按钮！
      */
     function isComposerActionTarget(node) {
       try {
         var el = node && (node.nodeType === 1 ? node : node.parentElement);
         if (!el || !el.closest) return false;
         if (isEditorTextTarget(el)) return false;
+        if (isSendButton(el)) return false;
         if (el.closest('[role="menu"],[role="listbox"],[role="menuitem"],[role="option"],'
             + '[data-radix-popper-content-wrapper],[class*="popover" i],[class*="dropdown" i]')) {
           return true;
@@ -4272,9 +4299,12 @@ function patchDownloads() {
       } catch (e) { return false; }
     }
 
-    /** 软键盘是否已经弹出来（看可视视口被顶掉多少，不依赖 DSH 的任何内部状态）。 */
+    /** 软键盘是否已经弹出来（优先读原生 WindowInsets 状态，彻底避免 WebView 随键盘缩放导致的误判）。 */
     function keyboardVisible() {
       try {
+        if (W.DshAndroid && typeof W.DshAndroid.isKeyboardVisible === 'function') {
+          if (W.DshAndroid.isKeyboardVisible()) return true;
+        }
         var vv = W.visualViewport;
         if (!vv) return false;
         return (W.innerHeight - vv.height) > 120;
@@ -4328,6 +4358,26 @@ function patchDownloads() {
       } catch (e) { }
     }
 
+    function suppressNativeIme(ms) {
+      try {
+        if (W.DshAndroid && W.DshAndroid.suppressSoftKeyboard) {
+          W.DshAndroid.suppressSoftKeyboard(ms || 2200);
+        } else {
+          hideNativeIme();
+        }
+      } catch (e) { }
+    }
+
+    function allowNativeIme() {
+      try {
+        if (W.DshAndroid && W.DshAndroid.allowSoftKeyboard) {
+          W.DshAndroid.allowSoftKeyboard();
+        }
+      } catch (e) { }
+    }
+
+    var pendingHideAfterAction = false;
+
     function markGesture(ev) {
       try {
         var now = Date.now();
@@ -4336,12 +4386,14 @@ function patchDownloads() {
         var t = ev && ev.target;
         if (isNavNode(t)) navAt = now;
         if (isEditorTextTarget(t)) {
-          // 用户主动点击输入框文本区：立即恢复输入法，确保一次点开键盘
+          // 用户主动点击输入框文本区：立即解除原生静默并恢复输入法，确保一次点开键盘
           toolbarSuppressUntil = 0;
+          pendingHideAfterAction = false;
+          allowNativeIme();
           var ed = t && t.closest ? t.closest('[contenteditable="true"]') : null;
           var wasSuppressed = restoreComposerIme(ed);
           if (wasSuppressed && ed && document.activeElement === ed) {
-            // 编辑器此前在 inputmode="none" 下已获焦：轻刷一次焦点让 Chromium 重新拉起输入法
+            // 编辑器此前在 inputmode="none" / InputConnection=null 下已获焦：轻刷一次焦点拉起输入法
             setTimeout(function () {
               try {
                 if (W.__dshAllowEditorFocus) W.__dshAllowEditorFocus(1200);
@@ -4352,17 +4404,43 @@ function patchDownloads() {
           }
           return;
         }
-        if (isComposerActionTarget(t) && !keyboardVisible() && !composing) {
+        if (isSendButton(t)) {
+          // 键盘弹出时点发送键：在 mousedown 阻止按钮抢走编辑器焦点，避免键盘提前收起把发送键抽走导致 click 丢失
+          if (ev && ev.type === 'mousedown' && keyboardVisible()) {
+            ev.preventDefault();
+          }
+          return;
+        }
+        if (isComposerActionTarget(t) && !composing) {
           // 点击 `+` / 附件菜单项时禁止拉起软键盘，但保留编辑器焦点以便 `/` 菜单正常展开
-          toolbarSuppressUntil = now + 1800;
+          toolbarSuppressUntil = now + 2200;
           suppressComposerIme(null);
-          hideNativeIme();
+          if (!keyboardVisible()) {
+            // 键盘原本没开：立即挂原生静默窗口，彻底阻断 Chromium 异步弹键盘把选择框顶飞
+            suppressNativeIme(2200);
+          } else {
+            // 键盘原本开着：绝不在 pointerdown 立刻收键盘（否则按钮会下移导致点不到），等 click 落地后再收起并静默
+            pendingHideAfterAction = true;
+            if (ev && ev.type === 'mousedown') ev.preventDefault();
+          }
         }
       } catch (e) { }
     }
     ['pointerdown', 'touchstart', 'mousedown', 'keydown', 'input'].forEach(function (t) {
       try { document.addEventListener(t, markGesture, true); } catch (e) { }
     });
+    try {
+      document.addEventListener('click', function (ev) {
+        if (!pendingHideAfterAction) return;
+        pendingHideAfterAction = false;
+        var t = ev && ev.target;
+        if (isComposerActionTarget(t) && !isSendButton(t)) {
+          toolbarSuppressUntil = Date.now() + 2200;
+          suppressComposerIme(null);
+          setTimeout(function () { suppressNativeIme(2200); }, 20);
+        }
+      }, true);
+    } catch (e) { }
     try {
       document.addEventListener('focusout', function (ev) {
         var el = ev && ev.target;
@@ -4406,13 +4484,14 @@ function patchDownloads() {
         if (now < toolbarSuppressUntil && !composing && !inFloating(el)) {
           // 由 `+` / 工具栏按钮引发的聚焦：保持焦点不关菜单，但锁定 inputmode="none" 并压住原生软键盘
           suppressComposerIme(el);
-          hideNativeIme();
+          suppressNativeIme(1600);
           return;
         }
         if (keyboardVisible()) return;                 // ① 键盘已经弹着，拦它只会丢字
         if (composing) return;                         // ② 组词中
         if (inFloating(el)) return;                    // ③ 弹窗 / 面板 / 提问卡
         if (now < allowUntil) return;                  // ④ 我们自己开的窗口
+        if (W.__dshAllowVoiceFocusUntil && now < W.__dshAllowVoiceFocusUntil) return; // ④b 悬浮语音指令注入
         if (now - typingAt < 1200) return;             // ⑤ 正在打字
         if (now - navAt < 1600) { kick(el, now, 'nav'); return; }      // ⑥ 翻会话后的脚本聚焦
         if (now - lastGestureAt < 900) return;         // ⑤ 刚有真实手势 —— 用户要的
@@ -4989,6 +5068,85 @@ function patchDownloads() {
       return typeof prevBack === 'function' ? prevBack.apply(this, arguments) : 'false';
     };
   })();
+
+  /**
+   * 悬浮球 / 原子岛长按语音指令直投入口：
+   * 将识别好的文本填入 DSH 聊天输入框（兼容 Lexical contenteditable 与普通 textarea），
+   * 并按需自动点击发送按钮命令 DSH 立刻执行。
+   */
+  W.__dshVoiceCommand = function (text, autoSend) {
+    try {
+      var msg = String(text || '').trim();
+      if (!msg) return 'EMPTY';
+      // 找到可见的聊天输入框（优先 contenteditable，其次 textarea）
+      var editors = document.querySelectorAll('[contenteditable="true"], textarea');
+      var target = null;
+      for (var i = editors.length - 1; i >= 0; i--) {
+        var el = editors[i];
+        var r = el.getBoundingClientRect();
+        if (r.width > 40 && r.height > 16) { target = el; break; }
+      }
+      if (!target) return 'NO_EDITOR';
+
+      // 临时放行键盘焦点保护，确保程序化 focus 生效
+      W.__dshAllowVoiceFocusUntil = Date.now() + 2000;
+      target.focus();
+
+      if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+        var proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+        if (proto && proto.set) proto.set.call(target, msg);
+        else target.value = msg;
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        // Lexical / Slate / ProseMirror：选中当前内容并用 execCommand('insertText') 触发真实编辑器事务
+        try {
+          var sel = window.getSelection();
+          var range = document.createRange();
+          range.selectNodeContents(target);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } catch (e) {}
+        var ok = false;
+        try { ok = document.execCommand('insertText', false, msg); } catch (e) {}
+        if (!ok) {
+          target.textContent = msg;
+          target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: msg }));
+        }
+      }
+
+      if (autoSend !== false) {
+        setTimeout(function () {
+          try {
+            // 在编辑器附近的表单/输入容器内寻找发送按钮
+            var scope = target;
+            var sendBtn = null;
+            var SEND_SEL = 'button[type="submit"], button[aria-label*="发送"], button[aria-label*="Send"], button[title*="发送"], button[title*="Send"]';
+            for (var k = 0; k < 8 && scope; k++) {
+              if (scope.querySelector) {
+                var cands = scope.querySelectorAll(SEND_SEL);
+                for (var c = cands.length - 1; c >= 0; c--) {
+                  var b = cands[c];
+                  var br = b.getBoundingClientRect();
+                  if (br.width > 12 && br.height > 12 && !b.disabled) { sendBtn = b; break; }
+                }
+                if (sendBtn) break;
+              }
+              scope = scope.parentElement;
+            }
+            if (sendBtn) {
+              sendBtn.click();
+            } else {
+              // 兜底：向输入框派发 Enter 提交
+              target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+            }
+          } catch (e) {}
+        }, 160);
+      }
+      return 'OK';
+    } catch (e) {
+      return 'ERR:' + e;
+    }
+  };
 
   apply();
 

@@ -47,7 +47,7 @@ public final class SessionBackup {
 
     /** 备份根目录：共享存储，与容器和 App 私有目录都无关。 */
     public static File root() {
-        return new File("/sdcard/.dsh-phone/backup");
+        return new File(Env.SHARED_DIR + "/backup");
     }
 
     /** 单次备份的体积上限（足够装几万个会话 JSON，又能防止意外塞爆存储）。 */

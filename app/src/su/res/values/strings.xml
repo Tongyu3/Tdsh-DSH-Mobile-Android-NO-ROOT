@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tdsh—su</string>
+    <string name="notif_listener_label">Tdsh—su 手机感知（通知事件）</string>
+    <string name="a11y_summary">让 Tdsh—su 操作你指定的应用</string>
+    <string name="a11y_desc">仅供 Tdsh—su（独立测试版）在你勾选的应用内执行点击、滑动与文字输入。白名单之外的应用一律拒绝，不会读取其界面内容。不涉及 root，也不修改系统任何设置，可随时关闭。</string>
+</resources>

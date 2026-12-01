@@ -53,11 +53,11 @@ public final class Surface {
     private static final Deque<String[]> EVENTS = new ArrayDeque<>();
 
     public static File file() {
-        return new File("/sdcard/.dsh-phone/surface.json");
+        return new File(Env.SHARED_DIR + "/surface.json");
     }
 
     public static File mdFile() {
-        return new File("/sdcard/.dsh-phone/surface.md");
+        return new File(Env.SHARED_DIR + "/surface.md");
     }
 
     private static SharedPreferences prefs(Context c) {

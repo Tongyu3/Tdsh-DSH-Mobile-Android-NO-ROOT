@@ -55,8 +55,13 @@ public final class MicProbe {
                 Thread.sleep(250);
                 short[] buf = new short[Math.max(1, min)];
                 int n = rec.read(buf, 0, buf.length);
+                int pk = n > 0 ? CamMic.peakOf(buf, n) : 0;
+                double db = n > 0 ? CamMic.rmsDbOf(buf, n) : -90.0;
                 sb.append("  读取: ").append(n).append(" 个采样")
-                  .append(n > 0 ? "  ✓ 原生录音可用" : "  ✗ 读不到数据（可能被静音/占用）")
+                  .append(n > 0
+                          ? ("  peak=" + pk + " rms=" + String.format(java.util.Locale.US, "%.1fdB", db)
+                             + (pk >= 12 ? "  ✓ 原生真实收音可用" : "  ⚠ 读到全静音（可能处于后台被系统静音或无环境声）"))
+                          : "  ✗ 读不到数据（可能被静音/占用）")
                   .append('\n');
             } catch (Throwable t) {
                 // SecurityException 说明权限层面被拒；其它异常是设备/策略层面

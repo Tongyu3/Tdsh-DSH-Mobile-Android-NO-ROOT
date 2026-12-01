@@ -39,6 +39,25 @@ public final class Changelog {
 
     /** 全部记录，**新的在最前面**。 */
     private static final List<Entry> ALL = new ArrayList<>();
+    /** Tdsh—su 独立测试版专属更新日志（与主版版本号彻底隔离）。 */
+    private static final List<Entry> SU_ALL = new ArrayList<>();
+
+    static {
+        SU_ALL.add(new Entry(2, "0.1.1-su",
+                "修复：**麦克风真实收音与新架构全链路适配** —— 全面适配零 proot 架构下的 `/mic`（含 `op=start|stop|status` 与最长 60s 录音超时放宽）、`/mictest`、`phone mic/mictest/cam` CLI、`fetch`/`net`/`exec` 端口与路径透明路由、以及主界面与悬浮球 WebView 麦克风授权桥。",
+                "修复：**长按悬浮球/原子岛收音与底部双用气泡升级** —— 同步正式版独立任务栈透明底部语音/文字双用气泡（`taskAffinity=\"\"` + `singleInstance` + 后台静默投递，全程不拉回主界面），硬件 `AudioRecord` 直采 + 3 柱实时声波 + 点击即打字 + 内置 `sherpa-onnx` 离线中文识别（一键安装 SenseVoice int8），同步随包升级 `dsh-mobile-ui@1.0.4`。",
+                "优化：**悬浮球与原子岛展示 DSH 真实思考过程并同步紧凑灵动岛比例** —— 同步正式版紧凑展开原子岛（268dp 宽 / 76dp 可拖拉思考区 / 精简头部），配合 `su-preload.cjs` 无侵入旁路采集模型 SSE 思考流与工具调用（切后台也实时同步），悬浮球气泡与原子岛全面展示 DSH 思考过程，不再用容器状态充数。",
+                "改动：Tdsh—su 版本号 0.1.1-su（第 2 版）"));
+        SU_ALL.add(new Entry(1, "0.1.0-su",
+                "新增：**独立测试分支 Tdsh—su** —— 独立包名（com.dshmobile.su）、独立端口（3088 / 3199）与共享目录（/sdcard/.dsh-su），可与主版 Tdsh 同机并存、互不覆盖。",
+                "新增：**零 Ubuntu · 零 proot 极速直跑引擎** —— 内置 Android 补丁版精简 arm64 glibc，直接原速拉起官方 Node 24 与 DSH 0.2.2-rc.5，摆脱 ptrace 开销，实测冷启动 ~3 秒秒开。",
+                "新增：**长按悬浮球 & 原子岛语音指令** —— 任意应用上方长按悬浮球或原子岛直接收音，实时声波与流式文本显现 + 意图分析标签，自动倒计时或一键命令 DSH 执行。",
+                "新增：**切网自动回收僵尸连接（#1）** —— 监听 Android 默认网络切换并推进代次，自动清理失效空闲外网连接、卡死流 20 秒宽限回收，回环地址不受影响。",
+                "新增：**双栈 DNS 兼容与 Android 实时 DNS（#2）** —— 实时同步系统 DNS，支持 auto / ipv4 / native 三模式切换，并提供宿主解析兜底（覆盖私有 DNS / VPN / DNS64）。",
+                "新增：**私有目录免 Root 直读（#5）** —— 通过 SAF DocumentsProvider 在 MT 管理器与系统「文件」侧栏直接浏览、备份和编辑「Tdsh—su 数据与会话」及运行环境。",
+                "撤掉：**开屏动画** —— 极速版直接跳过开屏动画，启动后无遮挡直达界面。",
+                "改动：Tdsh—su 版本号 0.1.0-su（第 1 版）"));
+    }
 
     static {
         /*
@@ -52,6 +71,13 @@ public final class Changelog {
          * 开发期反复迭代（开屏动画做了 7 版、抽屉修了十几轮），没有单独发版，
          * 所以不强行凑条目 —— 那些用户没见过的中间态写进来只会造成困惑。
          */
+        ALL.add(new Entry(111, "0.4.10.4",
+                "修复：**输入法弹出时点发送键发不出去（要先关输入法）** —— 以前键盘弹起时 WebView 会随内容区一起缩高，前端误以为键盘未弹起，导致手指一碰发送键就被提前收起键盘、把按钮抽走取消了点击。现已改为读取原生 WindowInsets 实时判断键盘状态，并显式豁免发送键，弹着键盘点一下直接发送。",
+                "修复：**点加号 `+` 加文件/指令时输入法自动弹起把选择框顶飞** —— 新增原生 `WebView.onCreateInputConnection` + `WindowInsets` 联合输入法静默窗口，彻底拦住 Chromium 异步拉起软键盘，点 `+` 选文件/指令时选择框稳在底部不再乱跳；点击文本输入区时立即解除静默一次拉起键盘。",
+                "优化：**真正完成老用户容器的 Node v24.22.3 自动迁移（兼容 Node 22 / 23 等旧版）** —— 扩展 `NodeMigrate` 自动识别 `rootfs/opt` 下任意旧版 `node-v*` 目录（不再漏掉 Node 23），服务就绪 12 秒后在低优先级后台自动完成无损搬迁与自检，不拖慢启动；迁完后自动清理旧目录。",
+                "新增：**长按悬浮球与原子岛语音收音指令** —— 任意应用上方长按悬浮球或原子岛即可进入收音，实时声波 + 流式文本显现与意图分析，倒计时自动或一键命令 DSH 执行。内置插件同步升至 `dsh-mobile-ui@1.0.4`。",
+                "改动：版本号 0.4.10.4（第 111 版）"));
+
         ALL.add(new Entry(110, "0.4.10.3",
                 "修复：**从插件页按返回后，对话会先闪到别的会话再刷新回来** —— "
                         + "早期为了兼容 0.2.0 老内核，返回逻辑无条件先切到另一条会话、900ms 后再切回原会话。"
@@ -847,14 +873,19 @@ public final class Changelog {
 
     private Changelog() { }
 
+    private static List<Entry> activeList() {
+        return Env.IS_SU ? SU_ALL : ALL;
+    }
+
     /** 全部记录，新的在前。 */
     public static List<Entry> all() {
-        return Collections.unmodifiableList(ALL);
+        return Collections.unmodifiableList(activeList());
     }
 
     /** 当前版本（读不到就返回 null）。 */
     public static Entry current() {
-        return ALL.isEmpty() ? null : ALL.get(0);
+        List<Entry> list = activeList();
+        return list.isEmpty() ? null : list.get(0);
     }
 
     /**
@@ -869,7 +900,7 @@ public final class Changelog {
             if (current() != null) out.add(current());
             return out;
         }
-        for (Entry e : ALL) {
+        for (Entry e : activeList()) {
             if (e.code > fromCode) out.add(e);
         }
         return out;

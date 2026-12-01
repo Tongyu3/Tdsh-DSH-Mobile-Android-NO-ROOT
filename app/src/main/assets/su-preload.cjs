@@ -1,0 +1,1110 @@
+'use strict';
+/**
+ * Tdsh—su unified Node preload (NODE_OPTIONS=--require=<rootfs>/etc/su-preload.cjs)
+ *
+ * Modules:
+ *   1. Bare-Android Runtime Shims (active when TDSH_SU_BARE=1):
+ *      - os.userInfo() polyfill (Android has no /etc/passwd)
+ *      - fs.link / fs.linkSync / fs.promises.link EACCES/EPERM fallback (replaces proot --link2symlink)
+ *      - child_process rewriter (routes /bin/bash, /bin/sh, node, and glibc ELFs through ld-linux-aarch64.so.1 / busybox)
+ *      - container path & bridge port shim (/run/dsh-phone/token, /sdcard/.dsh-phone, /app-data, 127.0.0.1:3099 -> 3199)
+ *   2. Dual-Stack DNS Compat + Android Live DNS + Host /net/resolve Fallback (TDSH_DNS_MODE=auto|ipv4|native)
+ *   3. Network-Switch Zombie Socket Recycler via undici diagnostics_channel (TDSH_NET_EPOCH!=0)
+ */
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const dns = require('node:dns');
+const http = require('node:http');
+const net = require('node:net');
+const childProcess = require('node:child_process');
+const diagnosticsChannel = require('node:diagnostics_channel');
+const { promisify } = require('node:util');
+const mod = require('node:module');
+
+const PRELOAD_MARKER = Symbol.for('tdsh.su.preload.v1');
+if (globalThis[PRELOAD_MARKER]) {
+  return;
+}
+globalThis[PRELOAD_MARKER] = true;
+
+const IS_BARE = process.env.TDSH_SU_BARE === '1';
+const ROOTFS = process.env.TDSH_ROOTFS || '';
+const LD_SO = process.env.TDSH_LD_SO || (ROOTFS ? path.join(ROOTFS, 'lib', 'ld-linux-aarch64.so.1') : '');
+const LIB_DIR = process.env.TDSH_LIB_DIR || (ROOTFS ? path.join(ROOTFS, 'lib') : '');
+const BUSYBOX = ROOTFS ? path.join(ROOTFS, 'bin', 'busybox') : '';
+const BASH_REAL = ROOTFS ? path.join(ROOTFS, 'libexec', 'bash.real') : '';
+const NODE_REAL = process.env.TDSH_NODE_BIN || '';
+const APP_BASE = process.env.TDSH_APP_BASE || '';
+const SHARED_DIR = process.env.TDSH_SHARED_DIR || '';
+const BRIDGE_PORT = parseInt(process.env.DSH_PHONE_PORT || '3099', 10) || 3099;
+const TOKEN_FILE = process.env.DSH_PHONE_TOKEN_FILE || '';
+const RESOLV_FILE = process.env.TDSH_RESOLV_FILE || (ROOTFS ? path.join(ROOTFS, 'etc', 'resolv.conf') : '');
+
+// Keep pristine originals before any shims wrap them
+const origFsReadFileSync = fs.readFileSync.bind(fs);
+const origFsStatSync = fs.statSync.bind(fs);
+const origFsOpenSync = fs.openSync.bind(fs);
+const origFsReadSync = fs.readSync.bind(fs);
+const origFsCloseSync = fs.closeSync.bind(fs);
+const origHttpRequest = http.request.bind(http);
+const origHttpGet = http.get.bind(http);
+
+// ============================================================================
+// MODULE 1: BARE-ANDROID RUNTIME SHIMS (zero Ubuntu, zero proot)
+// ============================================================================
+if (IS_BARE) {
+  // 1a. os.userInfo() polyfill when /etc/passwd does not exist on Android
+  const origUserInfo = os.userInfo.bind(os);
+  os.userInfo = function userInfo(options) {
+    try {
+      return origUserInfo(options);
+    } catch (_err) {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+      const gid = typeof process.getgid === 'function' ? process.getgid() : 0;
+      const homedir = process.env.HOME || (ROOTFS ? path.join(ROOTFS, 'root') : '/');
+      const shell = process.env.SHELL || (ROOTFS ? path.join(ROOTFS, 'bin', 'sh') : '/system/bin/sh');
+      const enc = options && options.encoding;
+      if (enc === 'buffer') {
+        return {
+          uid,
+          gid,
+          username: Buffer.from('root'),
+          homedir: Buffer.from(homedir),
+          shell: Buffer.from(shell),
+        };
+      }
+      return { uid, gid, username: 'root', homedir, shell };
+    }
+  };
+
+  // 1b. fs.link SELinux EACCES/EPERM fallback (replaces proot --link2symlink)
+  const origLink = fs.link.bind(fs);
+  const origLinkSync = fs.linkSync.bind(fs);
+  const origPromisesLink = fs.promises.link.bind(fs.promises);
+  const isLinkDenied = (e) => e && (e.code === 'EACCES' || e.code === 'EPERM' || e.code === 'EXDEV');
+
+  fs.linkSync = function linkSync(existingPath, newPath) {
+    try {
+      return origLinkSync(existingPath, newPath);
+    } catch (err) {
+      if (!isLinkDenied(err)) throw err;
+      try {
+        return fs.symlinkSync(existingPath, newPath);
+      } catch (_symErr) {
+        return fs.copyFileSync(existingPath, newPath);
+      }
+    }
+  };
+
+  fs.link = function link(existingPath, newPath, cb) {
+    return origLink(existingPath, newPath, (err) => {
+      if (!err || !isLinkDenied(err)) return cb && cb(err);
+      fs.symlink(existingPath, newPath, (symErr) => {
+        if (!symErr) return cb && cb(null);
+        fs.copyFile(existingPath, newPath, cb);
+      });
+    });
+  };
+
+  fs.promises.link = async function promisesLink(existingPath, newPath) {
+    try {
+      return await origPromisesLink(existingPath, newPath);
+    } catch (err) {
+      if (!isLinkDenied(err)) throw err;
+      try {
+        return await fs.promises.symlink(existingPath, newPath);
+      } catch (_symErr) {
+        return await fs.promises.copyFile(existingPath, newPath);
+      }
+    }
+  };
+
+  // 1c. Container path rewrite for bundled Tdsh plugins (dsh-phone / dsh-vscreen / dsh-tts)
+  function rewriteContainerPath(p) {
+    if (typeof p !== 'string' || !p.startsWith('/')) return p;
+    if (TOKEN_FILE && (p === '/run/dsh-phone/token' || p === '/run/dsh-phone/token/')) {
+      return TOKEN_FILE;
+    }
+    if (SHARED_DIR && SHARED_DIR !== '/sdcard/.dsh-phone') {
+      if (p === '/sdcard/.dsh-phone') return SHARED_DIR;
+      if (p.startsWith('/sdcard/.dsh-phone/')) {
+        return SHARED_DIR + p.slice('/sdcard/.dsh-phone'.length);
+      }
+    }
+    if (APP_BASE) {
+      if (p === '/app-data') return APP_BASE;
+      if (p.startsWith('/app-data/')) {
+        return APP_BASE + p.slice('/app-data'.length);
+      }
+    }
+    if (ROOTFS) {
+      if (p === '/etc/resolv.conf' && RESOLV_FILE) return RESOLV_FILE;
+      if (p === '/etc/ssl/certs/ca-certificates.crt') {
+        return path.join(ROOTFS, 'etc', 'ssl', 'certs', 'ca-certificates.crt');
+      }
+    }
+    return p;
+  }
+
+  for (const fn of [
+    'readFileSync', 'readFile', 'writeFileSync', 'writeFile', 'appendFileSync', 'appendFile',
+    'existsSync', 'statSync', 'stat', 'lstatSync', 'lstat', 'mkdirSync', 'mkdir',
+    'readdirSync', 'readdir', 'unlinkSync', 'unlink', 'openSync', 'open', 'accessSync', 'access',
+  ]) {
+    const orig = fs[fn];
+    if (typeof orig === 'function') {
+      fs[fn] = function wrappedFsPath(p, ...rest) {
+        return orig.call(fs, rewriteContainerPath(p), ...rest);
+      };
+    }
+  }
+  for (const fn of [
+    'readFile', 'writeFile', 'appendFile', 'stat', 'lstat', 'mkdir', 'readdir', 'unlink', 'open', 'access',
+  ]) {
+    const orig = fs.promises[fn];
+    if (typeof orig === 'function') {
+      fs.promises[fn] = function wrappedFsPromisesPath(p, ...rest) {
+        return orig.call(fs.promises, rewriteContainerPath(p), ...rest);
+      };
+    }
+  }
+
+  // 1d. Redirect loopback bridge port 3099 -> BRIDGE_PORT (3199) for bundled plugins
+  if (BRIDGE_PORT !== 3099) {
+    function rewriteBridgeReqArgs(args) {
+      if (!args.length) return args;
+      const first = args[0];
+      if (typeof first === 'string' && /^https?:\/\/(127\.0\.0\.1|localhost):3099(\/|\?|$)/.test(first)) {
+        const copy = args.slice();
+        copy[0] = first.replace(':3099', ':' + BRIDGE_PORT);
+        return copy;
+      }
+      if (first instanceof URL && (first.hostname === '127.0.0.1' || first.hostname === 'localhost') && String(first.port) === '3099') {
+        const u = new URL(first.href);
+        u.port = String(BRIDGE_PORT);
+        const copy = args.slice();
+        copy[0] = u;
+        return copy;
+      }
+      if (first && typeof first === 'object') {
+        const host = first.hostname || first.host || '127.0.0.1';
+        if ((host === '127.0.0.1' || host === 'localhost') && Number(first.port) === 3099) {
+          const copy = args.slice();
+          copy[0] = Object.assign({}, first, { port: BRIDGE_PORT });
+          return copy;
+        }
+      }
+      return args;
+    }
+    http.request = function wrappedHttpRequest(...args) {
+      return origHttpRequest(...rewriteBridgeReqArgs(args));
+    };
+    http.get = function wrappedHttpGet(...args) {
+      return origHttpGet(...rewriteBridgeReqArgs(args));
+    };
+
+    // Also rewrite raw TCP connections to 127.0.0.1:3099 / localhost:3099 -> BRIDGE_PORT
+    const origSocketConnect = net.Socket.prototype.connect;
+    net.Socket.prototype.connect = function wrappedSocketConnect(...args) {
+      try {
+        if (args.length && args[0] && typeof args[0] === 'object') {
+          const opts = Array.isArray(args[0]) ? args[0][0] : args[0];
+          if (opts && typeof opts === 'object' && Number(opts.port) === 3099) {
+            const h = opts.host || opts.hostname || '127.0.0.1';
+            if (h === '127.0.0.1' || h === 'localhost' || h === '::1') {
+              opts.port = BRIDGE_PORT;
+            }
+          }
+        } else if (typeof args[0] === 'number' && args[0] === 3099) {
+          const h = typeof args[1] === 'string' ? args[1] : '127.0.0.1';
+          if (h === '127.0.0.1' || h === 'localhost' || h === '::1') {
+            args[0] = BRIDGE_PORT;
+          }
+        }
+      } catch (_e) {}
+      return origSocketConnect.apply(this, args);
+    };
+  }
+
+  // 1e. child_process rewriter: translate /bin/bash, /bin/sh, node, and glibc ELFs
+  const elfCache = new Map();
+  function needsGlibcLoader(binPath) {
+    if (!binPath || !LD_SO || !LIB_DIR) return false;
+    if (binPath === LD_SO || binPath === BUSYBOX) return false;
+    if (elfCache.has(binPath)) return elfCache.get(binPath);
+    let result = false;
+    try {
+      const st = origFsStatSync(binPath);
+      if (st.isFile() && st.size > 64) {
+        const fd = origFsOpenSync(binPath, 'r');
+        try {
+          const buf = Buffer.alloc(4096);
+          const n = origFsReadSync(fd, buf, 0, buf.length, 0);
+          if (n >= 64 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
+            const head = buf.slice(0, n).toString('latin1');
+            if (head.includes('ld-linux-aarch64.so.1') || head.includes('ld-linux.so')) {
+              result = true;
+            }
+          }
+        } finally {
+          origFsCloseSync(fd);
+        }
+      }
+    } catch (_e) {
+      result = false;
+    }
+    if (elfCache.size > 256) elfCache.clear();
+    elfCache.set(binPath, result);
+    return result;
+  }
+
+  function resolveExecTarget(cmd, args, options) {
+    if (typeof cmd !== 'string' || !ROOTFS) return { cmd, args, options };
+    const safeArgs = Array.isArray(args) ? args.slice() : [];
+    let opts = options;
+
+    // Normalize shell option: never let Node fall back to missing /bin/sh
+    if (opts && typeof opts === 'object') {
+      if (opts.shell === true || opts.shell === '/bin/sh' || opts.shell === '/usr/bin/sh') {
+        opts = Object.assign({}, opts, { shell: path.join(ROOTFS, 'bin', 'sh') });
+      } else if (opts.shell === '/bin/bash' || opts.shell === '/usr/bin/bash') {
+        opts = Object.assign({}, opts, { shell: path.join(ROOTFS, 'bin', 'bash') });
+      }
+    }
+
+    // If options.shell is truthy, Node runs cmd inside the shell — don't rewrite cmd into ld.so argv
+    if (opts && opts.shell) {
+      return { cmd, args: safeArgs, options: opts };
+    }
+
+    if (cmd === '/bin/sh' || cmd === '/usr/bin/sh' || cmd === 'sh') {
+      return { cmd: '/system/bin/sh', args: safeArgs, options: opts };
+    }
+    if (cmd === '/bin/bash' || cmd === '/usr/bin/bash' || cmd === 'bash') {
+      if (LD_SO && LIB_DIR && BASH_REAL) {
+        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, BASH_REAL, ...safeArgs], options: opts };
+      }
+    }
+    if (cmd === 'node' || cmd === '/usr/bin/node' || cmd === '/usr/local/bin/node' || (NODE_REAL && cmd === NODE_REAL)) {
+      if (LD_SO && LIB_DIR && NODE_REAL) {
+        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, ...safeArgs], options: opts };
+      }
+    }
+    if (cmd.startsWith('/') && needsGlibcLoader(cmd)) {
+      return { cmd: LD_SO, args: ['--library-path', LIB_DIR, cmd, ...safeArgs], options: opts };
+    }
+    return { cmd, args: safeArgs, options: opts };
+  }
+
+  const origSpawn = childProcess.spawn.bind(childProcess);
+  const origSpawnSync = childProcess.spawnSync.bind(childProcess);
+  const origExecFile = childProcess.execFile.bind(childProcess);
+  const origExecFileSync = childProcess.execFileSync.bind(childProcess);
+  const origExec = childProcess.exec.bind(childProcess);
+  const origExecSync = childProcess.execSync.bind(childProcess);
+  const origFork = childProcess.fork.bind(childProcess);
+
+  childProcess.spawn = function wrappedSpawn(cmd, args, options) {
+    if (args && !Array.isArray(args)) {
+      options = args;
+      args = [];
+    }
+    const r = resolveExecTarget(cmd, args, options);
+    return origSpawn(r.cmd, r.args, r.options);
+  };
+
+  childProcess.spawnSync = function wrappedSpawnSync(cmd, args, options) {
+    if (args && !Array.isArray(args)) {
+      options = args;
+      args = [];
+    }
+    const r = resolveExecTarget(cmd, args, options);
+    return origSpawnSync(r.cmd, r.args, r.options);
+  };
+
+  childProcess.execFile = function wrappedExecFile(file, args, options, callback) {
+    let a = args, o = options, cb = callback;
+    if (typeof a === 'function') { cb = a; a = []; o = undefined; }
+    else if (a && !Array.isArray(a)) { cb = o; o = a; a = []; }
+    else if (typeof o === 'function') { cb = o; o = undefined; }
+    const r = resolveExecTarget(file, a, o);
+    return cb ? origExecFile(r.cmd, r.args, r.options, cb) : origExecFile(r.cmd, r.args, r.options);
+  };
+
+  childProcess.execFileSync = function wrappedExecFileSync(file, args, options) {
+    if (args && !Array.isArray(args)) { options = args; args = []; }
+    const r = resolveExecTarget(file, args, options);
+    return origExecFileSync(r.cmd, r.args, r.options);
+  };
+
+  function rewriteShellCommand(command) {
+    if (typeof command !== 'string' || !command) return command;
+    let out = command;
+    if (TOKEN_FILE && out.includes('/run/dsh-phone/token')) {
+      out = out.replace(/\/run\/dsh-phone\/token/g, TOKEN_FILE);
+    }
+    if (BRIDGE_PORT !== 3099 && out.includes(':3099')) {
+      out = out.replace(/(127\.0\.0\.1|localhost):3099\b/g, '$1:' + BRIDGE_PORT);
+    }
+    if (SHARED_DIR && SHARED_DIR !== '/sdcard/.dsh-phone' && out.includes('/sdcard/.dsh-phone')) {
+      out = out.replace(/\/sdcard\/\.dsh-phone/g, SHARED_DIR);
+    }
+    return out;
+  }
+
+  childProcess.exec = function wrappedExec(command, options, callback) {
+    let o = options, cb = callback;
+    if (typeof o === 'function') { cb = o; o = {}; }
+    const shell = (o && o.shell && o.shell !== '/bin/sh') ? o.shell : (ROOTFS ? path.join(ROOTFS, 'bin', 'sh') : '/system/bin/sh');
+    const nextOpts = Object.assign({}, o || {}, { shell });
+    const cmdStr = rewriteShellCommand(command);
+    return cb ? origExec(cmdStr, nextOpts, cb) : origExec(cmdStr, nextOpts);
+  };
+
+  childProcess.execSync = function wrappedExecSync(command, options) {
+    const o = options || {};
+    const shell = (o.shell && o.shell !== '/bin/sh') ? o.shell : (ROOTFS ? path.join(ROOTFS, 'bin', 'sh') : '/system/bin/sh');
+    return origExecSync(rewriteShellCommand(command), Object.assign({}, o, { shell }));
+  };
+
+  childProcess.fork = function wrappedFork(modulePath, args, options) {
+    let a = args, o = options;
+    if (a && !Array.isArray(a)) { o = a; a = []; }
+    const nextOpts = Object.assign({}, o || {});
+    if (!nextOpts.execPath && LD_SO && LIB_DIR && NODE_REAL) {
+      nextOpts.execPath = LD_SO;
+      nextOpts.execArgv = ['--library-path', LIB_DIR, NODE_REAL, ...(nextOpts.execArgv || process.execArgv || [])];
+    }
+    return origFork(modulePath, a || [], nextOpts);
+  };
+}
+
+// ============================================================================
+// MODULE 2: DUAL-STACK DNS COMPAT + ANDROID LIVE DNS + HOST /net/resolve
+// ============================================================================
+(function initDnsCompat() {
+  const DNS_MARKER = Symbol.for('tdsh.dns.compat');
+  if (dns[DNS_MARKER]) return;
+
+  const mode = (process.env.TDSH_DNS_MODE || 'auto').toLowerCase(); // 'auto' | 'ipv4' | 'native'
+  if (mode === 'native' && !IS_BARE) return;
+
+  const origLookup = dns.lookup.bind(dns);
+  const origLookupPromise = dns.promises.lookup.bind(dns.promises);
+  const hostFallbackEnabled = process.env.TDSH_DNS_HOST_FALLBACK !== '0';
+
+  const FALLBACK_SERVERS = ['223.5.5.5', '119.29.29.29', '1.1.1.1', '8.8.8.8'];
+  let cachedServers = null;
+  let cachedServersAt = 0;
+
+  function loadDnsServers() {
+    const now = Date.now();
+    if (cachedServers && now - cachedServersAt < 5000) return cachedServers;
+    const list = [];
+    const seen = new Set();
+    const push = (ip) => {
+      if (!ip) return;
+      const clean = ip.trim().replace(/%.*$/, '');
+      if (!clean || seen.has(clean)) return;
+      if (net.isIP(clean) === 4 || net.isIP(clean) === 6) {
+        seen.add(clean);
+        list.push(clean);
+      }
+    };
+    // 1) Read live Android DNS servers written by NetworkEpochMonitor
+    if (RESOLV_FILE) {
+      try {
+        const txt = origFsReadFileSync(RESOLV_FILE, 'utf8');
+        for (const line of txt.split(/\r?\n/)) {
+          const m = /^\s*nameserver\s+(\S+)/.exec(line);
+          if (m) push(m[1]);
+        }
+      } catch (_e) {}
+    }
+    // 2) Env override
+    if (process.env.TDSH_DNS_SERVERS) {
+      for (const s of process.env.TDSH_DNS_SERVERS.split(/[,\s]+/)) push(s);
+    }
+    // 3) Reliable public fallbacks
+    for (const s of FALLBACK_SERVERS) push(s);
+    cachedServers = list.slice(0, 6);
+    cachedServersAt = now;
+    return cachedServers;
+  }
+
+  function familyOf(options) {
+    const v = typeof options === 'number' ? options : options && options.family;
+    if (v === 'IPv4' || v === 4) return 4;
+    if (v === 'IPv6' || v === 6) return 6;
+    return 0;
+  }
+
+  function shapeResult(list, options) {
+    const order = options && typeof options === 'object' ? options.order : undefined;
+    let sorted = list;
+    if (order === 'ipv6first') {
+      sorted = [...list].sort((a, b) => b.family - a.family);
+    } else if (order !== 'verbatim') {
+      sorted = [...list].sort((a, b) => a.family - b.family); // IPv4 first
+    }
+    const all = options && typeof options === 'object' && options.all;
+    return all ? sorted.map((x) => ({ address: x.address, family: x.family })) : { address: sorted[0].address, family: sorted[0].family };
+  }
+
+  // Quick loopback / IP literal fast path
+  function fastLiteralOrLocal(hostname, options) {
+    if (typeof hostname !== 'string') return null;
+    const h = hostname.trim().toLowerCase();
+    const ipVer = net.isIP(h);
+    if (ipVer === 4 || ipVer === 6) {
+      return shapeResult([{ address: h, family: ipVer }], options);
+    }
+    if (h === 'localhost' || h === 'localhost.' || h.endsWith('.localhost')) {
+      const fam = familyOf(options);
+      const list = fam === 6
+        ? [{ address: '::1', family: 6 }]
+        : fam === 4
+          ? [{ address: '127.0.0.1', family: 4 }]
+          : [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }];
+      return shapeResult(list, options);
+    }
+    return null;
+  }
+
+  // Direct c-ares UDP/TCP resolution against Android's live DNS servers (no /etc/resolv.conf required!)
+  const positiveCache = new Map(); // key -> { list, expiresAt }
+  const CACHE_TTL_MS = 30000;
+
+  async function caresResolve(hostname, wantFamily) {
+    const key = hostname.toLowerCase() + '|' + wantFamily;
+    const hit = positiveCache.get(key);
+    if (hit && hit.expiresAt > Date.now()) return hit.list;
+
+    const resolver = new dns.promises.Resolver({ timeout: 2500, tries: 2 });
+    resolver.setServers(loadDnsServers());
+    const out = [];
+
+    const want4 = wantFamily === 0 || wantFamily === 4;
+    const want6 = wantFamily === 0 || wantFamily === 6;
+
+    const tasks = [];
+    if (want4) {
+      tasks.push(
+        resolver.resolve4(hostname).then((ips) => {
+          for (const a of ips) out.push({ address: a, family: 4 });
+        }).catch(() => {})
+      );
+    }
+    if (want6 && mode !== 'ipv4') {
+      tasks.push(
+        resolver.resolve6(hostname).then((ips) => {
+          for (const a of ips) out.push({ address: a, family: 6 });
+        }).catch(() => {})
+      );
+    }
+    await Promise.all(tasks);
+    if (out.length > 0) {
+      if (positiveCache.size > 256) positiveCache.clear();
+      positiveCache.set(key, { list: out, expiresAt: Date.now() + CACHE_TTL_MS });
+      return out;
+    }
+    return null;
+  }
+
+  // Host Android system resolver fallback via PhoneBridge /net/resolve (supports Private DNS / VPN / DNS64)
+  const inflightHost = new Map();
+  const negativeHost = new Map();
+  let activeHost = 0;
+
+  function readBridgeToken() {
+    const candidates = [TOKEN_FILE, '/run/dsh-phone/token'].filter(Boolean);
+    for (const p of candidates) {
+      try {
+        const t = origFsReadFileSync(p, 'utf8').trim();
+        if (t) return t;
+      } catch (_e) {}
+    }
+    return '';
+  }
+
+  function askHostResolve(hostname, family) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+      try {
+        const token = readBridgeToken();
+        if (!token) return done(null);
+        const req = origHttpGet({
+          host: '127.0.0.1',
+          port: BRIDGE_PORT,
+          agent: false,
+          timeout: 5000,
+          path: '/net/resolve?token=' + encodeURIComponent(token)
+            + '&host=' + encodeURIComponent(hostname)
+            + '&family=' + family,
+        }, (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            if (body.length + chunk.length > 16384) { req.destroy(); done(null); }
+            else body += chunk;
+          });
+          res.on('end', () => {
+            if (res.statusCode !== 200) return done(null);
+            const out = [];
+            for (const line of body.split(/\r?\n/)) {
+              const m = /^([46])\s+(\S+)$/.exec(line.trim());
+              if (!m) continue;
+              const fam = Number(m[1]);
+              const addr = m[2];
+              if (net.isIP(addr) === fam) out.push({ address: addr, family: fam });
+            }
+            done(out.length ? out : null);
+          });
+          res.on('error', () => done(null));
+        });
+        req.on('timeout', () => { req.destroy(); done(null); });
+        req.on('error', () => done(null));
+      } catch (_e) {
+        done(null);
+      }
+    });
+  }
+
+  function hostResolve(hostname, family) {
+    if (!hostFallbackEnabled) return Promise.resolve(null);
+    const h = hostname.toLowerCase().replace(/\.$/, '');
+    if (!h || h.length > 253 || !h.includes('.') || h === 'localhost' || h.endsWith('.localhost')) {
+      return Promise.resolve(null);
+    }
+    const key = h + '|' + family;
+    const negUntil = negativeHost.get(key);
+    if (negUntil && negUntil > Date.now()) return Promise.resolve(null);
+    if (inflightHost.has(key)) return inflightHost.get(key);
+    if (activeHost >= 4) return Promise.resolve(null);
+    activeHost++;
+    const p = askHostResolve(h, family).then((res) => {
+      activeHost--;
+      inflightHost.delete(key);
+      if (res) negativeHost.delete(key);
+      else negativeHost.set(key, Date.now() + 8000);
+      return res;
+    });
+    inflightHost.set(key, p);
+    return p;
+  }
+
+  const isTransientErr = (err) => err && (err.code === 'EAI_AGAIN' || err.code === 'EAI_FAIL' || err.code === 'ENOTFOUND');
+
+  async function lookupPromise(hostname, options) {
+    if (typeof hostname !== 'string' || !hostname) {
+      return origLookupPromise(hostname, options);
+    }
+    const fast = fastLiteralOrLocal(hostname, options);
+    if (fast) return fast;
+
+    const reqFam = familyOf(options);
+    const effFam = (mode === 'ipv4' && reqFam === 0) ? 4 : reqFam;
+
+    // On bare Android, glibc getaddrinfo cannot read /etc/resolv.conf -> go c-ares first, then host bridge
+    if (IS_BARE) {
+      const cares = await caresResolve(hostname, effFam);
+      if (cares) return shapeResult(cares, options);
+      const hostRes = await hostResolve(hostname, effFam);
+      if (hostRes) return shapeResult(hostRes, options);
+      // Last resort: try native getaddrinfo in case /etc/hosts or NSS has it
+      return origLookupPromise(hostname, effFam === 4 ? Object.assign({}, typeof options === 'object' ? options : {}, { family: 4 }) : options);
+    }
+
+    // Standard container mode: native first -> IPv4 retry on AAAA failure -> host bridge fallback
+    const firstOpts = (mode === 'ipv4' && reqFam === 0)
+      ? Object.assign({}, typeof options === 'object' ? options : {}, { family: 4 })
+      : options;
+    let firstErr;
+    try {
+      return await origLookupPromise(hostname, firstOpts);
+    } catch (err) {
+      firstErr = err;
+      if (reqFam === 0 && mode === 'auto' && isTransientErr(err)) {
+        try {
+          return await origLookupPromise(hostname, Object.assign({}, typeof options === 'object' ? options : {}, { family: 4 }));
+        } catch (_e2) {}
+      }
+    }
+    if (isTransientErr(firstErr)) {
+      const hostRes = await hostResolve(hostname, effFam);
+      if (hostRes) return shapeResult(hostRes, options);
+    }
+    throw firstErr;
+  }
+
+  function lookup(hostname, options, callback) {
+    if (typeof options === 'function') { callback = options; options = undefined; }
+    if (typeof callback !== 'function') return origLookup(hostname, options, callback);
+    lookupPromise(hostname, options).then(
+      (res) => {
+        if (options && typeof options === 'object' && options.all) callback(null, res);
+        else callback(null, res.address, res.family);
+      },
+      (err) => callback(err)
+    );
+  }
+
+  Object.defineProperty(lookup, promisify.custom, { value: lookupPromise });
+  dns.lookup = lookup;
+  dns.promises.lookup = lookupPromise;
+  Object.defineProperty(dns, DNS_MARKER, { value: true });
+})();
+
+// ============================================================================
+// MODULE 3: NETWORK-SWITCH ZOMBIE SOCKET RECYCLER (undici diagnostics_channel)
+// ============================================================================
+(function initNetEpochRecycler() {
+  if (process.env.TDSH_NET_EPOCH === '0') return;
+  const EPOCH_FILE = process.env.TDSH_NET_EPOCH_FILE || (ROOTFS ? path.join(ROOTFS, 'run', 'dsh-network', 'epoch') : '/run/dsh-network/epoch');
+  const rawGrace = parseInt(process.env.TDSH_NET_EPOCH_GRACE_MS || '20000', 10);
+  const GRACE_MS = (rawGrace >= 1000 && rawGrace <= 120000) ? rawGrace : 20000;
+  const TEST_LOOPBACK = process.env.TDSH_NET_EPOCH_TEST_LOOPBACK === '1';
+
+  const tracked = new Map(); // socket -> { inFlight, graceTimer, bytesAtSwitch }
+  const reqToSocket = new WeakMap();
+  let baselineEpoch = null;
+  let pollTimer = null;
+
+  function isLoopbackHost(host) {
+    if (TEST_LOOPBACK) return false;
+    if (!host) return false;
+    const h = String(host).toLowerCase().replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h === '::1' || h === '0:0:0:0:0:0:0:1' || h.startsWith('127.');
+  }
+
+  function readEpochSafe() {
+    try {
+      const flags = fs.constants.O_RDONLY
+        | (fs.constants.O_NOFOLLOW || 0)
+        | (fs.constants.O_NONBLOCK || 0);
+      const fd = origFsOpenSync(EPOCH_FILE, flags);
+      try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size <= 0 || st.size > 64) return null;
+        const buf = Buffer.alloc(st.size);
+        const n = origFsReadSync(fd, buf, 0, st.size, 0);
+        const text = buf.slice(0, n).toString('ascii').trim();
+        if (!/^[0-9a-zA-Z._-]{1,64}$/.test(text)) return null;
+        return text;
+      } finally {
+        origFsCloseSync(fd);
+      }
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function makeNetChangedError() {
+    const err = new Error('Default network changed; recycling stale upstream connection');
+    err.code = 'TDSH_NETWORK_CHANGED';
+    return err;
+  }
+
+  function cleanupSocket(sock) {
+    const info = tracked.get(sock);
+    if (!info) return;
+    if (info.graceTimer) clearTimeout(info.graceTimer);
+    tracked.delete(sock);
+    if (tracked.size === 0 && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function onEpochChanged() {
+    let closedIdle = 0;
+    for (const [sock, info] of Array.from(tracked.entries())) {
+      if (sock.destroyed) {
+        cleanupSocket(sock);
+        continue;
+      }
+      if (info.inFlight <= 0) {
+        closedIdle++;
+        cleanupSocket(sock);
+        try { sock.destroy(makeNetChangedError()); } catch (_e) {}
+      } else if (!info.graceTimer) {
+        info.bytesAtSwitch = sock.bytesRead || 0;
+        info.graceTimer = setTimeout(() => {
+          info.graceTimer = null;
+          if (!tracked.has(sock) || sock.destroyed) return;
+          if (info.inFlight > 0 && (sock.bytesRead || 0) === info.bytesAtSwitch) {
+            cleanupSocket(sock);
+            try { sock.destroy(makeNetChangedError()); } catch (_e) {}
+            try {
+              process.stderr.write('[tdsh-net] default network changed; closed 1 stalled upstream connection(s)\n');
+            } catch (_e) {}
+          }
+        }, GRACE_MS);
+        if (typeof info.graceTimer.unref === 'function') info.graceTimer.unref();
+      }
+    }
+    if (closedIdle > 0) {
+      try {
+        process.stderr.write('[tdsh-net] default network changed; closed ' + closedIdle + ' idle upstream connection(s)\n');
+      } catch (_e) {}
+    }
+  }
+
+  function checkEpoch() {
+    const cur = readEpochSafe();
+    if (!cur) return;
+    if (baselineEpoch === null) {
+      baselineEpoch = cur;
+      return;
+    }
+    if (cur !== baselineEpoch) {
+      baselineEpoch = cur;
+      onEpochChanged();
+    }
+  }
+
+  function ensurePoller() {
+    if (pollTimer || tracked.size === 0) return;
+    // Capture initial baseline before first switch
+    if (baselineEpoch === null) baselineEpoch = readEpochSafe();
+    pollTimer = setInterval(checkEpoch, 2000);
+    if (typeof pollTimer.unref === 'function') pollTimer.unref();
+  }
+
+  try {
+    diagnosticsChannel.subscribe('undici:client:connected', (msg) => {
+      try {
+        const sock = msg && msg.socket;
+        const cp = msg && msg.connectParams;
+        if (!sock || sock.destroyed) return;
+        const host = (cp && (cp.hostname || cp.host)) || sock.remoteAddress || '';
+        if (isLoopbackHost(host) || isLoopbackHost(sock.remoteAddress)) return;
+        if (!tracked.has(sock)) {
+          tracked.set(sock, { inFlight: 0, graceTimer: null, bytesAtSwitch: 0 });
+          sock.once('close', () => cleanupSocket(sock));
+          ensurePoller();
+        }
+      } catch (_e) {}
+    });
+
+    diagnosticsChannel.subscribe('undici:client:sendHeaders', (msg) => {
+      try {
+        const sock = msg && msg.socket;
+        const req = msg && msg.request;
+        const info = sock && tracked.get(sock);
+        if (!info) return;
+        info.inFlight++;
+        if (req) reqToSocket.set(req, sock);
+      } catch (_e) {}
+    });
+
+    const onReqDone = (msg) => {
+      try {
+        const req = msg && msg.request;
+        const sock = req && reqToSocket.get(req);
+        if (!sock) return;
+        reqToSocket.delete(req);
+        const info = tracked.get(sock);
+        if (!info) return;
+        info.inFlight = Math.max(0, info.inFlight - 1);
+        if (info.inFlight === 0 && info.graceTimer) {
+          clearTimeout(info.graceTimer);
+          info.graceTimer = null;
+        }
+      } catch (_e) {}
+    };
+
+    diagnosticsChannel.subscribe('undici:request:trailers', onReqDone);
+    diagnosticsChannel.subscribe('undici:request:error', onReqDone);
+  } catch (_e) {}
+})();
+
+// ============================================================================
+// MODULE 4: FETCH BRIDGE REDIRECT + PASSIVE DSH THINKING STREAM TAP (Tdsh—su)
+// ============================================================================
+(function initFetchAndThinkingTap() {
+  if (!IS_BARE || typeof globalThis.fetch !== 'function') return;
+  const TAP_MARKER = Symbol.for('tdsh.su.fetch.tap.v1');
+  if (globalThis[TAP_MARKER]) return;
+  globalThis[TAP_MARKER] = true;
+
+  const origFetch = globalThis.fetch.bind(globalThis);
+  let turnSeq = 0;
+
+  function readBridgeTokenQuick() {
+    const cands = [TOKEN_FILE, ROOTFS ? path.join(ROOTFS, 'run', 'dsh-phone', 'token') : '', '/run/dsh-phone/token'].filter(Boolean);
+    for (const p of cands) {
+      try {
+        const t = origFsReadFileSync(p, 'utf8').trim();
+        if (t) return t;
+      } catch (_e) {}
+    }
+    return '';
+  }
+
+  function postThinkingToBridge(payload) {
+    try {
+      const tok = readBridgeTokenQuick();
+      if (!tok) return;
+      const body = Buffer.from(JSON.stringify(payload), 'utf8');
+      const req = origHttpRequest({
+        host: '127.0.0.1',
+        port: BRIDGE_PORT,
+        method: 'POST',
+        agent: false,
+        timeout: 2000,
+        path: '/thinking?token=' + encodeURIComponent(tok),
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': body.length,
+        },
+      }, (res) => {
+        res.resume();
+      });
+      req.on('error', () => {});
+      req.on('timeout', () => { try { req.destroy(); } catch (_e) {} });
+      req.end(body);
+    } catch (_e) {}
+  }
+
+  function rewriteFetchUrl(input) {
+    if (BRIDGE_PORT === 3099) return input;
+    try {
+      if (typeof input === 'string' && /^https?:\/\/(127\.0\.0\.1|localhost):3099(\/|\?|$)/.test(input)) {
+        return input.replace(':3099', ':' + BRIDGE_PORT);
+      }
+      if (input instanceof URL && (input.hostname === '127.0.0.1' || input.hostname === 'localhost') && String(input.port) === '3099') {
+        const u = new URL(input.href);
+        u.port = String(BRIDGE_PORT);
+        return u;
+      }
+    } catch (_e) {}
+    return input;
+  }
+
+  function extractUrlString(input) {
+    try {
+      if (typeof input === 'string') return input;
+      if (input instanceof URL) return input.href;
+      if (input && typeof input.url === 'string') return input.url;
+    } catch (_e) {}
+    return '';
+  }
+
+  function extractMethod(input, init) {
+    const m = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
+    return String(m).toUpperCase();
+  }
+
+  function looksLikeLlmStreamReq(urlStr, method, init) {
+    if (method !== 'POST') return false;
+    if (!urlStr || /^https?:\/\/(127\.0\.0\.1|localhost):(3080|3088|3099|3199)\b/i.test(urlStr)) return false;
+    try {
+      const h = init && init.headers;
+      if (h) {
+        if (typeof h.get === 'function') {
+          const acc = String(h.get('accept') || '');
+          if (acc.includes('text/event-stream')) return true;
+        } else if (typeof h === 'object') {
+          for (const k of Object.keys(h)) {
+            if (k.toLowerCase() === 'accept' && String(h[k] || '').includes('text/event-stream')) return true;
+          }
+        }
+      }
+    } catch (_e) {}
+    return /\/(messages|chat\/completions|responses)(\?|$)/i.test(urlStr);
+  }
+
+  async function consumeSseTap(stream, turnId) {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let pending = '';
+    let phase = 'thinking';
+    let tool = '';
+    let thinkingBuf = '';
+    let replyBuf = '';
+    let lastStopReason = '';
+    let lastPushAt = 0;
+
+    const pushNow = (force) => {
+      const now = Date.now();
+      if (!force && now - lastPushAt < 380) return;
+      lastPushAt = now;
+      postThinkingToBridge({
+        turnId,
+        phase,
+        tool,
+        thinking: thinkingBuf.slice(-900),
+        reply: replyBuf.slice(-360),
+      });
+    };
+
+    const handleJson = (obj) => {
+      if (!obj || typeof obj !== 'object') return;
+      // 1) Anthropic / DeepSeek Messages SSE
+      if (obj.type === 'content_block_start' && obj.content_block) {
+        const cb = obj.content_block;
+        if (cb.type === 'thinking' || cb.type === 'reasoning') {
+          phase = 'thinking';
+          if (typeof cb.thinking === 'string' && cb.thinking) thinkingBuf += cb.thinking;
+          pushNow(true);
+        } else if (cb.type === 'tool_use') {
+          phase = 'working';
+          tool = String(cb.name || cb.tool_name || '工具调用');
+          pushNow(true);
+        } else if (cb.type === 'text') {
+          phase = 'answering';
+          if (typeof cb.text === 'string' && cb.text) replyBuf += cb.text;
+          pushNow(true);
+        }
+        return;
+      }
+      if (obj.type === 'content_block_delta' && obj.delta) {
+        const d = obj.delta;
+        if (d.type === 'thinking_delta' && typeof d.thinking === 'string') {
+          phase = 'thinking';
+          thinkingBuf += d.thinking;
+          if (thinkingBuf.length > 2400) thinkingBuf = thinkingBuf.slice(-1600);
+          pushNow(false);
+        } else if (d.type === 'text_delta' && typeof d.text === 'string') {
+          phase = 'answering';
+          replyBuf += d.text;
+          if (replyBuf.length > 1000) replyBuf = replyBuf.slice(-600);
+          pushNow(false);
+        } else if (d.type === 'input_json_delta') {
+          phase = 'working';
+          pushNow(false);
+        }
+        return;
+      }
+      if (obj.type === 'message_delta' && obj.delta && obj.delta.stop_reason) {
+        lastStopReason = String(obj.delta.stop_reason);
+        return;
+      }
+      if (obj.type === 'message_stop') {
+        phase = (lastStopReason === 'tool_use') ? 'working' : 'done';
+        pushNow(true);
+        return;
+      }
+      if (obj.type === 'error') {
+        phase = 'error';
+        const msg = (obj.error && obj.error.message) ? String(obj.error.message) : '模型响应异常';
+        thinkingBuf = (thinkingBuf ? thinkingBuf + '\n' : '') + '⚠ ' + msg;
+        pushNow(true);
+        return;
+      }
+
+      // 2) OpenAI / DeepSeek Chat Completions SSE
+      if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+        const ch = obj.choices[0];
+        const d = ch && ch.delta;
+        if (d && typeof d === 'object') {
+          const rTxt = typeof d.reasoning_content === 'string' ? d.reasoning_content
+            : (typeof d.reasoning === 'string' ? d.reasoning
+              : (typeof d.thinking === 'string' ? d.thinking : ''));
+          if (rTxt) {
+            phase = 'thinking';
+            thinkingBuf += rTxt;
+            if (thinkingBuf.length > 2400) thinkingBuf = thinkingBuf.slice(-1600);
+            pushNow(false);
+          }
+          if (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) {
+            const tc = d.tool_calls[0];
+            if (tc && tc.function && tc.function.name) {
+              tool = String(tc.function.name);
+            }
+            phase = 'working';
+            pushNow(true);
+          }
+          if (typeof d.content === 'string' && d.content) {
+            phase = 'answering';
+            replyBuf += d.content;
+            if (replyBuf.length > 1000) replyBuf = replyBuf.slice(-600);
+            pushNow(false);
+          }
+        }
+        if (ch && ch.finish_reason) {
+          lastStopReason = String(ch.finish_reason);
+          if (lastStopReason === 'tool_calls') {
+            phase = 'working';
+            pushNow(true);
+          }
+        }
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        pending += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = pending.indexOf('\n')) >= 0) {
+          const line = pending.slice(0, nl).trim();
+          pending = pending.slice(nl + 1);
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') {
+            if (payload === '[DONE]') {
+              phase = (lastStopReason === 'tool_calls' || lastStopReason === 'tool_use') ? 'working' : 'done';
+              pushNow(true);
+            }
+            continue;
+          }
+          try {
+            handleJson(JSON.parse(payload));
+          } catch (_e) {}
+        }
+      }
+    } catch (_e) {
+    } finally {
+      try { reader.releaseLock(); } catch (_e) {}
+      if (phase !== 'done' && phase !== 'error') {
+        phase = (lastStopReason === 'tool_use' || lastStopReason === 'tool_calls') ? 'working' : 'done';
+        pushNow(true);
+      }
+    }
+  }
+
+  globalThis.fetch = async function wrappedFetch(input, init) {
+    const nextInput = rewriteFetchUrl(input);
+    const urlStr = extractUrlString(nextInput);
+    const method = extractMethod(nextInput, init);
+    const maybeLlm = looksLikeLlmStreamReq(urlStr, method, init);
+    const turnId = maybeLlm ? ('t' + (++turnSeq) + '-' + Date.now()) : '';
+
+    if (maybeLlm) {
+      postThinkingToBridge({
+        turnId,
+        phase: 'thinking',
+        tool: '',
+        thinking: '正在等待模型开始思考…',
+        reply: '',
+      });
+    }
+
+    const res = await origFetch(nextInput, init);
+    try {
+      const ct = String((res && res.headers && res.headers.get('content-type')) || '').toLowerCase();
+      if (res && res.ok && res.body && typeof res.body.tee === 'function' && ct.includes('text/event-stream')) {
+        const [forCaller, forTap] = res.body.tee();
+        const tid = turnId || ('t' + (++turnSeq) + '-' + Date.now());
+        consumeSseTap(forTap, tid).catch(() => {});
+        return new Response(forCaller, {
+          status: res.status,
+          statusText: res.statusText,
+          headers: res.headers,
+        });
+      }
+    } catch (_e) {}
+    return res;
+  };
+})();
+
+try {
+  mod.syncBuiltinESMExports();
+} catch (_e) {}

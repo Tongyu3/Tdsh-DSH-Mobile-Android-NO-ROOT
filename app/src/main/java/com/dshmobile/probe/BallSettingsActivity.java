@@ -93,6 +93,17 @@ public class BallSettingsActivity extends Activity {
         cMode.addView(modeBar);
         root.addView(cMode);
 
+        // ── 长按语音指令卡片（悬浮球 & 原子岛通用）──
+        LinearLayout cVoice = Ui.card(this, "🎙 长按语音指令",
+                Env.IS_SU
+                        ? "任意界面长按悬浮球或原子岛，在屏幕下方浮出极简语音/文字气泡：支持硬件真麦收音、离线转写或直接打字，后台静默发给 DSH 不跳回主界面。"
+                        : "任意界面长按悬浮球或原子岛即可进入收音，实时显示识别文本与意图分析，倒计时自动或一键命令 DSH 执行。");
+        cVoice.addView(Ui.row(this, "立即试音",
+                Env.IS_SU ? "在底部呼出极简语音/文字气泡并向 DSH 发送指令"
+                          : "测试悬浮收音浮窗并向 DSH 发送一条语音指令",
+                v -> VoiceCommandOverlay.startFromTrigger(this, "设置测试")));
+        root.addView(cVoice);
+
         // 当前激活的模式排在前面，视觉更聚焦
         if (hudOn) {
             addHudSection(root, true);

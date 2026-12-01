@@ -14,8 +14,12 @@
 const http = require('http');
 const fs = require('fs');
 
-const PORT = 3099;
-const TOKEN_FILES = ['/run/dsh-phone/token', '/sdcard/dsh/.phone-token'];
+const PORT = parseInt(process.env.DSH_PHONE_PORT || '3099', 10) || 3099;
+const TOKEN_FILES = [
+  process.env.DSH_PHONE_TOKEN_FILE,
+  '/run/dsh-phone/token',
+  '/sdcard/dsh/.phone-token',
+].filter(Boolean);
 
 function readToken() {
   for (const p of TOKEN_FILES) {
@@ -29,7 +33,7 @@ function readToken() {
 
 const TOKEN = readToken();
 
-function call(apiPath, params, cb) {
+function call(apiPath, params, cb, timeoutMs) {
   if (!TOKEN) {
     console.error('ERROR: 读不到控制桥 token（App 是否在运行？）');
     process.exit(2);
@@ -38,7 +42,7 @@ function call(apiPath, params, cb) {
     .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v))
     .join('&');
   const req = http.request({
-    host: '127.0.0.1', port: PORT, path: apiPath + '?' + qs, method: 'GET', timeout: 15000,
+    host: '127.0.0.1', port: PORT, path: apiPath + '?' + qs, method: 'GET', timeout: timeoutMs || 15000,
   }, (res) => {
     let body = '';
     res.setEncoding('utf8');
@@ -58,6 +62,9 @@ const USAGE = `phone —— 操作手机（受 App 白名单限制）
   phone open "应用名或包名"         启动白名单里的应用（如 phone open QQ）
   phone ui                         读取当前界面（控件树 + 坐标）
   phone shot                       截屏并保存为图片（**看微信/QQ 只能靠这个**）
+  phone cam [back|front]           后台静默拍照并保存为 JPEG
+  phone mic [秒数|start|stop|status] 麦克风真实录音为 16kHz WAV（默认 8 秒）
+  phone mictest                    麦克风硬件收音自检（含峰值与分贝）
   phone tap X Y                    按坐标点击
   phone click "文字"                点击包含该文字/描述的控件
   phone swipe X1 Y1 X2 Y2 [毫秒]    滑动（默认 300ms）
@@ -84,6 +91,21 @@ switch (cmd) {
   case 'apps': call('/apps', {}, done); break;
   case 'ui': call('/ui', {}, done); break;
   case 'shot': call('/shot', {}, done); break;
+  case 'cam': call('/cam', { facing: rest[0] || 'back', max: rest[1] || '0' }, done, 25000); break;
+  case 'mic': {
+    const a0 = (rest[0] || '').toLowerCase();
+    if (a0 === 'start') {
+      const sec = parseInt(rest[1] || '60', 10) || 60;
+      call('/mic', { op: 'start', seconds: String(sec) }, done, 15000);
+    } else if (a0 === 'stop' || a0 === 'status') {
+      call('/mic', { op: a0 }, done, 15000);
+    } else {
+      const sec = Math.max(1, Math.min(60, parseInt(rest[0] || '8', 10) || 8));
+      call('/mic', { seconds: String(sec) }, done, (sec + 18) * 1000);
+    }
+    break;
+  }
+  case 'mictest': call('/mictest', {}, done, 15000); break;
   case 'ime': call('/ime', { op: rest[0] || 'status' }, done); break;
   case 'tap':
     if (rest.length < 2) { console.error('用法: phone tap X Y'); process.exit(1); }

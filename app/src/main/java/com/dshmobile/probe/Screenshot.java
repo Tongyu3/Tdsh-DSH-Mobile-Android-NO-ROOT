@@ -53,7 +53,7 @@ public final class Screenshot {
     private static final String TAG = "DSH_SHOT";
 
     /** 截图落盘目录。容器把 /sdcard 挂进来了，所以 agent 读得到。 */
-    public static final String DIR = "/sdcard/.dsh-phone";
+    public static final String DIR = Env.SHARED_DIR;
     public static final String LAST = DIR + "/last.png";
 
     /** 截屏请求码，供 Activity 转发 onActivityResult。 */

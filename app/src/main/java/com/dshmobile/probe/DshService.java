@@ -46,7 +46,7 @@ public class DshService extends Service {
      * <p>悬浮球不是 Service 了（见 {@link BallWindow} 类注释），所以这里用广播，
      * 由本服务自己收、自己加窗 —— 不引入第二个组件。
      */
-    public static final String ACTION_BALL_TOGGLE = "com.dshmobile.probe.BALL_TOGGLE";
+    public static final String ACTION_BALL_TOGGLE = BuildConfig.APPLICATION_ID + ".BALL_TOGGLE";
 
     /** 通知栏按钮的接收器（运行时注册，跟着服务生死）。 */
     private android.content.BroadcastReceiver ballReceiver;
@@ -90,19 +90,181 @@ public class DshService extends Service {
         }
     }
 
+    /** DSH 后端直采的真实思考流状态（Tdsh—su 后台切应用时依旧实时更新）。 */
+    private static volatile String sThinkPhase = "";       // thinking | working | answering | done | error
+    private static volatile String sThinkTool = "";
+    private static volatile String sThinkText = "";
+    private static volatile String sThinkReply = "";
+    private static volatile String sThinkTurnId = "";
+    private static volatile long sThinkUpdatedAt = 0L;
+
     public static void setLiveThinking(String text) {
         if (text == null) return;
         String clean = text.trim();
         if (clean.isEmpty()) return;
-        if (clean.length() > 600) clean = clean.substring(clean.length() - 600);
+        if (clean.length() > 900) clean = clean.substring(clean.length() - 900);
         sLiveThinking = clean;
         sLiveThinkingAt = System.currentTimeMillis();
     }
 
-    /** 最近 45 秒内网页上报的实时思考/输出片段（无新鲜内容时返回空串）。 */
+    /** 由 PhoneBridge /thinking 接收 su-preload.cjs 实时推送的 DSH 思考流。 */
+    public static void updateThinkingStream(String phase, String tool,
+                                            String thinking, String reply, String turnId) {
+        long now = System.currentTimeMillis();
+        String p = phase == null ? "" : phase.trim().toLowerCase(java.util.Locale.US);
+        String t = tool == null ? "" : tool.trim();
+        String th = thinking == null ? "" : thinking.trim();
+        String rp = reply == null ? "" : reply.trim();
+        String tid = turnId == null ? "" : turnId.trim();
+
+        boolean newTurn = !tid.isEmpty() && !tid.equals(sThinkTurnId);
+        if (newTurn) {
+            sThinkTurnId = tid;
+            sThinkTool = "";
+            sThinkText = "";
+            sThinkReply = "";
+        }
+        if (!p.isEmpty()) sThinkPhase = p;
+        if (!t.isEmpty()) sThinkTool = t;
+        if (!th.isEmpty()) {
+            sThinkText = th.length() > 900 ? th.substring(th.length() - 900) : th;
+        }
+        if (!rp.isEmpty()) {
+            sThinkReply = rp.length() > 400 ? rp.substring(rp.length() - 400) : rp;
+        }
+        sThinkUpdatedAt = now;
+
+        String formatted = formatThinkingStreamBody();
+        if (!formatted.isEmpty()) {
+            sLiveThinking = formatted;
+            sLiveThinkingAt = now;
+        }
+        int mappedStage = mapThinkPhaseToStage(sThinkPhase);
+        if (mappedStage >= BallStage.IDLE) {
+            String stageLabel = labelForThinkPhase(sThinkPhase, sThinkTool);
+            setLiveStage(mappedStage, stageLabel);
+            BallWindow.onThinkingStreamPush(mappedStage, stageLabel);
+            HudOverlayService.notifyThinkingUpdated();
+        }
+    }
+
+    public static String getThinkingPhase() { return sThinkPhase; }
+    public static String getThinkingTool() { return sThinkTool; }
+    public static String getThinkingText() { return sThinkText; }
+    public static String getThinkingReply() { return sThinkReply; }
+
+    public static long getThinkingStreamAgeMs() {
+        long at = sThinkUpdatedAt;
+        return at == 0L ? Long.MAX_VALUE : Math.max(0L, System.currentTimeMillis() - at);
+    }
+
+    /** DSH 真实思考流是否新鲜（思考/工具执行中保留 90 秒，完成后保留 20 秒）。 */
+    public static boolean hasFreshThinkingStream() {
+        long age = getThinkingStreamAgeMs();
+        if (age == Long.MAX_VALUE) return false;
+        String p = sThinkPhase;
+        if ("done".equals(p)) return age <= 20_000L;
+        if ("error".equals(p)) return age <= 30_000L;
+        return age <= 90_000L;
+    }
+
+    /** 当前是否正在思考/执行工具/回复（用于悬浮球自动出现与原子岛自动浮现）。 */
+    public static boolean isThinkingStreamActive() {
+        if (!hasFreshThinkingStream()) return false;
+        String p = sThinkPhase;
+        return "thinking".equals(p) || "working".equals(p) || "answering".equals(p);
+    }
+
+    public static int mapThinkPhaseToStage(String phase) {
+        if (phase == null) return -1;
+        switch (phase) {
+            case "thinking":  return BallStage.THINKING;
+            case "working":   return BallStage.WORKING;
+            case "answering": return BallStage.THINKING;
+            case "done":      return BallStage.DONE;
+            case "error":     return BallStage.ERROR;
+            default:          return -1;
+        }
+    }
+
+    public static String labelForThinkPhase(String phase, String tool) {
+        if ("working".equals(phase)) {
+            return (tool != null && !tool.isEmpty()) ? ("执行 " + tool) : "调用工具中…";
+        }
+        if ("answering".equals(phase)) return "正在生成回复…";
+        if ("done".equals(phase)) return "思考完成";
+        if ("error".equals(phase)) return "模型异常";
+        if ("thinking".equals(phase)) return "深度思考中…";
+        return "DSH 待命";
+    }
+
+    /** 格式化供原子岛展开卡片展示的完整 DSH 思考流内容。 */
+    public static String formatThinkingStreamBody() {
+        StringBuilder sb = new StringBuilder();
+        String th = sThinkText;
+        String tl = sThinkTool;
+        String rp = sThinkReply;
+        if (th != null && !th.isEmpty()) {
+            sb.append("💭 思考过程\n").append(th);
+        }
+        if (tl != null && !tl.isEmpty()) {
+            if (sb.length() > 0) sb.append("\n\n");
+            sb.append("⚡ 当前工具：").append(tl);
+        }
+        if (rp != null && !rp.isEmpty()) {
+            if (sb.length() > 0) sb.append("\n\n");
+            sb.append("💬 回复流\n").append(rp);
+        }
+        return sb.toString().trim();
+    }
+
+    /** 格式化供悬浮球气泡展示的紧凑 DSH 思考内容（绝不展示容器日志/端口状态）。 */
+    public static String formatThinkingForBubble() {
+        if (hasFreshThinkingStream()) {
+            String title = labelForThinkPhase(sThinkPhase, sThinkTool);
+            String snippet = "";
+            if ("thinking".equals(sThinkPhase) && sThinkText != null && !sThinkText.isEmpty()) {
+                snippet = tailSingleLine(sThinkText, 44);
+            } else if ("answering".equals(sThinkPhase) && sThinkReply != null && !sThinkReply.isEmpty()) {
+                snippet = tailSingleLine(sThinkReply, 44);
+            } else if ("working".equals(sThinkPhase) && sThinkText != null && !sThinkText.isEmpty()) {
+                snippet = tailSingleLine(sThinkText, 38);
+            } else if ("done".equals(sThinkPhase)) {
+                String src = (sThinkReply != null && !sThinkReply.isEmpty()) ? sThinkReply : sThinkText;
+                if (src != null && !src.isEmpty()) snippet = tailSingleLine(src, 40);
+            }
+            String icon = "working".equals(sThinkPhase) ? "⚡ "
+                    : ("answering".equals(sThinkPhase) ? "💬 "
+                    : ("done".equals(sThinkPhase) ? "✨ "
+                    : ("error".equals(sThinkPhase) ? "⚠ " : "💭 ")));
+            if (!snippet.isEmpty()) {
+                return icon + title + "\n" + snippet;
+            }
+            return icon + title;
+        }
+        String webThink = getLiveThinking();
+        if (!webThink.isEmpty()) {
+            return tailSingleLine(webThink, 48);
+        }
+        return "";
+    }
+
+    private static String tailSingleLine(String s, int maxChars) {
+        if (s == null) return "";
+        String clean = s.replace("💭 思考过程", "").replace("💬 回复流", "")
+                .replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+        if (clean.length() <= maxChars) return clean;
+        return "…" + clean.substring(clean.length() - maxChars);
+    }
+
+    /** 最近 90 秒内收集到的 DSH 实时思考/输出片段（优先后端思考流，其次网页上报；无新鲜内容返回空串）。 */
     public static String getLiveThinking() {
+        if (hasFreshThinkingStream()) {
+            String body = formatThinkingStreamBody();
+            if (!body.isEmpty()) return body;
+        }
         long at = sLiveThinkingAt;
-        if (at == 0L || (System.currentTimeMillis() - at) > 45_000L) return "";
+        if (at == 0L || (System.currentTimeMillis() - at) > 90_000L) return "";
         return sLiveThinking;
     }
 
@@ -348,7 +510,7 @@ public class DshService extends Service {
          * 超过 256KB 重来，避免长期使用把存储写满。
          */
         try {
-            java.io.File dir = new java.io.File("/sdcard/.dsh-phone");
+            java.io.File dir = new java.io.File(Env.SHARED_DIR);
             if (!dir.exists()) dir.mkdirs();
             java.io.File f = new java.io.File(dir, "report-mirror.log");
             if (f.length() > 256 * 1024) f.delete();
@@ -483,6 +645,8 @@ public class DshService extends Service {
         new Thread(this::memLoop, "dsh-mem-watch").start();
         // 无障碍守护：厂商把无障碍开关关掉时自动写回去（需要一次性 WRITE_SECURE_SETTINGS 授权）
         A11yGuard.start(this);
+        // 切网监听 + Android 实时 DNS 同步 + 网络代次发布器（#1 & #2）
+        NetworkEpochMonitor.start(this);
         // 手机感知（身体读数，默认关闭）：仅用户开启时恢复采集
         PhoneBodySensor.restore(this);
         /*
@@ -696,9 +860,15 @@ public class DshService extends Service {
                 long nowMs = System.currentTimeMillis();
                 boolean cpuBusy = AutoBall.stillActive(activeAt, nowMs);
                 boolean pageActive = pageBusy();
-                boolean busy = cpuBusy || pageActive;
-                // 网页说在干活就是干活；网页不说话时才看 CPU（且要持续）
-                boolean stageActive = pageActive || heater.hot();
+                boolean thinkStreamActive = Env.IS_SU && isThinkingStreamActive();
+                boolean thinkStreamFresh = Env.IS_SU && hasFreshThinkingStream();
+                boolean busy = Env.IS_SU
+                        ? (thinkStreamActive || pageActive)
+                        : (cpuBusy || pageActive);
+                // Tdsh—su 以 DSH 真实思考流 + 网页信号为准，不把容器启动/GC CPU 当成思考过程
+                boolean stageActive = Env.IS_SU
+                        ? (thinkStreamActive || pageActive)
+                        : (pageActive || heater.hot());
                 if (stageActive) {
                     if (busyStartAt == 0L) busyStartAt = nowMs;
                 }
@@ -709,9 +879,22 @@ public class DshService extends Service {
                 wasBusy = stageActive;
 
                 try {
-                    BallWindow.updateStage(this, getCurrentLine(), getCurrentLineAgeMs(),
-                            stageActive, justFinished, getState(),
-                            pageStage(), pageStageAge(), pageActive, stageMemo, heater.pct());
+                    if (Env.IS_SU) {
+                        // Tdsh—su 优先采信 DSH 真实思考流，其次网页阶段；不把容器 stdout/serviceState 当任务
+                        int effStage = thinkStreamFresh
+                                ? mapThinkPhaseToStage(getThinkingPhase())
+                                : pageStage();
+                        long effAge = thinkStreamFresh
+                                ? 0L
+                                : pageStageAge();
+                        BallWindow.updateStage(this, "", Long.MAX_VALUE,
+                                stageActive, justFinished, "",
+                                effStage, effAge, stageActive, stageMemo, heater.pct());
+                    } else {
+                        BallWindow.updateStage(this, getCurrentLine(), getCurrentLineAgeMs(),
+                                stageActive, justFinished, getState(),
+                                pageStage(), pageStageAge(), pageActive, stageMemo, heater.pct());
+                    }
                     if (ballOn) BallWindow.refreshBubbleIfVisible();
                 } catch (Throwable t) {
                     Log.w(TAG, "阶段更新失败（不影响悬浮球/原子岛其它行为）", t);
@@ -1125,7 +1308,10 @@ public class DshService extends Service {
                     + " · 白名单 " + PhoneBridge.allowed(this).size() + " 个应用");
             appendReport("  · [启动] 手机控制桥 " + (System.currentTimeMillis() - tBoot) + "ms\n");
 
-            String libDir = Env.prepareProot(this, base);
+            String libDir = Env.IS_SU ? "" : Env.prepareProot(this, base);
+            if (Env.IS_SU) {
+                SuRuntime.ensureRuntime(this, base);
+            }
             String apiKey = getApiKey(this);
             /*
              * 把 Key 的**形态**记进报告（不含密钥本身）。
@@ -1136,7 +1322,8 @@ public class DshService extends Service {
              * {@link ApiKey#plausible} 的形态警告，同类问题不用再猜。
              */
             appendReport("  · API Key：" + ApiKey.describe(apiKey) + "\n");
-            appendReport("  · [启动] proot 就绪 " + (System.currentTimeMillis() - tBoot) + "ms\n");
+            appendReport("  · [启动] " + (Env.IS_SU ? "精简 glibc 就绪（零 proot） " : "proot 就绪 ")
+                    + (System.currentTimeMillis() - tBoot) + "ms\n");
 
             /*
              * 装随 APK 自带的 DSH 插件（phone 工具集）。
@@ -1153,20 +1340,22 @@ public class DshService extends Service {
             } catch (Throwable t) {
                 Log.w(TAG, "装自带插件异常", t);
             }
-            // pnpm 仅在插件市场装插件时用到，放后台异步补齐，不阻塞 dsh 启动路径
-            final File baseRef = base;
-            final String tokenRef = tokenDir;
-            final String libRef = libDir;
-            Thread pnpmThread = new Thread(() -> {
-                try {
-                    String pnpmLog = Env.ensurePnpm(baseRef, tokenRef, libRef);
-                    Log.i(TAG, pnpmLog);
-                } catch (Throwable t) {
-                    Log.w(TAG, "后台补 pnpm 异常", t);
-                }
-            }, "dsh-ensure-pnpm");
-            pnpmThread.setDaemon(true);
-            pnpmThread.start();
+            // pnpm 仅在插件市场装插件时用到，放后台异步补齐，不阻塞 dsh 启动路径（Tdsh—su 无 proot 跳过）
+            if (!Env.IS_SU) {
+                final File baseRef = base;
+                final String tokenRef = tokenDir;
+                final String libRef = libDir;
+                Thread pnpmThread = new Thread(() -> {
+                    try {
+                        String pnpmLog = Env.ensurePnpm(baseRef, tokenRef, libRef);
+                        Log.i(TAG, pnpmLog);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "后台补 pnpm 异常", t);
+                    }
+                }, "dsh-ensure-pnpm");
+                pnpmThread.setDaemon(true);
+                pnpmThread.start();
+            }
             appendReport("  · [启动] 自带插件 " + (System.currentTimeMillis() - tBoot) + "ms\n");
 
             /*
@@ -1227,7 +1416,21 @@ public class DshService extends Service {
 
             sUrl = null;
             sKeyError = null;          // 上一轮的错误行不能带到这一轮的报告里
-            Process p = Env.buildProcess(base, cmd, libDir).start();
+            Process p;
+            if (Env.IS_SU) {
+                ProcessBuilder pb = SuRuntime.buildDirectDshProcess(this, base, apiKey, tokenDir);
+                if (relayEnv != null) {
+                    for (String kv : relayEnv) {
+                        int eq = kv.indexOf('=');
+                        if (eq > 0) {
+                            pb.environment().put(kv.substring(0, eq), kv.substring(eq + 1));
+                        }
+                    }
+                }
+                p = pb.start();
+            } else {
+                p = Env.buildProcess(base, cmd, libDir).start();
+            }
             sProcess = p;
             Log.i(TAG, "dsh 进程已启动, apiKey=" + (apiKey.isEmpty() ? "未设置" : "已设置"));
             appendReport("  · [启动] 拉起 dsh 进程 " + (System.currentTimeMillis() - tBoot)

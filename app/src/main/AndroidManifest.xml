@@ -78,6 +78,7 @@
         · 或者用户主动去「手机控制 → 麦克风权限」点一下。
     -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!--
       相机（2026-11-15）：容器里的视觉模块要「不抢前台地拍一张」。
       App 进程里用 Camera2 直接拍，用户只要在「手机权限 → 相机」里授一次权。
@@ -104,6 +105,13 @@
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+
+    <!-- Android 11+ 包可见性：让系统语音识别服务可被 SpeechRecognizer 发现 -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <!-- DSH Web UI 走 http://127.0.0.1:<port>，需要允许明文回环流量 -->
     <application
@@ -749,7 +757,7 @@
         <service
             android:name=".BodyNotifListener"
             android:exported="true"
-            android:label="Tdsh 手机感知（通知事件）"
+            android:label="@string/notif_listener_label"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
@@ -867,6 +875,20 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!--
+          悬浮语音指令权限代理页：长按悬浮球 / 原子岛收音时若尚未授予麦克风权限，
+          由此透明 Activity 弹出系统 RECORD_AUDIO 授权框，授完即刻自动进入收音。
+        -->
+        <activity
+            android:name=".VoicePermActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:windowSoftInputMode="adjustResize|stateHidden"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!--
           DSH 内置输入法：唯一目的是"用键盘的方式"把文字送进微信这类
           会拦截 ACTION_SET_TEXT / input text 的应用。
 
@@ -920,6 +942,21 @@
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
+        </provider>
+
+        <!--
+          SAF DocumentsProvider：将应用私有数据目录（会话、插件、配置文件、运行环境）
+          直接暴露给 MT 管理器 / 系统「文件」应用，免 Root 即可直接浏览、备份和编辑。
+        -->
+        <provider
+            android:name=".TdshDocumentsProvider"
+            android:authorities="${applicationId}.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
         </provider>
 
         <!--

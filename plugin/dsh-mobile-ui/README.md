@@ -22,5 +22,8 @@ dsh plugin --profile web add dsh-mobile-ui-<版本>.tgz
 
 ## 兼容性
 
-要求内核 0.2.1-rc.3 及以上（带客户端模块系统）。App 侧在插件未安装/未加载时
-会用内置注入兜底，两条路径互斥（以 `window.__dshMobileUiActive` 标记判重）。
+全内核兼容版本（1.0.3+），适配 **DSH 0.1.x / 0.2.0-rc.x / 0.2.1-rc.x / 0.2.2-rc.x+** 全系列内核：
+- 自动识别 DSH 客户端模块加载器（`window.__ModuleLoader__.load`），无加载器时安全降级自启不崩溃；
+- 不声明强制 `peerDependencies` / `engines.dsh`，低版本内核的 `dsh-plugin-manager` 不会误拦安装；
+- 修复低版本内核（0.1.x / 0.2.0 / 0.2.1）上的外壳首帧竞态、侧栏收起死锁、点空白关闭失效、硬编码 CSS 哈希、设置页顶栏遮挡等问题；
+- App 侧兜底注入与插件路径以 `window.__dshMobileUiActive` 互斥，不会重复注册监听器。

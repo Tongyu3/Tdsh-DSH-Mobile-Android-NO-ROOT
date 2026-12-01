@@ -398,7 +398,7 @@ final class TtsLocal {
 
     /** "正在加载"的崩溃标记：native 加载成功才删（见 ensure 里的说明）。 */
     private static java.io.File crashMark() {
-        return new java.io.File("/sdcard/.dsh-phone/.tts-loading");
+        return new java.io.File(Env.SHARED_DIR + "/.tts-loading");
     }
 
     private static String readFirstLine(java.io.File f) {
@@ -446,7 +446,7 @@ final class TtsLocal {
      */
     static void trace(String line) {
         try {
-            java.io.File dir = new java.io.File("/sdcard/.dsh-phone");
+            java.io.File dir = new java.io.File(Env.SHARED_DIR);
             if (!dir.exists()) dir.mkdirs();
             java.io.File f = new java.io.File(dir, "tts-local.log");
             if (f.length() > 64 * 1024) f.delete();
