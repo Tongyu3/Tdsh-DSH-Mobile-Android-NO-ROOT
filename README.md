@@ -4,6 +4,14 @@
 
 装好之后 DSH 就跑在手机本地的一个 Linux 容器里 —— 不需要电脑、不需要服务器、不需要 root。
 
+> [!TIP]
+> ### ⚡ 极速尝鲜：独立测试版 **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)** 已单开仓库！
+> 想要 **0 proot、零 Ubuntu 容器、约 3 秒级冷启动秒开**？欢迎体验全新极速架构分支 **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)**：
+> - **0 proot 原生直跑**：内置 Android 补丁版精简 arm64 glibc 直接运行 Node 24 与 DSH，彻底告别 proot / ptrace 拦截开销，响应更快、发热更低；
+> - **秒级冷启动**：跳过传统 Linux 容器层与开屏动画，冷启动实测约 **3 秒直达对话界面**；
+> - **同机并存互不干扰**：独立包名、独立端口与独立存储目录，可与本正式版 Tdsh 同时安装使用，**不会覆盖正式版任何数据与会话**。
+> 👉 前往下载与体验：**https://github.com/Tongyu3/Tdsh-su**（[Releases 下载页](https://github.com/Tongyu3/Tdsh-su/releases)）
+
 > ### ⚠️ 非官方声明
 > 本项目是**第三方非官方封装**，与 DeepSeek **没有任何隶属、合作或背书关系**。
 > "DeepSeek"、"DeepSeek Harness" 等名称归其权利人所有，此处仅用于说明兼容对象。
