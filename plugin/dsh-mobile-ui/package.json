@@ -1,6 +1,6 @@
 {
   "name": "dsh-mobile-ui",
-  "version": "1.0.4",
+  "version": "1.0.11",
   "description": "Tdsh 手机界面适配（全内核兼容版，适配 DSH 0.1.x / 0.2.0 / 0.2.1 / 0.2.2+）：窄屏版式、设置面板两态、侧栏抽屉、图片预览、拍照入口、低电量降载。",
   "type": "module",
   "main": "index.js",

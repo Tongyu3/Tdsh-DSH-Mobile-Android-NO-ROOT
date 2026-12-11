@@ -11,7 +11,10 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -39,6 +42,8 @@ public final class SuRuntime {
     private static final String BUNDLE_ASSET = "su-glibc-arm64.tgz";
     private static final String PRELOAD_ASSET = "su-preload.cjs";
     private static final String MARKER_VERSION = "su-glibc-v2-android";
+    private static final String PNPM_VERSION = "9.15.9";
+    private static final String PNPM_TARBALL_PATH = "/pnpm/-/pnpm-" + PNPM_VERSION + ".tgz";
 
     private SuRuntime() { }
 
@@ -72,6 +77,137 @@ public final class SuRuntime {
 
     public static File dshBinJs(File base) {
         return new File(rootfs(base), "opt/" + Env.NODE_DIR + "/lib/node_modules/@deepseek-ai/dsh/lib/bin.js");
+    }
+
+    public static File pnpmCjs(File base) {
+        return new File(rootfs(base), "opt/pnpm-9/bin/pnpm.cjs");
+    }
+
+    public static File pnpxCjs(File base) {
+        return new File(rootfs(base), "opt/pnpm-9/bin/pnpx.cjs");
+    }
+
+    /**
+     * 纯 Java 零 proot 补齐纯 JS 版 pnpm 9.15.9（用于 DSH 插件安装与 dsh plugin 命令）。
+     * pnpm 12 原生二进制写死 /lib/ld-linux-aarch64.so.1 在裸机 Android 不可用；
+     * pnpm 9.15.9 为纯 JS，通过 rootfs/bin/pnpm 包装经 glibc loader 直跑 node。
+     */
+    public static synchronized String ensureSuPnpm(Context ctx, File base) {
+        try {
+            File cjs = pnpmCjs(base);
+            if (cjs.isFile() && cjs.length() > 0) {
+                writeWrappers(base);
+                return "pnpm " + PNPM_VERSION + " 已就绪";
+            }
+            File rf = rootfs(base);
+            File optDir = new File(rf, "opt");
+            mkdirs(optDir);
+            File targetDir = new File(optDir, "pnpm-9");
+            File staging = new File(optDir, "pnpm-9.staging-" + System.currentTimeMillis());
+            mkdirs(staging);
+
+            String[] registries = Region.npmRegistries(ctx);
+            String lastErr = "未知错误";
+            boolean ok = false;
+            for (int attempt = 0; attempt < 4 && !ok; attempt++) {
+                String reg = registries[attempt % registries.length];
+                while (reg.endsWith("/")) reg = reg.substring(0, reg.length() - 1);
+                String urlStr = reg + PNPM_TARBALL_PATH;
+                HttpURLConnection conn = null;
+                try {
+                    Env.deleteRecursively(staging);
+                    mkdirs(staging);
+                    String baseCanon = staging.getCanonicalPath();
+                    conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setConnectTimeout(15_000);
+                    conn.setReadTimeout(60_000);
+                    conn.setRequestProperty("User-Agent", "Tdsh-Su-Pnpm/1.0");
+                    int code = conn.getResponseCode();
+                    if (code >= 300 && code < 400) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (loc == null || loc.isEmpty()) throw new IOException("重定向无 Location");
+                        conn = (HttpURLConnection) new URL(loc).openConnection();
+                        conn.setConnectTimeout(15_000);
+                        conn.setReadTimeout(60_000);
+                        code = conn.getResponseCode();
+                    }
+                    if (code != 200) throw new IOException("HTTP " + code);
+
+                    byte[] buf = new byte[32 * 1024];
+                    try (InputStream raw = new BufferedInputStream(conn.getInputStream(), 32 * 1024);
+                         GZIPInputStream gz = new GZIPInputStream(raw, 32 * 1024);
+                         TarArchiveInputStream tin = new TarArchiveInputStream(gz)) {
+                        TarArchiveEntry entry;
+                        while ((entry = tin.getNextEntry()) != null) {
+                            String name = entry.getName();
+                            if (name == null) continue;
+                            String rel = name.replace('\\', '/');
+                            while (rel.startsWith("./")) rel = rel.substring(2);
+                            while (rel.startsWith("/")) rel = rel.substring(1);
+                            int slash = rel.indexOf('/');
+                            rel = slash < 0 ? "" : rel.substring(slash + 1);
+                            if (rel.isEmpty()) continue;
+                            File out = new File(staging, rel);
+                            String outCanon = out.getCanonicalPath();
+                            if (!outCanon.equals(baseCanon) && !outCanon.startsWith(baseCanon + File.separator)) {
+                                continue;
+                            }
+                            if (entry.isDirectory()) {
+                                mkdirs(out);
+                            } else if (entry.isSymbolicLink()) {
+                                File parent = out.getParentFile();
+                                if (parent != null) mkdirs(parent);
+                                if (out.exists() || isSymlink(out)) {
+                                    //noinspection ResultOfMethodCallIgnored
+                                    out.delete();
+                                }
+                                if (Build.VERSION.SDK_INT >= 21) {
+                                    try { Os.symlink(entry.getLinkName(), out.getAbsolutePath()); } catch (Throwable ignore) { }
+                                }
+                            } else if (entry.isFile()) {
+                                File parent = out.getParentFile();
+                                if (parent != null) mkdirs(parent);
+                                try (FileOutputStream fos = new FileOutputStream(out)) {
+                                    int n;
+                                    while ((n = tin.read(buf)) > 0) fos.write(buf, 0, n);
+                                }
+                                if ((entry.getMode() & 0111) != 0) chmodExec(out);
+                            }
+                        }
+                    }
+                    if (new File(staging, "bin/pnpm.cjs").isFile()) {
+                        ok = true;
+                    } else {
+                        lastErr = "包内缺少 bin/pnpm.cjs";
+                    }
+                } catch (Throwable t) {
+                    lastErr = t.getClass().getSimpleName() + ": " + t.getMessage();
+                    try { Thread.sleep(500L * (attempt + 1)); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                } finally {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Throwable ignore) { }
+                    }
+                }
+            }
+            if (!ok) {
+                Env.deleteRecursively(staging);
+                return "后台补纯 JS pnpm 失败（" + lastErr + "），下次启动将重试";
+            }
+            if (targetDir.exists()) Env.deleteRecursively(targetDir);
+            if (!staging.renameTo(targetDir)) {
+                Env.deleteRecursively(staging);
+                return "后台补 pnpm 切换目录失败";
+            }
+            writeWrappers(base);
+            return "pnpm " + PNPM_VERSION + "（纯 JS）已装好，插件市场与第三方插件安装可用";
+        } catch (Throwable t) {
+            return "后台补 pnpm 异常：" + t.getMessage();
+        }
     }
 
     /** 精简 glibc 包是否已解压到位。 */
@@ -124,6 +260,10 @@ public final class SuRuntime {
         mkdirs(new File(rf, "root/.dsh/profiles/web"));
         mkdirs(new File(rf, "root/.agents"));
         mkdirs(new File(rf, "root/.node-compile-cache"));
+        mkdirs(new File(rf, "root/.local/share/pnpm/store"));
+        mkdirs(new File(rf, "root/.local/state"));
+        mkdirs(new File(rf, "root/.cache/npm"));
+        mkdirs(new File(rf, "root/.config"));
         mkdirs(new File(rf, "tmp"));
         mkdirs(new File(rf, "etc/ssl/certs"));
         mkdirs(new File(rf, "run/dsh-network"));
@@ -156,7 +296,11 @@ public final class SuRuntime {
             if (bins != null) {
                 for (File f : bins) {
                     String n = f.getName();
-                    if ("bash".equals(n) || "sh".equals(n) || "node".equals(n) || "dsh".equals(n) || "phone".equals(n)) continue;
+                    if ("bash".equals(n) || "sh".equals(n) || "node".equals(n)
+                            || "dsh".equals(n) || "phone".equals(n)
+                            || "npm".equals(n) || "npx".equals(n)
+                            || "pnpm".equals(n) || "pnpx".equals(n)
+                            || "env".equals(n)) continue;
                     //noinspection ResultOfMethodCallIgnored
                     f.delete();
                 }
@@ -169,6 +313,14 @@ public final class SuRuntime {
             }
             writeUtf8(shWrap, "#!/system/bin/sh\nexec /system/bin/sh \"$@\"\n");
             chmodExec(shWrap);
+
+            File envWrap = new File(rf, "bin/env");
+            if (isSymlink(envWrap)) {
+                //noinspection ResultOfMethodCallIgnored
+                envWrap.delete();
+            }
+            writeUtf8(envWrap, "#!/system/bin/sh\nexec /system/bin/env \"$@\"\n");
+            chmodExec(envWrap);
 
             File bashWrap = new File(rf, "bin/bash");
             writeUtf8(bashWrap,
@@ -190,6 +342,41 @@ public final class SuRuntime {
                             + "export GLIBC_TUNABLES=glibc.pthread.rseq=0 UV_USE_IO_URING=0\n"
                             + "exec \"" + ld + "\" --library-path \"" + lib + "\" \"" + node + "\" \"" + dshJs + "\" \"$@\"\n");
             chmodExec(dshWrap);
+
+            String npmCliJs = new File(rf, "opt/" + Env.NODE_DIR + "/lib/node_modules/npm/bin/npm-cli.js").getAbsolutePath();
+            File npmWrap = new File(rf, "bin/npm");
+            writeUtf8(npmWrap,
+                    "#!/system/bin/sh\n"
+                            + "export GLIBC_TUNABLES=glibc.pthread.rseq=0 UV_USE_IO_URING=0\n"
+                            + "exec \"" + ld + "\" --library-path \"" + lib + "\" \"" + node + "\" \"" + npmCliJs + "\" \"$@\"\n");
+            chmodExec(npmWrap);
+
+            String npxCliJs = new File(rf, "opt/" + Env.NODE_DIR + "/lib/node_modules/npm/bin/npx-cli.js").getAbsolutePath();
+            File npxWrap = new File(rf, "bin/npx");
+            writeUtf8(npxWrap,
+                    "#!/system/bin/sh\n"
+                            + "export GLIBC_TUNABLES=glibc.pthread.rseq=0 UV_USE_IO_URING=0\n"
+                            + "exec \"" + ld + "\" --library-path \"" + lib + "\" \"" + node + "\" \"" + npxCliJs + "\" \"$@\"\n");
+            chmodExec(npxWrap);
+
+            File pnpmJs = pnpmCjs(base);
+            if (pnpmJs.isFile()) {
+                File pnpmWrap = new File(rf, "bin/pnpm");
+                writeUtf8(pnpmWrap,
+                        "#!/system/bin/sh\n"
+                                + "export GLIBC_TUNABLES=glibc.pthread.rseq=0 UV_USE_IO_URING=0 npm_config_package_import_method=copy\n"
+                                + "exec \"" + ld + "\" --library-path \"" + lib + "\" \"" + node + "\" \"" + pnpmJs.getAbsolutePath() + "\" \"$@\"\n");
+                chmodExec(pnpmWrap);
+            }
+            File pnpxJs = pnpxCjs(base);
+            if (pnpxJs.isFile()) {
+                File pnpxWrap = new File(rf, "bin/pnpx");
+                writeUtf8(pnpxWrap,
+                        "#!/system/bin/sh\n"
+                                + "export GLIBC_TUNABLES=glibc.pthread.rseq=0 UV_USE_IO_URING=0 npm_config_package_import_method=copy\n"
+                                + "exec \"" + ld + "\" --library-path \"" + lib + "\" \"" + node + "\" \"" + pnpxJs.getAbsolutePath() + "\" \"$@\"\n");
+                chmodExec(pnpxWrap);
+            }
 
             String phoneJs = new File(rf, "usr/local/bin/phone").getAbsolutePath();
             File phoneWrap = new File(rf, "bin/phone");
@@ -286,6 +473,43 @@ public final class SuRuntime {
         return pb;
     }
 
+    /**
+     * 构造零 proot 直跑 {@code dsh plugin --profile web <args...>} 的 ProcessBuilder
+     * （供内置插件市场安装/卸载插件使用，彻底摆脱 proot 与 Ubuntu rootfs 依赖）。
+     */
+    public static ProcessBuilder buildDirectDshPluginProcess(
+            Context ctx, File base, String tokenDir, String registryOverride, String... pluginArgs) throws Exception {
+        ensureRuntime(ctx, base);
+        File rf = rootfs(base);
+        File profileDir = new File(rf, "root/.dsh/profiles/web");
+        mkdirs(profileDir);
+
+        List<String> cmd = new ArrayList<>();
+        cmd.add(ldSo(base).getAbsolutePath());
+        cmd.add("--library-path");
+        cmd.add(libDir(base).getAbsolutePath());
+        cmd.add(nodeBin(base).getAbsolutePath());
+        cmd.add(dshBinJs(base).getAbsolutePath());
+        cmd.add("plugin");
+        cmd.add("--profile");
+        cmd.add("web");
+        if (pluginArgs != null) {
+            for (String a : pluginArgs) {
+                if (a != null) cmd.add(a);
+            }
+        }
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        pb.directory(profileDir);
+        Map<String, String> env = pb.environment();
+        populateSuEnv(ctx, base, env, tokenDir, null);
+        if (registryOverride != null && !registryOverride.isEmpty()) {
+            env.put("npm_config_registry", registryOverride);
+        }
+        return pb;
+    }
+
     /** 填充 Tdsh—su 裸机运行所需的全部环境变量。 */
     public static void populateSuEnv(
             Context ctx, File base, Map<String, String> env, String tokenDir, String apiKey) {
@@ -313,8 +537,26 @@ public final class SuRuntime {
         env.put("TEMP", tmpPath);
         env.put("TMP", tmpPath);
         env.put("TERM", "xterm-256color");
-        env.put("LANG", "C.UTF-8");
-        env.put("LC_ALL", "C.UTF-8");
+        // 精简 glibc 不含 locale-archive：用内建 C locale 消除 bash 每条命令 stderr 的 setlocale 警告
+        env.put("LANG", "C");
+        env.remove("LC_ALL");
+        // 与主版 Env.containerCommand 对齐：Android 无 bubblewrap / Landlock，必须默认 danger-full-access
+        env.put("DSH_PERMISSION_MODE", "danger-full-access");
+        env.put("NO_UPDATE_NOTIFIER", "1");
+        env.put("npm_config_package_import_method", "copy");
+        env.put("XDG_DATA_HOME", new File(rf, "root/.local/share").getAbsolutePath());
+        env.put("XDG_CACHE_HOME", new File(rf, "root/.cache").getAbsolutePath());
+        env.put("XDG_CONFIG_HOME", new File(rf, "root/.config").getAbsolutePath());
+        env.put("XDG_STATE_HOME", new File(rf, "root/.local/state").getAbsolutePath());
+        env.put("PNPM_HOME", binPath);
+        env.put("npm_config_store_dir", new File(rf, "root/.local/share/pnpm/store").getAbsolutePath());
+        env.put("npm_config_cache", new File(rf, "root/.cache/npm").getAbsolutePath());
+        if (ctx != null && !env.containsKey("npm_config_registry")) {
+            String[] regs = Region.npmRegistries(ctx);
+            if (regs != null && regs.length > 0 && regs[0] != null && !regs[0].isEmpty()) {
+                env.put("npm_config_registry", regs[0]);
+            }
+        }
         env.put("SHELL", new File(rf, "bin/bash").getAbsolutePath());
         env.put("PATH", binPath + ":" + nodeBinDir + ":/system/bin:/system/xbin");
 

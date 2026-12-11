@@ -531,6 +531,35 @@ public final class PhoneBridge {
         try {
             File base = Env.base(ctx);
             String tokenDir = PhoneBridge.tokenDir(ctx);
+            if (Env.IS_SU) {
+                if (!SuRuntime.isInstalled(base)) {
+                    return "运行时尚未初始化完成，请先回首页完成初始化。";
+                }
+                SuRuntime.ensureRuntime(ctx, base);
+                // 先补齐随包插件与所有 file:./*.tgz，避免 pnpm 解析依赖树时因缺本地 tarball 报错
+                Env.installPhonePlugin(ctx, base, tokenDir, "");
+                // 同步确保纯 JS pnpm 9.15.9 就绪（首次打开市场可能后台线程还没下完）
+                String pnpmMsg = SuRuntime.ensureSuPnpm(ctx, base);
+                if (!SuRuntime.pnpmCjs(base).isFile()) {
+                    return "无法准备插件安装器 pnpm：" + pnpmMsg;
+                }
+                String[] regs = Region.npmRegistries(ctx);
+                String lastOut = "";
+                for (int i = 0; i < regs.length; i++) {
+                    ProcessBuilder pb = SuRuntime.buildDirectDshPluginProcess(
+                            ctx, base, tokenDir, regs[i], "add", pkg);
+                    lastOut = runDirectProcess(pb, "su-plugin-add", 240_000L);
+                    if (marketInstalled(ctx).contains(pkg)) {
+                        return "OK 已安装 " + pkg + "。\n重启 DSH 后生效（App 内「重试」或重开 App）。\n\n" + tailOf(lastOut, 400);
+                    }
+                    // 若镜像尚未同步该新包（404 / ETARGET / ENOTFOUND / ECONN），自动切备用源重试一次
+                    boolean maybeRegistryMiss = lastOut.contains("404") || lastOut.contains("ETARGET")
+                            || lastOut.contains("Not Found") || lastOut.contains("ECONN")
+                            || lastOut.contains("ETIMEDOUT") || lastOut.contains("ENOTFOUND");
+                    if (!maybeRegistryMiss) break;
+                }
+                return "没能装上 " + pkg + "：\n" + tailOf(lastOut, 900);
+            }
             String[] cmd = Env.dshPluginCommand(base, tokenDir, "add", pkg);
             String r = runInContainer(ctx, cmd, "plugin-add");
             // 以 profile 里的实际结果为准，不看退出码
@@ -549,7 +578,26 @@ public final class PhoneBridge {
             if ("@deepseek-ai/dsh-base".equals(pkg) || "@deepseek-ai/dsh-web-app".equals(pkg)) {
                 return "这是 DSH 自带的必需组件，不能卸载。";
             }
-            String[] cmd = Env.dshPluginCommand(Env.base(ctx), PhoneBridge.tokenDir(ctx), "remove", pkg);
+            File base = Env.base(ctx);
+            String tokenDir = PhoneBridge.tokenDir(ctx);
+            if (Env.IS_SU) {
+                if (!SuRuntime.isInstalled(base)) {
+                    return "运行时尚未初始化完成。";
+                }
+                SuRuntime.ensureRuntime(ctx, base);
+                String pnpmMsg = SuRuntime.ensureSuPnpm(ctx, base);
+                if (!SuRuntime.pnpmCjs(base).isFile()) {
+                    return "无法准备插件管理器 pnpm：" + pnpmMsg;
+                }
+                ProcessBuilder pb = SuRuntime.buildDirectDshPluginProcess(
+                        ctx, base, tokenDir, null, "remove", pkg);
+                String r = runDirectProcess(pb, "su-plugin-remove", 180_000L);
+                if (!marketInstalled(ctx).contains(pkg)) {
+                    return "OK 已卸载 " + pkg + "。重启 DSH 后生效。";
+                }
+                return "没能卸载 " + pkg + "：\n" + tailOf(r, 700);
+            }
+            String[] cmd = Env.dshPluginCommand(base, tokenDir, "remove", pkg);
             String r = runInContainer(ctx, cmd, "plugin-remove");
             if (!marketInstalled(ctx).contains(pkg)) {
                 return "OK 已卸载 " + pkg + "。重启 DSH 后生效。";
@@ -601,6 +649,38 @@ public final class PhoneBridge {
             if (pkgName.isEmpty()) return "ERROR 需要 pkg=<包名>\n";
             if (!pkgName.matches("[A-Za-z0-9@/._-]+")) return "ERROR 包名不合法\n";
             return "remove".equals(op) ? marketRemove(ctx, pkgName) : marketAdd(ctx, pkgName);
+        } catch (Throwable t) {
+            return "ERROR " + t + "\n";
+        }
+    }
+
+    /** Tdsh—su 零 proot 直跑进程并带超时回收输出。 */
+    private static String runDirectProcess(ProcessBuilder pb, String tag, long timeoutMs) {
+        try {
+            Process p = pb.start();
+            StringBuilder out = new StringBuilder();
+            Thread r = new Thread(() -> {
+                try (java.io.BufferedReader br = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(p.getInputStream(), "UTF-8"))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        synchronized (out) {
+                            if (out.length() < 64_000) out.append(line).append('\n');
+                        }
+                    }
+                } catch (Throwable ignore) { }
+            }, "phone-" + tag + "-reader");
+            r.setDaemon(true);
+            r.start();
+            boolean done = Proc.waitFor(p, timeoutMs);
+            if (!done) {
+                Proc.killForcibly(p);
+                return "ERROR 安装超时（" + (timeoutMs / 1000) + " 秒），已放弃\n";
+            }
+            r.join(2000);
+            String log;
+            synchronized (out) { log = out.toString().trim(); }
+            return "exit=" + p.exitValue() + "\n" + log + "\n";
         } catch (Throwable t) {
             return "ERROR " + t + "\n";
         }

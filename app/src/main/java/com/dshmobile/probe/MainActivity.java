@@ -158,6 +158,8 @@ public class MainActivity extends Activity {
     /** 拍照请求码 / 相机运行时权限请求码。 */
     private static final int REQ_CAMERA = 1004;
     private static final int REQ_CAMERA_PERM = 1005;
+    /** Tdsh—su 专属：dsh-anywhere 远程遥控原生扫码请求码。 */
+    private static final int REQ_QR_SCAN = 1006;
 
     /** 相机要写入的照片文件与其 FileProvider URI（onActivityResult 里回收）。 */
     private File pendingCameraFile;
@@ -528,45 +530,165 @@ public class MainActivity extends Activity {
      * 两者是竞争关系，顺序一变就出错。现在两边只存值，
      * 真正写 padding 的只有这一个方法。
      */
-    private int insTop = 0;      // 安全区顶部（已扣除 DSH 头部自带内边距）
+    private int insTop = 0;      // 安全区顶部（系统状态栏 / 挖孔真实高度，供边到边网页精确避让）
     private int insBottom = 0;   // 输入法 / 导航栏占的底部
+    /** 网页实时上报的精确底色（ARGB），用于填充 contentRoot 兜底背景与状态栏明暗判断。 */
+    private volatile int pageBgColor = 0;
+    /** 最近一次确认的状态栏图标明暗（true = 浅底深字，false = 深底白字），供 onResume/焦点恢复同步。 */
+    private volatile boolean lastStatusBarLight = true;
     /** 原生侧实时记录的软键盘可见状态（比网页 visualViewport 更准确，因为 contentRoot 会随键盘缩放）。 */
     private volatile boolean imeVisible = false;
     /** 点加号 `+` / 附件菜单时的原生输入法静默窗口（uptimeMillis），窗口内拦截 WebView 弹键盘。 */
     private volatile long imeSuppressUntil = 0L;
+    /** 静默窗口内是否曾拦过 WebView 的文本输入连接（用于用户下次主动点输入框时重置 IMM）。 */
+    private volatile boolean imeBlockedDuringSuppress = false;
 
-    /** 把上下两个值合并写进 contentRoot；任一值变化都走这里。 */
+    /** 当前顶部安全区换算为 CSS px（状态栏与挖孔较大值，横屏为 0）。 */
+    private int currentSafeTopCssPx() {
+        try {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            if (dm != null && dm.widthPixels > dm.heightPixels) return 0;
+            int px = insTop;
+            if (px <= 0) {
+                int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+                if (id > 0) px = getResources().getDimensionPixelSize(id);
+            }
+            float d = (dm != null && dm.density > 0f) ? dm.density : 1f;
+            return Math.max(0, (int) Math.ceil(px / d));
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** 用户是否开启「顶部显示安全区」硬避让（true = 原生外侧垫出状态栏/挖孔，防任意第三方插件遮挡；false = 默认真全屏壁纸覆盖）。 */
+    static final String PREF_TOP_SAFE_AREA = "top_safe_area_mode";
+
+    static boolean isTopSafeAreaMode(Context c) {
+        if (c == null) return false;
+        try {
+            return c.getSharedPreferences(DshService.PREFS, MODE_PRIVATE)
+                    .getBoolean(PREF_TOP_SAFE_AREA, false);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static void setTopSafeAreaMode(Context c, boolean on) {
+        if (c == null) return;
+        try {
+            c.getSharedPreferences(DshService.PREFS, MODE_PRIVATE)
+                    .edit().putBoolean(PREF_TOP_SAFE_AREA, on).apply();
+        } catch (Throwable ignore) { }
+        MainActivity live = sLiveActivity;
+        if (live != null) {
+            live.runOnUiThread(() -> {
+                try {
+                    live.applyContentPadding();
+                    if (on && live.contentRoot != null) {
+                        int bg = live.pageBgColor != 0 ? live.pageBgColor
+                                : (live.shouldUseLight() ? 0xFFFFFFFF : 0xFF17181B);
+                        live.contentRoot.setBackgroundColor(bg);
+                    }
+                    live.syncSafeTopToWeb();
+                } catch (Throwable ignore) { }
+            });
+        }
+    }
+
+    /** 把顶部安全区模式与高度（CSS px）实时同步给 WebView（无需重启容器或重载页面）。 */
+    private void syncSafeTopToWeb() {
+        final WebView wv = webView;
+        if (wv == null) return;
+        final boolean hardSafe = isTopSafeAreaMode(this);
+        final int cssPx = currentSafeTopCssPx();
+        runOnUiThread(() -> {
+            try {
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                            "window.__dshSetTopMode?window.__dshSetTopMode(" + hardSafe + "," + cssPx + ")"
+                            + ":(window.__dshSetSafeTop&&window.__dshSetSafeTop(" + cssPx + "))", null);
+                }
+            } catch (Throwable ignore) { }
+        });
+    }
+
+    /**
+     * 顶部布局双模式（2026-12-11）：
+     * - 默认（关闭顶部安全区开关）：顶部 paddingTop=0，WebView 与自定义壁纸从 y=0 铺满，前端精准避让；
+     * - 开启「顶部显示安全区」：原生 contentRoot 顶部让出 insTop，保证任何第三方全屏插件绝不与状态栏/挖孔重叠。
+     * 底部始终保留导航栏与 IME 避让。
+     */
     private void applyContentPadding() {
         if (contentRoot == null) return;
-        contentRoot.setPadding(0, insTop, 0, insBottom);
+        int topPad = isTopSafeAreaMode(this) ? insTop : 0;
+        contentRoot.setPadding(0, topPad, 0, insBottom);
+    }
+
+    /** 根据页面底色明暗切换状态栏文字/图标颜色（浅底深字 / 深底白字），兼容 MIUI / Android 11+。 */
+    private void applyStatusBarIconTint(boolean lightBg) {
+        lastStatusBarLight = lightBg;
+        try {
+            android.view.Window win = getWindow();
+            if (win == null) return;
+            android.view.View dv = win.getDecorView();
+            if (dv == null) return;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.view.WindowInsetsController ctrl = dv.getWindowInsetsController();
+                if (ctrl != null) {
+                    int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
+                    ctrl.setSystemBarsAppearance(lightBg ? mask : 0, mask);
+                }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                int flags = dv.getSystemUiVisibility();
+                if (lightBg) flags |= android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                else flags &= ~android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                dv.setSystemUiVisibility(flags);
+            }
+        } catch (Throwable ignore) { }
     }
 
     /** 开屏收起后，把系统栏交还给系统默认表现。 */
     /**
-     * 监听输入法高度，把内容压短到键盘上沿。
+     * 监听系统栏（状态栏 + 挖孔）与输入法高度，精确写入 contentRoot 的上下内边距。
      *
-     * <p>API 30+ 用 {@code WindowInsets.Type.ime()}  + navigationBars 取较大值；
-     * 老机型用 {@code getSystemWindowInsetBottom()} 回退。
-     * 两者都是“输入法占了多少底部空间”的同一个量。
+     * <p>API 30+ 用 {@code WindowInsets.Type.statusBars() | displayCutout()} 与
+     * {@code ime() / navigationBars()}；老机型用 {@code getSystemWindowInsetTop/Bottom()} 回退。
+     * WebView 从状态栏下沿开始布局，顶部标签、设置页返回键与任何 fixed 浮层都不会再被状态栏吃掉。
      */
     private void decorPostInsets() {
         try {
             final android.view.View decor = getWindow().getDecorView();
             final int imeThreshold = (int) (100f * getResources().getDisplayMetrics().density);
             decor.setOnApplyWindowInsetsListener((v, insets) -> {
+                int statusTop = 0;
                 int navBottom = 0;
                 int imeBottom = 0;
                 boolean imeNow;
                 if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    statusTop = insets.getInsets(
+                            android.view.WindowInsets.Type.statusBars()
+                            | android.view.WindowInsets.Type.displayCutout()).top;
                     navBottom = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom;
                     imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
                     imeNow = insets.isVisible(android.view.WindowInsets.Type.ime()) || imeBottom > imeThreshold;
                 } else {
+                    statusTop = insets.getSystemWindowInsetTop();
+                    if (android.os.Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                        statusTop = Math.max(statusTop, insets.getDisplayCutout().getSafeInsetTop());
+                    }
                     int sysBot = insets.getSystemWindowInsetBottom();
                     imeNow = sysBot > imeThreshold;
                     if (imeNow) imeBottom = sysBot;
                     else navBottom = sysBot;
                 }
+                if (statusTop <= 0 && v.getHeight() > v.getWidth()) {
+                    int resId = getResources().getIdentifier("status_bar_height", "dimen", "android");
+                    if (resId > 0) statusTop = getResources().getDimensionPixelSize(resId);
+                }
+                int prevTop = insTop;
+                insTop = Math.max(0, statusTop);
+                if (insTop != prevTop) syncSafeTopToWeb();
                 if (imeNow && android.os.SystemClock.uptimeMillis() < imeSuppressUntil) {
                     // 处于点 `+` 菜单后的原生静默窗口：立刻压回软键盘且不把布局顶起
                     imeVisible = false;
@@ -629,6 +751,12 @@ public class MainActivity extends Activity {
          */
         if (hasFocus) {
             try { applyCutoutInsets(getWindow().getDecorView()); } catch (Throwable ignore) { }
+            // 焦点回来时若开屏已收起，确保系统状态栏可见且图标明暗不丢（修复状态栏时间/电量偶发消失）
+            if (splash == null || splash.getVisibility() != View.VISIBLE) {
+                showStatusBarAfterSplash();
+                applyStatusBarIconTint(pageBgColor != 0 ? lastStatusBarLight : shouldUseLight());
+            }
+            syncSafeTopToWeb();
         }
     }
 
@@ -670,19 +798,18 @@ public class MainActivity extends Activity {
      */
     private void showStatusBarAfterSplash() {
         try {
+            boolean lightBg = pageBgColor != 0 ? lastStatusBarLight : shouldUseLight();
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 android.view.WindowInsetsController c = getWindow().getInsetsController();
                 if (c != null) {
                     c.show(android.view.WindowInsets.Type.statusBars());
-                    c.setSystemBarsAppearance(
-                            android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
-                            android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
                 }
             } else {
                 android.view.View d = getWindow().getDecorView();
                 d.setSystemUiVisibility(d.getSystemUiVisibility()
                         & ~android.view.View.SYSTEM_UI_FLAG_FULLSCREEN);
             }
+            applyStatusBarIconTint(lightBg);
         } catch (Throwable ignore) { }
     }
 
@@ -761,37 +888,29 @@ public class MainActivity extends Activity {
              * 累加会让它们每回来一次就往下掉一截。
              */
             if (topBar != null) {
-                topBar.setPadding(0, top, 0, 0);
+                // contentRoot 已在原生层垫出 insTop，工具条不再重复叠加顶部安全区
+                topBar.setPadding(0, 0, 0, 0);
             }
             if (output != null) {
                 int pl = output.getPaddingLeft(), pr = output.getPaddingRight();
                 int pb = output.getPaddingBottom();
-                output.setPadding(pl, 40 + top, pr, pb);
+                output.setPadding(pl, 40, pr, pb);
             }
 
-            /*
-             * ⚠️ 只补 contentRoot（工具条 + WebView 那一层），**绝不碰 decor 的子 View**。
-             *
-             * 第一版遍历 decor 的子 View 补 padding，而 splash 挂在更深一层
-             * （decor → windowRoot → splash），`c == splash` 判断永远不命中，
-             * 于是开屏也被往下推了 114px、顶部空出一条 —— 用户截图里那条深色带就是它。
-             * 现在直接落到内容容器上：开屏始终铺满整屏，内容整体下移让开摄像头。
-             */
             if (contentRoot != null) {
-                /*
-                 * 原生侧**不给内容垫 padding**（不再算任何安全区）。
-                 *
-                 * 之前在这里垫 top 内边距，结果那一条是“原生底色”、下面是“网页底色”，
-                 * 两者永远差一点，看上去就是一道接缝（尤其深色下变白条）。
-                 * 现在：padding 归零，WebView 直接铺到屏幕最顶；
-                 * 让开状态栏的事交给网页自己（patch.js 给 body 加 padding-top）。
-                 */
-                insTop = 0;
+                boolean landscape = decor.getWidth() > decor.getHeight() && decor.getWidth() > 0;
+                insTop = landscape ? 0 : Math.max(insTop, top);
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    android.view.WindowInsets ins = decor.getRootWindowInsets();
+                    if (ins != null && ins.getDisplayCutout() != null) {
+                        insTop = Math.max(insTop, ins.getDisplayCutout().getSafeInsetTop());
+                    }
+                }
                 applyContentPadding();
                 contentRoot.setClipToPadding(false);
                 contentRoot.setClipChildren(false);
                 if (LOG_SHELL) android.util.Log.i("DSH_SPLASH",
-                        "沉浸排版: 原生 padding=0，安全区交给网页 (statusBar=" + top + ")");
+                        "原生顶部安全区已生效: insTop=" + insTop + " (statusBar=" + top + ")");
             }
         } catch (Throwable ignore) { }
     }
@@ -1175,6 +1294,70 @@ public class MainActivity extends Activity {
                 + "return 'OK';"
                 + "}catch(e){return 'ERR:'+e;}"
                 + "};"
+                + "if(!window.__dshSuImeFixV1){"
+                + "window.__dshSuImeFixV1=true;"
+                + "var __suImeWatch=0;"
+                + "function __suSetEditorsNoIme(lock){"
+                + "var eds=document.querySelectorAll('[contenteditable=\"true\"]');"
+                + "for(var i=0;i<eds.length;i++){"
+                + "if(lock){eds[i].setAttribute('inputmode','none');eds[i].setAttribute('data-su-imelock','1');}"
+                + "else if(eds[i].getAttribute('data-su-imelock')==='1'){eds[i].removeAttribute('inputmode');eds[i].removeAttribute('data-su-imelock');}"
+                + "}"
+                + "}"
+                + "function __suIsSendBtn(b){"
+                + "if(!b)return false;"
+                + "if(b.type==='submit')return true;"
+                + "var l=((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('title')||'')).toLowerCase();"
+                + "return /发送|send|停止|stop|暂停|pause/.test(l);"
+                + "}"
+                + "function __suIsComposerAction(el){"
+                + "if(!el||!el.closest)return false;"
+                + "if(el.closest('[contenteditable=\"true\"],textarea,input'))return false;"
+                + "if(el.closest('[role=\"menu\"],[role=\"listbox\"],[role=\"menuitem\"],[data-radix-popper-content-wrapper],[data-floating-ui-portal]'))return true;"
+                + "var btn=el.closest('button,[role=\"button\"]');"
+                + "if(!btn||__suIsSendBtn(btn))return false;"
+                + "var lb=((btn.getAttribute('aria-label')||'')+' '+(btn.getAttribute('title')||'')+' '+(btn.textContent||'')).trim();"
+                + "if(/添加|附件|文件|图片|拍照|权限|模型|切换|命令|\\+/.test(lb))return true;"
+                + "var p=btn.parentElement;"
+                + "for(var k=0;k<6&&p;k++){"
+                + "if(p.querySelector&&p.querySelector('[contenteditable=\"true\"],textarea')){return true;}"
+                + "p=p.parentElement;"
+                + "}"
+                + "return false;"
+                + "}"
+                + "function __suSuppressNow(ms){"
+                + "__suSetEditorsNoIme(true);"
+                + "try{var ae=document.activeElement;if(ae&&(ae.isContentEditable||ae.tagName==='TEXTAREA'))ae.blur();}catch(e){}"
+                + "try{if(window.DshAndroid&&DshAndroid.suppressSoftKeyboard)DshAndroid.suppressSoftKeyboard(ms||2500);}catch(e){}"
+                + "if(__suImeWatch){clearInterval(__suImeWatch);__suImeWatch=0;}"
+                + "var ticks=0;"
+                + "__suImeWatch=setInterval(function(){"
+                + "ticks++;"
+                + "var menu=document.querySelector('[role=\"menu\"],[role=\"listbox\"],[data-radix-popper-content-wrapper],[data-floating-ui-portal]');"
+                + "if(menu&&ticks<40){"
+                + "__suSetEditorsNoIme(true);"
+                + "try{if(window.DshAndroid&&DshAndroid.suppressSoftKeyboard)DshAndroid.suppressSoftKeyboard(1000);}catch(e){}"
+                + "}else if(ticks>=4){"
+                + "clearInterval(__suImeWatch);__suImeWatch=0;__suSetEditorsNoIme(false);"
+                + "}"
+                + "},250);"
+                + "}"
+                + "function __suOnDown(ev){"
+                + "var t=ev.target;"
+                + "if(!t||!t.closest)return;"
+                + "if(t.closest('[contenteditable=\"true\"],textarea,input')){"
+                + "if(__suImeWatch){clearInterval(__suImeWatch);__suImeWatch=0;}"
+                + "__suSetEditorsNoIme(false);"
+                + "try{if(window.DshAndroid&&DshAndroid.allowSoftKeyboard)DshAndroid.allowSoftKeyboard();}catch(e){}"
+                + "return;"
+                + "}"
+                + "if(__suIsComposerAction(t)){__suSuppressNow(2500);}"
+                + "}"
+                + "document.addEventListener('pointerdown',__suOnDown,true);"
+                + "document.addEventListener('touchstart',__suOnDown,true);"
+                + "document.addEventListener('mousedown',__suOnDown,true);"
+                + "document.addEventListener('click',function(ev){if(__suIsComposerAction(ev.target))__suSuppressNow(2200);},true);"
+                + "}"
                 + "})();";
         try {
             view.evaluateJavascript(js, null);
@@ -1273,6 +1456,8 @@ public class MainActivity extends Activity {
 
         final boolean initLight = shouldUseLight();
         final int initBg = initLight ? SPLASH_BG_LIGHT : SPLASH_BG_DARK;
+        root.setBackgroundColor(initLight ? 0xFFFFFFFF : 0xFF17181B);
+        applyStatusBarIconTint(initLight);
         LinearLayout bar = InitUi.newCard(this, initBg, initLight);
         /*
          * 顶部栏底色 = 开屏底色（原来是 #1F2430，会和开屏形成一条色差）。
@@ -1526,9 +1711,19 @@ public class MainActivity extends Activity {
         } catch (Throwable ignore) { }
         webView = new WebView(this) {
             @Override
+            public boolean onCheckIsTextEditor() {
+                if (android.os.SystemClock.uptimeMillis() < imeSuppressUntil) {
+                    imeBlockedDuringSuppress = true;
+                    return false;
+                }
+                return super.onCheckIsTextEditor();
+            }
+
+            @Override
             public android.view.inputmethod.InputConnection onCreateInputConnection(
                     android.view.inputmethod.EditorInfo outAttrs) {
                 if (android.os.SystemClock.uptimeMillis() < imeSuppressUntil) {
+                    imeBlockedDuringSuppress = true;
                     hideSoftKeyboardOnUi();
                     return null;
                 }
@@ -1630,7 +1825,10 @@ public class MainActivity extends Activity {
                 if (Env.IS_SU && isDshAppUrl(url)) {
                     injectSuVoiceAndThinkingHooks(view);
                 }
-                if (isDshAppUrl(url)) syncLowPowerToWeb();
+                if (isDshAppUrl(url)) {
+                    syncLowPowerToWeb();
+                    syncSafeTopToWeb();
+                }
                 if (isDshAppUrl(url) && sPendingVoiceCmd != null) {
                     uiHandler.postDelayed(() -> tryFlushPendingVoiceCmd(0), 500L);
                 }
@@ -2054,7 +2252,12 @@ public class MainActivity extends Activity {
          * 之后每帧什么时候送显由窗口决定，CSS 动画再快也顶不过这个上限。
          */
         HighFps.request(this, HighFps.WANT_Hz);
+        applyContentPadding();
         syncLowPowerToWeb();
+        syncSafeTopToWeb();
+        if (splash == null || splash.getVisibility() != View.VISIBLE) {
+            showStatusBarAfterSplash();
+        }
 
         /*
          * 【系统栏：为什么这里**不做**任何内边距处理（2026-10-05 实测后撤掉）】
@@ -3589,6 +3792,11 @@ public class MainActivity extends Activity {
     }
 
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (Env.IS_SU && requestCode == REQ_QR_SCAN) {
+            String qr = (resultCode == RESULT_OK && data != null) ? data.getStringExtra("qr") : null;
+            deliverQrScanResult(qr);
+            return;
+        }
         if (requestCode == REQ_CAMERA) {
             // 先把 pending 状态取出并清空，再答复：保证 pendingFileChooser 的回调只会被调用一次
             ValueCallback<Uri[]> camCb = this.pendingFileChooser;
@@ -6525,7 +6733,28 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void deliverQrScanResult(final String qr) {
+        runOnUiThread(() -> {
+            if (webView == null) return;
+            String arg = (qr != null && !qr.trim().isEmpty())
+                    ? org.json.JSONObject.quote(qr.trim()) : "null";
+            try {
+                webView.evaluateJavascript(
+                        "try{window.__dshQrResult&&window.__dshQrResult(" + arg + ");}catch(e){}", null);
+            } catch (Throwable ignore) { }
+        });
+    }
+
     private void hideSoftKeyboardOnUi() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.view.View decor = getWindow() != null ? getWindow().getDecorView() : null;
+                android.view.WindowInsetsController ctrl = decor != null ? decor.getWindowInsetsController() : null;
+                if (ctrl != null) {
+                    ctrl.hide(android.view.WindowInsets.Type.ime());
+                }
+            }
+        } catch (Throwable ignore) { }
         try {
             android.view.inputmethod.InputMethodManager imm =
                     (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
@@ -6582,31 +6811,118 @@ public class MainActivity extends Activity {
         /** 开启一段原生输入法静默窗口（拦截 Chromium 异步弹键盘，防止点 `+` 后把菜单顶飞）。 */
         @android.webkit.JavascriptInterface
         public void suppressSoftKeyboard(int ms) {
-            int clamped = Math.max(200, Math.min(ms, 4000));
+            int clamped = Math.max(200, Math.min(ms, 4500));
             imeSuppressUntil = android.os.SystemClock.uptimeMillis() + clamped;
+            imeBlockedDuringSuppress = true;
             runOnUiThread(() -> {
                 hideSoftKeyboardOnUi();
+                try {
+                    android.view.inputmethod.InputMethodManager imm =
+                            (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                    if (imm != null && webView != null) {
+                        imm.restartInput(webView);
+                    }
+                } catch (Throwable ignore) { }
                 uiHandler.postDelayed(() -> {
                     if (android.os.SystemClock.uptimeMillis() < imeSuppressUntil) hideSoftKeyboardOnUi();
-                }, 70L);
+                }, 60L);
                 uiHandler.postDelayed(() -> {
                     if (android.os.SystemClock.uptimeMillis() < imeSuppressUntil) hideSoftKeyboardOnUi();
-                }, 180L);
+                }, 160L);
+                uiHandler.postDelayed(() -> {
+                    if (android.os.SystemClock.uptimeMillis() < imeSuppressUntil) hideSoftKeyboardOnUi();
+                }, 320L);
             });
         }
 
         /** 用户主动点击输入框文本区时立即解除静默窗口，确保一次点开键盘。 */
         @android.webkit.JavascriptInterface
         public void allowSoftKeyboard() {
+            boolean needRestart = imeBlockedDuringSuppress || imeSuppressUntil > 0L;
             imeSuppressUntil = 0L;
+            imeBlockedDuringSuppress = false;
+            if (needRestart) {
+                runOnUiThread(() -> {
+                    try {
+                        android.view.inputmethod.InputMethodManager imm =
+                                (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                        if (imm != null && webView != null) {
+                            imm.restartInput(webView);
+                        }
+                    } catch (Throwable ignore) { }
+                });
+            }
+        }
+
+        /** Tdsh—su 专属：唤起原生二维码扫描器（支持实时扫码与相册选图），结果回调 window.__dshQrResult。 */
+        @android.webkit.JavascriptInterface
+        public void scanQrCode() {
+            if (!Env.IS_SU) {
+                deliverQrScanResult(null);
+                return;
+            }
+            runOnUiThread(() -> {
+                try {
+                    Class<?> cls = Class.forName("com.dshmobile.probe.QrScanActivity");
+                    Intent it = new Intent(MainActivity.this, cls);
+                    startActivityForResult(it, REQ_QR_SCAN);
+                } catch (Throwable t) {
+                    Log.w(TAG, "启动扫码页失败", t);
+                    android.widget.Toast.makeText(MainActivity.this,
+                            "扫码页启动失败：" + t.getMessage(), android.widget.Toast.LENGTH_SHORT).show();
+                    deliverQrScanResult(null);
+                }
+            });
         }
 
         @android.webkit.JavascriptInterface
         public int statusBarHeight() {
             try {
                 int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
-                return id > 0 ? getResources().getDimensionPixelSize(id) : 0;
-            } catch (Throwable t) { return 0; }
+                int resH = id > 0 ? getResources().getDimensionPixelSize(id) : 0;
+                return Math.max(insTop, resH);
+            } catch (Throwable t) { return insTop; }
+        }
+
+        /** 原生层是否把状态栏安全区垫在 WebView 外侧（随「顶部显示安全区」开关实时变化）。 */
+        @android.webkit.JavascriptInterface
+        public boolean hasNativeTopInset() {
+            return isTopSafeAreaMode(MainActivity.this);
+        }
+
+        /** 是否处于边到边全屏模式（默认 true；用户开启「顶部显示安全区」后为 false）。 */
+        @android.webkit.JavascriptInterface
+        public boolean hasEdgeToEdgeTop() {
+            return !isTopSafeAreaMode(MainActivity.this);
+        }
+
+        /** 当前顶部安全区（状态栏 + 挖孔）换算为 CSS px，供前端精确设置 --dsh-top-pad。 */
+        @android.webkit.JavascriptInterface
+        public int safeTopCssPx() {
+            return currentSafeTopCssPx();
+        }
+
+        /** 一键打开 Shizuku App（重启后引导恢复特权服务）。 */
+        @android.webkit.JavascriptInterface
+        public boolean openShizuku() {
+            return ShizukuBridge.openShizukuApp(MainActivity.this);
+        }
+
+        /** 网页实时上报页面真实底色（ARGB），同步涂到顶部安全区并自动切换状态栏图标明暗，做到零接缝。 */
+        @android.webkit.JavascriptInterface
+        public void setPageBgColor(int argb) {
+            if ((argb >>> 24) < 0xF0) return;
+            pageBgColor = argb;
+            runOnUiThread(() -> {
+                try {
+                    if (contentRoot != null) contentRoot.setBackgroundColor(argb);
+                    int r = (argb >> 16) & 0xFF;
+                    int g = (argb >> 8) & 0xFF;
+                    int b = argb & 0xFF;
+                    boolean isLightBg = (r * 299 + g * 587 + b * 114) / 1000 >= 150;
+                    applyStatusBarIconTint(isLightBg);
+                } catch (Throwable ignore) { }
+            });
         }
 
         /**
@@ -6717,6 +7033,12 @@ public class MainActivity extends Activity {
                 String s = v == null ? "" : v.trim().toLowerCase();
                 final boolean light = s.equals("light") || s.equals("true") || s.equals("1");
                 Ui.setDshLight(MainActivity.this, light);
+                runOnUiThread(() -> {
+                    applyStatusBarIconTint(light);
+                    if (pageBgColor == 0 && contentRoot != null) {
+                        contentRoot.setBackgroundColor(light ? 0xFFFFFFFF : 0xFF17181B);
+                    }
+                });
                 /*
                  * ⚠️ 这里**只存不重建**。
                  *
@@ -7347,6 +7669,18 @@ public class MainActivity extends Activity {
                     backupSessionsToShared();
                 }));
 
+        final boolean safeTopNow = isTopSafeAreaMode(this);
+        cCommon.addView(Ui.row(this,
+                safeTopNow ? "📱 顶部显示安全区：已开启（防插件遮挡）" : "📱 顶部显示安全区：关闭（全屏壁纸覆盖）",
+                safeTopNow ? "画面从状态栏下沿开始，第三方插件绝不与通知栏重叠；点此切回全屏壁纸"
+                           : "壁纸通顶零黑条；若遇第三方插件按钮被通知栏挡住，点此开启硬安全区（即时生效）",
+                v -> {
+                    boolean next = !isTopSafeAreaMode(MainActivity.this);
+                    setTopSafeAreaMode(MainActivity.this, next);
+                    toast(next ? "已开启顶部显示安全区（即时生效）" : "已切回全屏壁纸覆盖（即时生效）");
+                    if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+                }));
+
         /*
          * ── Surface 注入开关 ──────────────────────────────────
          *
@@ -7561,6 +7895,45 @@ public class MainActivity extends Activity {
                         String r = cleanKernelLocksNow();
                         toast(r);
                     }));
+        } catch (Throwable ignore) { }
+
+        /* ── 清理离线内核恢复包（266 MB 可选释放，不默认删除以保灾难恢复能力）── */
+        try {
+            final File kBak = new File(Env.SHARED_DIR, "kernel.tgz");
+            if (kBak.isFile() && kBak.length() > 0) {
+                final long mb = Math.max(1L, kBak.length() / (1024L * 1024L));
+                cMaint.addView(Ui.row(this, "🗂 清理离线内核备份（约 " + mb + " MB）",
+                        kBak.getAbsolutePath() + "（离线救核用，日常正常可按需释放空间）",
+                        v -> {
+                            new AlertDialog.Builder(this)
+                                    .setTitle("删除离线内核备份？")
+                                    .setMessage("将删除 " + kBak.getAbsolutePath() + "（约 " + mb + " MB），"
+                                            + "不会影响当前正在运行的内核与任何对话数据。\n\n"
+                                            + "删除后若未来内核损坏，需联网重装。")
+                                    .setPositiveButton("删除释放空间", (d, w) -> {
+                                        boolean del = kBak.delete();
+                                        toast(del ? "已释放约 " + mb + " MB" : "删除失败，请检查存储权限");
+                                        if (del && holder[0] != null) {
+                                            try { holder[0].dismiss(); } catch (Throwable ignore) { }
+                                        }
+                                    })
+                                    .setNegativeButton("保留", null)
+                                    .show();
+                        }));
+            }
+        } catch (Throwable ignore) { }
+
+        /* ── Shizuku 重启后未运行引导（一键拉起 Shizuku 激活页）── */
+        try {
+            if (ShizukuBridge.isInstalled(this) && !ShizukuBridge.isRunning()) {
+                cMaint.addView(Ui.row(this, "⚡ 启动 Shizuku（当前未运行）",
+                        "手机重启后需重新激活 Shizuku，否则虚拟屏与特权命令不可用。点此直接打开 Shizuku",
+                        v -> {
+                            if (!ShizukuBridge.openShizukuApp(this)) {
+                                toast("无法打开 Shizuku，请手动从桌面启动");
+                            }
+                        }));
+            }
         } catch (Throwable ignore) { }
 
         // 内容变多了（终端/备份/历史/Key），套一层滚动：小屏和横屏都不会顶出屏幕
@@ -8198,7 +8571,12 @@ public class MainActivity extends Activity {
          * （省电、控热），回来必须重新要，否则用户会发现"用一会儿变回 60 帧"。
          */
         HighFps.request(this, HighFps.WANT_Hz);
+        applyContentPadding();
         syncLowPowerToWeb();
+        syncSafeTopToWeb();
+        if (splash == null || splash.getVisibility() != View.VISIBLE) {
+            showStatusBarAfterSplash();
+        }
         /*
          * 钩子巡检（0.4.9.20）：回到前台顺手看一眼"容器 ↔ 工作区 ↔ App"那几根线。
          *

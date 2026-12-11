@@ -87,7 +87,16 @@ public final class AppUpdate {
             int yi = i < y.length ? num(y[i]) : 0;
             if (xi != yi) return xi - yi;
         }
-        return 0;
+        return revNum(a) - revNum(b);
+    }
+
+    /** 识别补丁后缀 `-r1` / `-r2`：0.4.10.4-r1 > 0.4.10.4，同时 0.4.10.5 > 0.4.10.4-r1。 */
+    private static int revNum(String v) {
+        if (v == null) return 0;
+        String s = v.trim().toLowerCase();
+        int i = s.indexOf("-r");
+        if (i < 0) return 0;
+        return num(s.substring(i + 2));
     }
 
     private static String norm(String v) {

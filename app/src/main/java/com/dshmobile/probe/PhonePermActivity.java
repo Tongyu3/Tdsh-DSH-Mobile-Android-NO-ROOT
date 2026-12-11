@@ -171,6 +171,19 @@ public class PhonePermActivity extends Activity {
         /* ═══════════ 📁 文件夹 4：外观与版本 ═══════════ */
         Changelog.Entry curLog = Changelog.current();
         java.util.List<View> lookItems = new java.util.ArrayList<>();
+        final boolean safeTopOn = MainActivity.isTopSafeAreaMode(this);
+        lookItems.add(act("📱", Ui.ACCENT,
+                safeTopOn ? "顶部显示安全区（已开启）" : "顶部显示安全区（全屏壁纸）",
+                safeTopOn ? "画面严格避让状态栏与挖孔，防第三方插件按钮重叠；点此切回全屏壁纸"
+                          : "壁纸通顶零黑条；若第三方插件顶部按钮被通知栏挡住，点此开启硬安全区（即时生效）",
+                v -> {
+                    boolean next = !MainActivity.isTopSafeAreaMode(this);
+                    MainActivity.setTopSafeAreaMode(this, next);
+                    android.widget.Toast.makeText(this,
+                            next ? "已开启顶部显示安全区（即时生效）" : "已切回全屏壁纸覆盖（即时生效）",
+                            android.widget.Toast.LENGTH_SHORT).show();
+                    recreate();
+                }));
         lookItems.add(nav("🎨", Ui.ACCENT, "桌面图标",
                 "更换桌面快捷方式与通知栏图标配色", IconActivity.class));
         lookItems.add(nav("📝", Ui.ACCENT, "更新日志",
@@ -180,8 +193,8 @@ public class PhonePermActivity extends Activity {
 
         root.addView(folderCard("look", "🎨", Ui.ACCENT,
                 "外观与更新日志",
-                "桌面图标配色 · 版本更新说明",
-                Ui.pill(this, "2 项", Ui.SUB),
+                "顶部安全区 · 桌面图标 · 版本更新说明",
+                Ui.pill(this, "3 项", Ui.SUB),
                 false, lookItems));
 
         /* ═══════════ 📁 文件夹 5：进阶与维护 ═══════════ */

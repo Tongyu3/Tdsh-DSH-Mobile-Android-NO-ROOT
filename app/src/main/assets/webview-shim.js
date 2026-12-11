@@ -202,10 +202,57 @@
     });
   });
 
-  // ── URL.parse（Chrome 126+）──────────────────────────────
-  need(function () { return typeof URL.parse === 'function'; }, 'URL.parse', function () {
+  // ── URL.parse（Chrome 126+）与 URL.canParse（Chrome 120+）──
+  /*
+   * 实测真机事故（Android 13 / Chrome 104 WebView）：
+   * DSH 0.2.2 的 MarkdownText 链接/图片渲染器（Fp）以及 file-actions / plugin-market
+   * 无保护直接调用 URL.canParse(i)。Chrome 104 缺此方法，首次渲染含链接/文件路径的回复即抛
+   * TypeError，被 SlotErrorBoundary 捕获并永久 abdicate `conversation.chat.node` 的
+   * `assistant` 条目，导致后续所有助手正文全部空白（工具卡片与「已完成」行仍正常）。
+   */
+  need(function () { return typeof URL !== 'undefined' && typeof URL.parse === 'function'; }, 'URL.parse', function () {
     def(URL, 'parse', function (url, base) {
-      try { return new URL(url, base); } catch (e) { return null; }
+      try { return base === undefined ? new URL(url) : new URL(url, base); } catch (e) { return null; }
+    });
+  });
+
+  need(function () { return typeof URL !== 'undefined' && typeof URL.canParse === 'function'; }, 'URL.canParse', function () {
+    def(URL, 'canParse', function (url, base) {
+      try {
+        if (base === undefined) new URL(url);
+        else new URL(url, base);
+        return true;
+      } catch (e) { return false; }
+    });
+  });
+
+  // ── Promise.try（Chrome 128+）────────────────────────────
+  need(function () { return typeof Promise.try === 'function'; }, 'Promise.try', function () {
+    def(Promise, 'try', function (fn) {
+      var args = Array.prototype.slice.call(arguments, 1);
+      return new Promise(function (resolve) { resolve(fn.apply(undefined, args)); });
+    });
+  });
+
+  // ── RegExp.escape（Chrome 136+）──────────────────────────
+  need(function () { return typeof RegExp.escape === 'function'; }, 'RegExp.escape', function () {
+    def(RegExp, 'escape', function (s) {
+      if (typeof s !== 'string') throw new TypeError('RegExp.escape requires a string');
+      return s.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+    });
+  });
+
+  // ── Element.prototype.checkVisibility（Chrome 105+）──────
+  need(function () {
+    return typeof Element !== 'undefined' && typeof Element.prototype.checkVisibility === 'function';
+  }, 'Element.checkVisibility', function () {
+    def(Element.prototype, 'checkVisibility', function () {
+      if (!this.isConnected) return false;
+      try {
+        var cs = getComputedStyle(this);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+        return this.getClientRects().length > 0;
+      } catch (e) { return true; }
     });
   });
 
@@ -257,7 +304,8 @@
     def(Array.prototype, 'toReversed', function () { return Array.prototype.slice.call(this).reverse(); });
     def(Array.prototype, 'toSpliced', function () {
       var a = Array.prototype.slice.call(this);
-      return a.splice.apply(a, arguments);
+      a.splice.apply(a, arguments);
+      return a;
     });
     def(Array.prototype, 'with', function (i, v) {
       var a = Array.prototype.slice.call(this);

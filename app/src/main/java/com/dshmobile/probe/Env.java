@@ -852,8 +852,22 @@ public final class Env {
      * 之后 agent 再也不知道有 phone 这套工具 —— 而且没有任何报错。
      * 光"不覆盖用户文件"救不了这种情况，必须能把我们那段重新长回去。
      */
-    public static void writeWorkspaceAgents(Context c) {
+    private static String agentsContent(Context c) {
         String asset = assetText(c, "AGENTS.md");
+        if (asset == null || asset.trim().isEmpty()) return asset;
+        if (!IS_SU) return asset;
+        return asset.trim()
+                + "\n\n## Tdsh—su 零 proot 真实路径说明\n\n"
+                + "当前运行在 **Tdsh—su 零 proot 直跑模式**（`TDSH_SU_BARE=1`），shell 中没有 `/root`、`/run`、`/usr` 虚拟根，请以环境变量与当前会话目录为准：\n"
+                + "- 当前工作区：以当前会话 `pwd` 为准；手机共享存储在 `/sdcard`（默认工作区 `/sdcard/dsh`）。\n"
+                + "- 容器根目录：`$TDSH_ROOTFS`；DSH 配置与会话目录：`$DSH_HOME`（即 `$TDSH_ROOTFS/root/.dsh`）。\n"
+                + "- 手机控制桥：端口 `$DSH_PHONE_PORT`（`3199`），Token 文件 `$DSH_PHONE_TOKEN_FILE`（即 `$TDSH_ROOTFS/run/dsh-phone/token`）。\n"
+                + "- 共享辅助与截图目录：`$TDSH_SHARED_DIR`（`/sdcard/.dsh-su`，截图默认在 `$TDSH_SHARED_DIR/shot.png`）。\n"
+                + "- `node` / `npm` / `npx` / `pnpm` / `dsh` / `phone` 均位于 `$TDSH_ROOTFS/bin` 并已在 `PATH` 最前面，可直接调用。\n";
+    }
+
+    public static void writeWorkspaceAgents(Context c) {
+        String asset = agentsContent(c);
         if (asset == null || asset.trim().isEmpty()) return;
         File f = workspaceAgents();
         try {
@@ -993,8 +1007,11 @@ public final class Env {
      * <p>兜底：插件没装/没加载时，App 仍会在 onPageFinished 里注入同一份补丁；
      * 两条路以 {@code window.__dshMobileUiActive} 互斥，不会重复注册监听器。
      */
-    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.4.tgz";
+    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.11.tgz";
     public static final String MOBILE_UI_NAME = "dsh-mobile-ui";
+    /** Tdsh—su 专属：跨网端到端加密双向远程遥控插件（仅打包在 app/src/su/assets/，主版 tdsh 不包含）。 */
+    public static final String ANYWHERE_TGZ = "dsh-anywhere-1.2.3.tgz";
+    public static final String ANYWHERE_NAME = "dsh-anywhere";
     /**
      * 随 APK 内置的插件：{tarball 名, 包名}。
      * 加新插件只要在这里追加一行 + 跑 plugin\build-tgz.ps1。
@@ -1009,6 +1026,15 @@ public final class Env {
             { TTS_TGZ, TTS_NAME },
             { MOBILE_UI_TGZ, MOBILE_UI_NAME },
     };
+
+    /** 当前构建变体生效的随包插件清单（主版 tdsh 保持原列表不变；su 额外内置 dsh-anywhere）。 */
+    private static String[][] activeBundledPlugins() {
+        if (!IS_SU) return BUNDLED_PLUGINS;
+        String[][] all = new String[BUNDLED_PLUGINS.length + 1][];
+        System.arraycopy(BUNDLED_PLUGINS, 0, all, 0, BUNDLED_PLUGINS.length);
+        all[BUNDLED_PLUGINS.length] = new String[]{ ANYWHERE_TGZ, ANYWHERE_NAME };
+        return all;
+    }
 
     /**
      * 把随 APK 自带的 DSH 插件装进 profile —— 只需装一次。
@@ -1031,8 +1057,40 @@ public final class Env {
     public static String installPhonePlugin(Context c, File base, String tokenDir, String libDir) {
         File profileDir = new File(base, "rootfs/root/.dsh/profiles/web");
         File pkgJson = new File(profileDir, "package.json");
+        boolean seededProfile = false;
         if (!pkgJson.exists()) {
-            return "profile 还没建好，本次跳过（下次启动再装）";
+            if (!IS_SU) {
+                return "profile 还没建好，本次跳过（下次启动再装）";
+            }
+            /*
+             * Tdsh—su 零 proot 首次启动：profile 目录在第一次跑 dsh 前还没有 package.json。
+             * 以前直接跳过会导致首次启动 9 个随包插件全部缺失，且前台服务常驻不会自动重启。
+             * 这里按 DSH 官方 web profile 默认结构预置初始 package.json，
+             * 让全部随包插件在首次拉起 dsh 前就完成解包与注册，首次进界面即可生效。
+             */
+            try {
+                //noinspection ResultOfMethodCallIgnored
+                profileDir.mkdirs();
+                org.json.JSONObject seed = new org.json.JSONObject();
+                seed.put("name", "dsh-profile-web");
+                seed.put("private", true);
+                seed.put("dependencies", new org.json.JSONObject());
+                org.json.JSONArray seedBundles = new org.json.JSONArray();
+                seedBundles.put("@deepseek-ai/dsh-base");
+                seedBundles.put("@deepseek-ai/dsh-web-app");
+                org.json.JSONObject seedProf = new org.json.JSONObject();
+                seedProf.put("bundles", seedBundles);
+                seedProf.put("patchReload", "live");
+                org.json.JSONObject seedDsh = new org.json.JSONObject();
+                seedDsh.put("profile", seedProf);
+                seed.put("dsh", seedDsh);
+                try (OutputStream os = new FileOutputStream(pkgJson)) {
+                    os.write(seed.toString(2).getBytes(StandardCharsets.UTF_8));
+                }
+                seededProfile = true;
+            } catch (Throwable t) {
+                return "预置 web profile package.json 失败（" + t.getClass().getSimpleName() + "）";
+            }
         }
 
         /*
@@ -1081,7 +1139,24 @@ public final class Env {
                 bad.append("已解除旧版 dsh-mobile-ui 停用并重装新版；");
             }
         }
-        for (String[] spec : BUNDLED_PLUGINS) {
+        final String[][] activePlugins = activeBundledPlugins();
+        if (IS_SU && !off.isEmpty()) {
+            boolean offChanged = false;
+            for (String[] spec : activePlugins) {
+                String tgzName = spec[0], pkgName = spec[1];
+                if (!off.contains(pkgName)) continue;
+                String depSpec = depsObj == null ? "" : depsObj.optString(pkgName, "");
+                boolean stale = depSpec.isEmpty() || !depSpec.endsWith(tgzName);
+                if (stale) {
+                    off.remove(pkgName);
+                    offChanged = true;
+                    deleteRecursively(new File(profileDir, DISABLED_DIR + "/" + pkgName));
+                    bad.append("已解除旧版 ").append(pkgName).append(" 停用并重装新版；");
+                }
+            }
+            if (offChanged) setDisabled(c, off);
+        }
+        for (String[] spec : activePlugins) {
             String tgzName = spec[0], pkgName = spec[1];
             if (off.contains(pkgName)) continue;
             File destDir = new File(profileDir, "node_modules/" + pkgName);
@@ -1164,15 +1239,37 @@ public final class Env {
             registered++;
             bad.append("清掉 ").append(depsFixed).append(" 条失效的 file: 依赖；");
         }
-        if (registered > 0 || extracted > 0) {
-            try (OutputStream os = new FileOutputStream(pkgJson)) {
-                os.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
+        if (seededProfile || registered > 0 || extracted > 0) {
+            try {
+                byte[] outBytes = o.toString(2).getBytes(StandardCharsets.UTF_8);
+                // 先留备份再原子写，绝不因中途被杀截断用户 package.json
+                if (pkgJson.isFile() && pkgJson.length() > 0) {
+                    File bak = new File(profileDir, "package.json.bak");
+                    try (InputStream in = new java.io.FileInputStream(pkgJson);
+                         OutputStream bos = new FileOutputStream(bak)) {
+                        byte[] b = new byte[4096];
+                        int n;
+                        while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+                    } catch (Throwable ignore) { }
+                }
+                File tmp = new File(profileDir, "package.json.tmp");
+                try (OutputStream os = new FileOutputStream(tmp)) {
+                    os.write(outBytes);
+                    os.flush();
+                }
+                if (!tmp.renameTo(pkgJson)) {
+                    try (OutputStream os = new FileOutputStream(pkgJson)) {
+                        os.write(outBytes);
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
             } catch (Throwable t) {
                 failed++;
                 bad.append("写 package.json 失败（").append(t).append("）；");
             }
         }
-        StringBuilder sb = new StringBuilder("自带插件 ").append(BUNDLED_PLUGINS.length)
+        StringBuilder sb = new StringBuilder("自带插件 ").append(activePlugins.length)
                 .append(" 个：完好 ").append(okCount)
                 .append("，本次补装 ").append(extracted)
                 .append("、补注册 ").append(registered);
@@ -1215,6 +1312,16 @@ public final class Env {
         try {
             org.json.JSONObject deps = o.optJSONObject("dependencies");
             if (deps == null) return 0;
+            // 反推容器 rootfs 根，供解析 `file:/root/...` 等容器内绝对路径
+            File rootfs = null;
+            try {
+                // profileDir = <base>/rootfs/root/.dsh/profiles/web
+                File p = profileDir;
+                for (int up = 0; up < 5 && p != null; up++) {
+                    if ("rootfs".equals(p.getName())) { rootfs = p; break; }
+                    p = p.getParentFile();
+                }
+            } catch (Throwable ignore) { }
             java.util.List<String> drop = new java.util.ArrayList<>();
             java.util.Iterator<String> it = deps.keys();
             while (it.hasNext()) {
@@ -1222,9 +1329,24 @@ public final class Env {
                 String spec = deps.optString(name, "");
                 if (!spec.startsWith("file:")) continue;
                 String rel = spec.substring(5);
-                while (rel.startsWith("./")) rel = rel.substring(2);
-                File f = new File(profileDir, rel);
-                if (!f.isFile() || f.length() == 0) drop.add(name);
+                // 已经正确装进 node_modules 的第三方插件，绝不误删！
+                File installedPkg = new File(profileDir, "node_modules/" + name + "/package.json");
+                if (installedPkg.isFile() && installedPkg.length() > 0) continue;
+                File f;
+                if (rel.startsWith("/")) {
+                    // 容器内绝对路径（如 /root/... 或 /sdcard/...）
+                    File hostAbs = new File(rel);
+                    File inRootfs = rootfs != null ? new File(rootfs, rel.substring(1)) : null;
+                    if (hostAbs.exists()) f = hostAbs;
+                    else if (inRootfs != null && inRootfs.exists()) f = inRootfs;
+                    else f = hostAbs;
+                } else {
+                    while (rel.startsWith("./")) rel = rel.substring(2);
+                    f = new File(profileDir, rel);
+                }
+                // 同时兼容文件（.tgz）与目录（本地目录插件），仅真正缺失时才清理
+                boolean exists = f.isDirectory() || (f.isFile() && f.length() > 0);
+                if (!exists) drop.add(name);
             }
             for (String name : drop) {
                 deps.remove(name);
@@ -1251,8 +1373,9 @@ public final class Env {
 
     /** 随包插件清单（{tgz 文件名, 包名}）—— Hooks 体检表要用，给的是副本。 */
     public static String[][] bundledPlugins() {
-        String[][] copy = new String[BUNDLED_PLUGINS.length][];
-        for (int i = 0; i < BUNDLED_PLUGINS.length; i++) copy[i] = BUNDLED_PLUGINS[i].clone();
+        String[][] src = activeBundledPlugins();
+        String[][] copy = new String[src.length][];
+        for (int i = 0; i < src.length; i++) copy[i] = src[i].clone();
         return copy;
     }
 
@@ -1494,9 +1617,13 @@ public final class Env {
      *
      * <p>只此一份：以前 MainActivity 里另抄了一遍同样的四个名字，
      * 改名单时两边容易走散。
+     * <p>Tdsh—su 下把全部随包插件纳入安全名单，防止自动安全模式把自带插件误当第三方停掉。
      */
     public static java.util.List<String> safeBundles() {
-        return java.util.Arrays.asList(SAFE_BUNDLES);
+        if (!IS_SU) return java.util.Arrays.asList(SAFE_BUNDLES);
+        java.util.LinkedHashSet<String> all = new java.util.LinkedHashSet<>(java.util.Arrays.asList(SAFE_BUNDLES));
+        for (String[] spec : activeBundledPlugins()) all.add(spec[1]);
+        return new java.util.ArrayList<>(all);
     }
 
     private static final String KEY_DISABLED = "disabled_bundles";
@@ -1734,6 +1861,11 @@ public final class Env {
     private static boolean isSafeBundle(String name) {
         if (name == null || name.isEmpty()) return true;
         for (String s : SAFE_BUNDLES) if (s.equals(name)) return true;
+        if (IS_SU) {
+            for (String[] spec : activeBundledPlugins()) {
+                if (spec[1].equals(name)) return true;
+            }
+        }
         // 官方两个包的任何子路径也算官方
         return name.startsWith("@deepseek-ai/");
     }
@@ -2183,9 +2315,7 @@ public final class Env {
         java.util.List<String> off = new java.util.ArrayList<>();
         java.util.List<String> all = profileBundles(c);
         for (String b : all) {
-            boolean safe = false;
-            for (String s : SAFE_BUNDLES) if (s.equals(b)) { safe = true; break; }
-            if (!safe) off.add(b);
+            if (!isSafeBundle(b)) off.add(b);
         }
         android.util.Log.i("DSH_SAFEMODE", "enterSafeMode: 当前=" + all + " 判定要停=" + off);
         return disableBundles(c, off);
@@ -2465,11 +2595,16 @@ public final class Env {
             File globalDir = globalAgents.getParentFile();
             if (globalDir != null) //noinspection ResultOfMethodCallIgnored
                 globalDir.mkdirs();
-            try (InputStream in = c.getAssets().open("AGENTS.md");
-                 OutputStream os = new FileOutputStream(globalAgents)) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            String ga = agentsContent(c);
+            if (ga != null && !ga.isEmpty()) {
+                writeText(globalAgents, ga);
+            } else {
+                try (InputStream in = c.getAssets().open("AGENTS.md");
+                     OutputStream os = new FileOutputStream(globalAgents)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                }
             }
         } catch (Throwable t) {
             android.util.Log.e("DSH_ENV", "installPhoneTools failed", t);

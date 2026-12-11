@@ -50,8 +50,8 @@ android {
         tdsh {
             dimension "edition"
             applicationId "com.dshmobile.probe"
-            versionCode 111
-            versionName "0.4.10.4"
+            versionCode 113
+            versionName "0.4.10.4-r2"
             buildConfigField "boolean", "IS_SU_EDITION", "false"
             buildConfigField "int", "DEFAULT_DSH_PORT", "3080"
             buildConfigField "int", "DEFAULT_BRIDGE_PORT", "3099"
@@ -61,8 +61,8 @@ android {
         su {
             dimension "edition"
             applicationId "com.dshmobile.su"
-            versionCode 2
-            versionName "0.1.1-su"
+            versionCode 3
+            versionName "0.1.1-su-r1"
             buildConfigField "boolean", "IS_SU_EDITION", "true"
             buildConfigField "int", "DEFAULT_DSH_PORT", "3088"
             buildConfigField "int", "DEFAULT_BRIDGE_PORT", "3199"
@@ -232,6 +232,9 @@ dependencies {
      * 用 1.13.1：兼容 compileSdk 36，且不引入 appcompat 那一大串。
      */
     implementation 'androidx.core:core:1.13.1'
+
+    // Tdsh—su 专属：dsh-anywhere 远程遥控原生扫码解码（纯 Java，仅打进 su flavor，主版 tdsh 零改动）
+    suImplementation files('libs/zxing-core-3.5.3.jar')
 }
 
 /*

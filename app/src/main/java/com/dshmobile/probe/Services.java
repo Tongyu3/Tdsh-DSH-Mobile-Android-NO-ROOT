@@ -148,12 +148,20 @@ public final class Services {
         return new File(dir, it.id + ".sh");
     }
 
+    private static String dirPath(Context c) {
+        return Env.IS_SU ? new File(Env.base(c), "rootfs" + DIR_GUEST).getAbsolutePath() : DIR_GUEST;
+    }
+
+    private static String tmpPath(Context c) {
+        return Env.IS_SU ? new File(Env.base(c), "rootfs" + TMP_GUEST).getAbsolutePath() : TMP_GUEST;
+    }
+
     private static void writeScript(Context c, Item it) throws Exception {
         StringBuilder sb = new StringBuilder();
-        sb.append("#!/bin/sh\n");
+        sb.append(Env.IS_SU ? "#!/system/bin/sh\n" : "#!/bin/sh\n");
         sb.append("# 由 DSH Mobile「容器常驻服务」自动生成 —— 在这里改没用，改 App 里的配置\n");
         sb.append("# 服务名: ").append(it.name).append('\n');
-        sb.append("cd /root 2>/dev/null || true\n");
+        sb.append(Env.IS_SU ? "cd \"$HOME\" 2>/dev/null || true\n" : "cd /root 2>/dev/null || true\n");
         sb.append(it.cmd).append('\n');
         FileOutputStream os = new FileOutputStream(scriptFile(c, it));
         try {
@@ -178,15 +186,17 @@ public final class Services {
         } catch (Throwable t) {
             return "写启动脚本失败: " + t;
         }
-        String pid = TMP_GUEST + "/dsh-svc-" + it.id + ".pid";
-        String log = TMP_GUEST + "/dsh-svc-" + it.id + ".log";
-        String script = DIR_GUEST + "/" + it.id + ".sh";
-        String sh = "P=" + pid + "; "
-                + "if [ -f $P ] && kill -0 $(cat $P) 2>/dev/null; then echo ALREADY; exit 0; fi; "
-                + "nohup /bin/sh " + script + " >> " + log + " 2>&1 & "
-                + "echo $! > $P; "
+        String tmp = tmpPath(c);
+        String pid = tmp + "/dsh-svc-" + it.id + ".pid";
+        String log = tmp + "/dsh-svc-" + it.id + ".log";
+        String script = dirPath(c) + "/" + it.id + ".sh";
+        String shellBin = Env.IS_SU ? "/system/bin/sh" : "/bin/sh";
+        String sh = "P=\"" + pid + "\"; "
+                + "if [ -f \"$P\" ] && kill -0 $(cat \"$P\") 2>/dev/null; then echo ALREADY; exit 0; fi; "
+                + "nohup " + shellBin + " \"" + script + "\" >> \"" + log + "\" 2>&1 & "
+                + "echo $! > \"$P\"; "
                 + "sleep 1; "
-                + "if kill -0 $(cat $P) 2>/dev/null; then echo STARTED; else echo DIED; fi";
+                + "if kill -0 $(cat \"$P\") 2>/dev/null; then echo STARTED; else echo DIED; fi";
         return startLauncher(c, sh, log);
     }
 
@@ -208,11 +218,16 @@ public final class Services {
             File base = Env.base(c);
             String tokenDir = PhoneBridge.tokenDir(c);
             String apiKey = DshService.getApiKey(c);
-            List<String> args = new ArrayList<>();
-            args.add("-lc");
-            args.add(script);
-            String[] cmd = Env.containerCommandDetached(base, apiKey, tokenDir, "/bin/bash", args);
-            ProcessBuilder pb = Env.buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
+            ProcessBuilder pb;
+            if (Env.IS_SU) {
+                pb = SuRuntime.buildDirectShellProcess(c, base, script, tokenDir, apiKey);
+            } else {
+                List<String> args = new ArrayList<>();
+                args.add("-lc");
+                args.add(script);
+                String[] cmd = Env.containerCommandDetached(base, apiKey, tokenDir, "/bin/bash", args);
+                pb = Env.buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
+            }
             final Process p = pb.start();
             final java.io.BufferedReader br = new java.io.BufferedReader(
                     new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
@@ -240,9 +255,9 @@ public final class Services {
     }
 
     public static String stop(Context c, Item it) {
-        String pid = TMP_GUEST + "/dsh-svc-" + it.id + ".pid";
-        String sh = "P=" + pid + "; "
-                + "if [ -f $P ]; then kill $(cat $P) 2>/dev/null; rm -f $P; echo STOPPED; "
+        String pid = tmpPath(c) + "/dsh-svc-" + it.id + ".pid";
+        String sh = "P=\"" + pid + "\"; "
+                + "if [ -f \"$P\" ]; then kill $(cat \"$P\") 2>/dev/null; rm -f \"$P\"; echo STOPPED; "
                 + "else echo NOPID; fi";
         String out = exec(c, sh, 15000L);
         return out != null && out.contains("STOPPED") ? "已停止" : "本来就没在跑";
@@ -253,12 +268,13 @@ public final class Services {
         Map<String, String> out = new ConcurrentHashMap<>();
         List<Item> list = load(c);
         if (list.isEmpty()) return out;
+        String tmp = tmpPath(c);
         StringBuilder sh = new StringBuilder();
         for (Item it : list) {
-            String pid = TMP_GUEST + "/dsh-svc-" + it.id + ".pid";
-            sh.append("P=").append(pid).append("; ")
-              .append("if [ -f $P ] && kill -0 $(cat $P) 2>/dev/null; then echo \"")
-              .append(it.id).append(" ALIVE $(cat $P)\"; else echo \"")
+            String pid = tmp + "/dsh-svc-" + it.id + ".pid";
+            sh.append("P=\"").append(pid).append("\"; ")
+              .append("if [ -f \"$P\" ] && kill -0 $(cat \"$P\") 2>/dev/null; then echo \"")
+              .append(it.id).append(" ALIVE $(cat \"$P\")\"; else echo \"")
               .append(it.id).append(" DEAD\"; fi; ");
         }
         String res = exec(c, sh.toString(), 25000L);
@@ -363,11 +379,16 @@ public final class Services {
             File base = Env.base(c);
             String tokenDir = PhoneBridge.tokenDir(c);
             String apiKey = DshService.getApiKey(c);
-            List<String> args = new ArrayList<>();
-            args.add("-lc");
-            args.add(script);
-            String[] cmd = Env.containerCommandDetached(base, apiKey, tokenDir, "/bin/bash", args);
-            ProcessBuilder pb = Env.buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
+            ProcessBuilder pb;
+            if (Env.IS_SU) {
+                pb = SuRuntime.buildDirectShellProcess(c, base, script, tokenDir, apiKey);
+            } else {
+                List<String> args = new ArrayList<>();
+                args.add("-lc");
+                args.add(script);
+                String[] cmd = Env.containerCommandDetached(base, apiKey, tokenDir, "/bin/bash", args);
+                pb = Env.buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
+            }
             final Process p = pb.start();
             final StringBuilder sb = new StringBuilder();
             Thread reader = new Thread(() -> {

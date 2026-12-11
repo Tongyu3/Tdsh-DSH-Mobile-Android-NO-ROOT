@@ -53,13 +53,13 @@ public final class A11yGuard {
     /**
      * "设置里开着、服务却没绑上"持续多久才动手重挂（毫秒）。
      *
-     * <p>不能一发现就重挂：刚开机 / 刚重启进程时，系统要过一两秒才绑上来，
-     * 这时候动手只会把一次正常的绑定打断。15 秒 ≈ 五次轮询，稳稳排除了"正在绑定中"。
+     * <p>从 15 秒缩短为 4 秒（2026-12-11）：实测冷启动/解绑后若 3~4 秒还没绑上，
+     * 往往已被系统卡在僵尸态；缩短等待时间可将启动后 phone_* 不可用空窗压缩到几秒内。
      */
-    private static final long UNBOUND_STALE_MS = 15_000L;
+    private static final long UNBOUND_STALE_MS = 4_000L;
 
     /** 两次重挂之间至少隔多久（系统重绑本身要时间，太密只会互相打架）。 */
-    private static final long REBIND_COOLDOWN_MS = 30_000L;
+    private static final long REBIND_COOLDOWN_MS = 12_000L;
 
     /*
      * 计数要**跨进程重启保留**：用户真正关心的是"这一周它替我挡了多少次"，
@@ -257,7 +257,9 @@ public final class A11yGuard {
             if (DshAccessibilityService.isRunning()) {
                 sLastNote = "已修复并生效（累计 " + sHealCount + " 次）";
             } else if (!Priv.needsHeal(app)) {
-                // 设置已经是开的，但服务还没绑上 —— 系统在绑，或绑定被拦了。
+                // 设置已经是开的，但服务还没绑上 —— 立刻记下时间并唤醒下一拍快速重挂（不必白等 15 秒）
+                if (sUnboundSince == 0L) sUnboundSince = System.currentTimeMillis() - 1_500L;
+                nudge();
                 sLastNote = "设置已写回，服务还没绑上（累计 " + sHealCount + " 次）";
             } else {
                 sLastNote = "写回后又被改掉了（累计 " + sHealCount + " 次）";

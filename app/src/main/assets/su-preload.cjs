@@ -79,49 +79,7 @@ if (IS_BARE) {
     }
   };
 
-  // 1b. fs.link SELinux EACCES/EPERM fallback (replaces proot --link2symlink)
-  const origLink = fs.link.bind(fs);
-  const origLinkSync = fs.linkSync.bind(fs);
-  const origPromisesLink = fs.promises.link.bind(fs.promises);
-  const isLinkDenied = (e) => e && (e.code === 'EACCES' || e.code === 'EPERM' || e.code === 'EXDEV');
-
-  fs.linkSync = function linkSync(existingPath, newPath) {
-    try {
-      return origLinkSync(existingPath, newPath);
-    } catch (err) {
-      if (!isLinkDenied(err)) throw err;
-      try {
-        return fs.symlinkSync(existingPath, newPath);
-      } catch (_symErr) {
-        return fs.copyFileSync(existingPath, newPath);
-      }
-    }
-  };
-
-  fs.link = function link(existingPath, newPath, cb) {
-    return origLink(existingPath, newPath, (err) => {
-      if (!err || !isLinkDenied(err)) return cb && cb(err);
-      fs.symlink(existingPath, newPath, (symErr) => {
-        if (!symErr) return cb && cb(null);
-        fs.copyFile(existingPath, newPath, cb);
-      });
-    });
-  };
-
-  fs.promises.link = async function promisesLink(existingPath, newPath) {
-    try {
-      return await origPromisesLink(existingPath, newPath);
-    } catch (err) {
-      if (!isLinkDenied(err)) throw err;
-      try {
-        return await fs.promises.symlink(existingPath, newPath);
-      } catch (_symErr) {
-        return await fs.promises.copyFile(existingPath, newPath);
-      }
-    }
-  };
-
-  // 1c. Container path rewrite for bundled Tdsh plugins (dsh-phone / dsh-vscreen / dsh-tts)
+  // 1b. Container path rewrite for bundled Tdsh plugins (dsh-phone / dsh-vscreen / dsh-tts)
   function rewriteContainerPath(p) {
     if (typeof p !== 'string' || !p.startsWith('/')) return p;
     if (TOKEN_FILE && (p === '/run/dsh-phone/token' || p === '/run/dsh-phone/token/')) {
@@ -148,6 +106,53 @@ if (IS_BARE) {
     return p;
   }
 
+  // 1c. fs.link SELinux EACCES/EPERM fallback (replaces proot --link2symlink)
+  // MUST use copyFile(COPYFILE_EXCL) rather than symlink: DSH attachment publishing
+  // does link(tmp, target) -> unlink(tmp) -> chmod(target, 0o400); a symlink becomes
+  // dangling immediately after unlink(tmp) and fails chmod with ENOENT, while
+  // COPYFILE_EXCL preserves exact EEXIST deduplication semantics and keeps target durable.
+  const origLink = fs.link.bind(fs);
+  const origLinkSync = fs.linkSync.bind(fs);
+  const origPromisesLink = fs.promises.link.bind(fs.promises);
+  const origCopyFile = fs.copyFile.bind(fs);
+  const origCopyFileSync = fs.copyFileSync.bind(fs);
+  const origPromisesCopyFile = fs.promises.copyFile.bind(fs.promises);
+  const COPY_EXCL = (fs.constants && typeof fs.constants.COPYFILE_EXCL === 'number')
+    ? fs.constants.COPYFILE_EXCL
+    : 1;
+  const isLinkDenied = (e) => e && (e.code === 'EACCES' || e.code === 'EPERM' || e.code === 'EXDEV');
+
+  fs.linkSync = function linkSync(existingPath, newPath) {
+    const src = rewriteContainerPath(existingPath);
+    const dst = rewriteContainerPath(newPath);
+    try {
+      return origLinkSync(src, dst);
+    } catch (err) {
+      if (!isLinkDenied(err)) throw err;
+      return origCopyFileSync(src, dst, COPY_EXCL);
+    }
+  };
+
+  fs.link = function link(existingPath, newPath, cb) {
+    const src = rewriteContainerPath(existingPath);
+    const dst = rewriteContainerPath(newPath);
+    return origLink(src, dst, (err) => {
+      if (!err || !isLinkDenied(err)) return cb && cb(err);
+      origCopyFile(src, dst, COPY_EXCL, cb);
+    });
+  };
+
+  fs.promises.link = async function promisesLink(existingPath, newPath) {
+    const src = rewriteContainerPath(existingPath);
+    const dst = rewriteContainerPath(newPath);
+    try {
+      return await origPromisesLink(src, dst);
+    } catch (err) {
+      if (!isLinkDenied(err)) throw err;
+      return await origPromisesCopyFile(src, dst, COPY_EXCL);
+    }
+  };
+
   for (const fn of [
     'readFileSync', 'readFile', 'writeFileSync', 'writeFile', 'appendFileSync', 'appendFile',
     'existsSync', 'statSync', 'stat', 'lstatSync', 'lstat', 'mkdirSync', 'mkdir',
@@ -161,7 +166,7 @@ if (IS_BARE) {
     }
   }
   for (const fn of [
-    'readFile', 'writeFile', 'appendFile', 'stat', 'lstat', 'mkdir', 'readdir', 'unlink', 'open', 'access',
+    'readFile', 'writeFile', 'appendFile', 'stat', 'lstat', 'mkdir', 'readdir', 'unlink', 'access',
   ]) {
     const orig = fs.promises[fn];
     if (typeof orig === 'function') {
@@ -170,6 +175,102 @@ if (IS_BARE) {
       };
     }
   }
+
+  // 1c-2. Bare-Android system-ancestor read-only open/fsync guard for fs.promises.open:
+  // @deepseek-ai/dsh-attachment-local's ensureDurableHome() walks parent directories
+  // all the way up to '/' calling open(dir, O_RDONLY) + handle.sync(). On bare Android
+  // (no proot), app uid only has --x on /data/user/0, /data/user, /data, and /, so
+  // open() fails with EACCES and blocks 100% of file/image uploads. Only strict
+  // system ancestors above our app sandbox opened read-only are shimmed here.
+  const BARE_ANCESTORS = new Set(['/', '/data', '/data/data', '/data/user', '/data/user/0']);
+  for (const seed of [APP_BASE, ROOTFS].filter(Boolean)) {
+    let cur = path.resolve(seed);
+    while (true) {
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) {
+        if (cur) BARE_ANCESTORS.add(cur);
+        break;
+      }
+      BARE_ANCESTORS.add(parent);
+      cur = parent;
+    }
+  }
+  const origPromisesOpen = fs.promises.open.bind(fs.promises);
+  const { fileURLToPath } = require('node:url');
+
+  function toPathString(p) {
+    if (typeof p === 'string') return p;
+    if (Buffer.isBuffer(p)) return p.toString('utf8');
+    if (p instanceof URL && p.protocol === 'file:') {
+      try { return fileURLToPath(p); } catch (_e) { return ''; }
+    }
+    return '';
+  }
+
+  function isReadOnlyOpenFlag(flags) {
+    if (flags === undefined || flags === null) return true;
+    if (typeof flags === 'string') return flags === 'r';
+    if (typeof flags === 'number') {
+      const writeMask = (fs.constants.O_WRONLY || 1)
+        | (fs.constants.O_RDWR || 2)
+        | (fs.constants.O_CREAT || 0)
+        | (fs.constants.O_TRUNC || 0)
+        | (fs.constants.O_APPEND || 0);
+      return (flags & writeMask) === 0;
+    }
+    return false;
+  }
+
+  const isAncestorSyncIgnorable = (e) => e && (
+    e.code === 'EACCES' || e.code === 'EPERM' || e.code === 'EINVAL' || e.code === 'EROFS'
+  );
+
+  fs.promises.open = async function wrappedPromisesOpen(p, flags, mode) {
+    const rp = rewriteContainerPath(p);
+    const strPath = toPathString(rp);
+    const isBareAncestor = Boolean(
+      strPath && isReadOnlyOpenFlag(flags) && BARE_ANCESTORS.has(path.resolve(strPath))
+    );
+    if (!isBareAncestor) {
+      return origPromisesOpen(rp, flags, mode);
+    }
+    try {
+      const fh = await origPromisesOpen(rp, flags, mode);
+      if (fh && typeof fh.sync === 'function') {
+        const origSync = fh.sync.bind(fh);
+        fh.sync = async function wrappedAncestorSync() {
+          try {
+            return await origSync();
+          } catch (se) {
+            if (isAncestorSyncIgnorable(se)) return;
+            throw se;
+          }
+        };
+      }
+      if (fh && typeof fh.datasync === 'function') {
+        const origDataSync = fh.datasync.bind(fh);
+        fh.datasync = async function wrappedAncestorDataSync() {
+          try {
+            return await origDataSync();
+          } catch (se) {
+            if (isAncestorSyncIgnorable(se)) return;
+            throw se;
+          }
+        };
+      }
+      return fh;
+    } catch (err) {
+      if (err && (err.code === 'EACCES' || err.code === 'EPERM')) {
+        return {
+          fd: -1,
+          async sync() {},
+          async datasync() {},
+          async close() {},
+        };
+      }
+      throw err;
+    }
+  };
 
   // 1d. Redirect loopback bridge port 3099 -> BRIDGE_PORT (3199) for bundled plugins
   if (BRIDGE_PORT !== 3099) {
@@ -228,8 +329,12 @@ if (IS_BARE) {
     };
   }
 
-  // 1e. child_process rewriter: translate /bin/bash, /bin/sh, node, and glibc ELFs
+  // 1e. child_process rewriter: translate /bin/bash, /bin/sh, /usr/bin/env, node, pnpm, shebangs, and glibc ELFs
   const elfCache = new Map();
+  const shebangCache = new Map();
+  const PNPM_CJS = ROOTFS ? path.join(ROOTFS, 'opt', 'pnpm-9', 'bin', 'pnpm.cjs') : '';
+  const PNPX_CJS = ROOTFS ? path.join(ROOTFS, 'opt', 'pnpm-9', 'bin', 'pnpx.cjs') : '';
+
   function needsGlibcLoader(binPath) {
     if (!binPath || !LD_SO || !LIB_DIR) return false;
     if (binPath === LD_SO || binPath === BUSYBOX) return false;
@@ -257,6 +362,50 @@ if (IS_BARE) {
     }
     if (elfCache.size > 256) elfCache.clear();
     elfCache.set(binPath, result);
+    return result;
+  }
+
+  // Inspect '#!' shebang so '#!/usr/bin/env node' / '#!/bin/bash' scripts run on bare Android
+  function inspectShebang(binPath) {
+    if (!binPath) return null;
+    if (shebangCache.has(binPath)) return shebangCache.get(binPath);
+    let result = null;
+    try {
+      const st = origFsStatSync(binPath);
+      if (st.isFile() && st.size > 2) {
+        const fd = origFsOpenSync(binPath, 'r');
+        try {
+          const buf = Buffer.alloc(192);
+          const n = origFsReadSync(fd, buf, 0, buf.length, 0);
+          if (n >= 3 && buf[0] === 0x23 && buf[1] === 0x21) { // '#!'
+            const firstLine = buf.slice(2, n).toString('utf8').split(/\r?\n/, 1)[0].trim();
+            const parts = firstLine.split(/\s+/).filter(Boolean);
+            if (parts.length > 0) {
+              const interp = parts[0];
+              if (interp === '/usr/bin/env' || interp === '/bin/env') {
+                let idx = 1;
+                while (idx < parts.length && parts[idx].startsWith('-')) idx++;
+                const prog = parts[idx] || '';
+                const extra = parts.slice(idx + 1);
+                result = { kind: 'env', prog, extra };
+              } else if (interp === '/bin/bash' || interp === '/usr/bin/bash') {
+                result = { kind: 'bash', extra: parts.slice(1) };
+              } else if (interp === '/bin/sh' || interp === '/usr/bin/sh') {
+                result = { kind: 'sh', extra: parts.slice(1) };
+              } else if (interp === '/usr/bin/node' || interp === '/usr/local/bin/node') {
+                result = { kind: 'node', extra: parts.slice(1) };
+              }
+            }
+          }
+        } finally {
+          origFsCloseSync(fd);
+        }
+      }
+    } catch (_e) {
+      result = null;
+    }
+    if (shebangCache.size > 256) shebangCache.clear();
+    shebangCache.set(binPath, result);
     return result;
   }
 
@@ -292,8 +441,57 @@ if (IS_BARE) {
         return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, ...safeArgs], options: opts };
       }
     }
-    if (cmd.startsWith('/') && needsGlibcLoader(cmd)) {
-      return { cmd: LD_SO, args: ['--library-path', LIB_DIR, cmd, ...safeArgs], options: opts };
+    // Critical: when Node is launched via ld-linux-aarch64.so.1, process.execPath resolves to LD_SO.
+    // If dsh/pnpm spawns process.execPath directly with [script, ...], rewrite to invoke NODE_REAL.
+    if (LD_SO && cmd === LD_SO && safeArgs[0] !== '--library-path' && LIB_DIR && NODE_REAL) {
+      return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, ...safeArgs], options: opts };
+    }
+    if (cmd === '/usr/bin/env' || cmd === '/bin/env') {
+      const prog = safeArgs[0];
+      if (prog === 'node' && LD_SO && LIB_DIR && NODE_REAL) {
+        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, ...safeArgs.slice(1)], options: opts };
+      }
+      if (prog === 'bash' && LD_SO && LIB_DIR && BASH_REAL) {
+        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, BASH_REAL, ...safeArgs.slice(1)], options: opts };
+      }
+      if (prog === 'sh') {
+        return { cmd: '/system/bin/sh', args: safeArgs.slice(1), options: opts };
+      }
+      return { cmd: '/system/bin/env', args: safeArgs, options: opts };
+    }
+    if ((cmd === 'pnpm' || cmd === '/usr/local/bin/pnpm' || cmd === '/usr/bin/pnpm' || cmd.endsWith('/pnpm')) && LD_SO && LIB_DIR && NODE_REAL && PNPM_CJS) {
+      try {
+        if (origFsStatSync(PNPM_CJS).isFile()) {
+          return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, PNPM_CJS, ...safeArgs], options: opts };
+        }
+      } catch (_e) {}
+    }
+    if ((cmd === 'pnpx' || cmd === '/usr/local/bin/pnpx' || cmd === '/usr/bin/pnpx' || cmd.endsWith('/pnpx')) && LD_SO && LIB_DIR && NODE_REAL && PNPX_CJS) {
+      try {
+        if (origFsStatSync(PNPX_CJS).isFile()) {
+          return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, PNPX_CJS, ...safeArgs], options: opts };
+        }
+      } catch (_e) {}
+    }
+    if (cmd.startsWith('/')) {
+      if (needsGlibcLoader(cmd)) {
+        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, cmd, ...safeArgs], options: opts };
+      }
+      const sb = inspectShebang(cmd);
+      if (sb) {
+        if ((sb.kind === 'node' || (sb.kind === 'env' && sb.prog === 'node')) && LD_SO && LIB_DIR && NODE_REAL) {
+          return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, ...sb.extra, cmd, ...safeArgs], options: opts };
+        }
+        if ((sb.kind === 'bash' || (sb.kind === 'env' && sb.prog === 'bash')) && LD_SO && LIB_DIR && BASH_REAL) {
+          return { cmd: LD_SO, args: ['--library-path', LIB_DIR, BASH_REAL, ...sb.extra, cmd, ...safeArgs], options: opts };
+        }
+        if (sb.kind === 'sh' || (sb.kind === 'env' && sb.prog === 'sh')) {
+          return { cmd: '/system/bin/sh', args: [...sb.extra, cmd, ...safeArgs], options: opts };
+        }
+        if (sb.kind === 'env' && sb.prog) {
+          return { cmd: '/system/bin/env', args: [sb.prog, ...sb.extra, cmd, ...safeArgs], options: opts };
+        }
+      }
     }
     return { cmd, args: safeArgs, options: opts };
   }
@@ -373,9 +571,14 @@ if (IS_BARE) {
     let a = args, o = options;
     if (a && !Array.isArray(a)) { o = a; a = []; }
     const nextOpts = Object.assign({}, o || {});
-    if (!nextOpts.execPath && LD_SO && LIB_DIR && NODE_REAL) {
-      nextOpts.execPath = LD_SO;
-      nextOpts.execArgv = ['--library-path', LIB_DIR, NODE_REAL, ...(nextOpts.execArgv || process.execArgv || [])];
+    if (LD_SO && LIB_DIR && NODE_REAL) {
+      if (!nextOpts.execPath || nextOpts.execPath === NODE_REAL || nextOpts.execPath === LD_SO) {
+        const curArgv = Array.isArray(nextOpts.execArgv) ? nextOpts.execArgv : (process.execArgv || []);
+        nextOpts.execPath = LD_SO;
+        if (curArgv[0] !== '--library-path') {
+          nextOpts.execArgv = ['--library-path', LIB_DIR, NODE_REAL, ...curArgv];
+        }
+      }
     }
     return origFork(modulePath, a || [], nextOpts);
   };

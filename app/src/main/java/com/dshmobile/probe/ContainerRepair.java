@@ -139,14 +139,22 @@ public final class ContainerRepair {
         say(log, "③ 执行探测：✅ 容器能跑命令");
 
         // ④ 目录与权限（只改属性，不碰内容）
-        String perm = sh(app, "mkdir -p /tmp /var/tmp /run /dev/shm"
-                + " /root/.dsh/sessions /root/.dsh/dsh-session-archive 2>/dev/null;"
-                + " chmod 1777 /tmp /var/tmp /dev/shm 2>/dev/null;"
-                + " chmod 700 /root /root/.dsh 2>/dev/null;"
-                + " echo PERM_DONE;"
-                + " { test -w /tmp && echo TMP_W; } 2>/dev/null;"
-                + " { test -w /root/.dsh && echo DSH_W; } 2>/dev/null;"
-                + " { test -r /root/.dsh/sessions && echo SES_R; } 2>/dev/null", T);
+        String permCmd = Env.IS_SU
+                ? ("mkdir -p \"$TMPDIR\" \"$DSH_HOME/sessions\" \"$DSH_HOME/dsh-session-archive\" 2>/dev/null;"
+                    + " chmod 700 \"$HOME\" \"$DSH_HOME\" 2>/dev/null;"
+                    + " echo PERM_DONE;"
+                    + " { test -w \"$TMPDIR\" && echo TMP_W; } 2>/dev/null;"
+                    + " { test -w \"$DSH_HOME\" && echo DSH_W; } 2>/dev/null;"
+                    + " { test -r \"$DSH_HOME/sessions\" && echo SES_R; } 2>/dev/null")
+                : ("mkdir -p /tmp /var/tmp /run /dev/shm"
+                    + " /root/.dsh/sessions /root/.dsh/dsh-session-archive 2>/dev/null;"
+                    + " chmod 1777 /tmp /var/tmp /dev/shm 2>/dev/null;"
+                    + " chmod 700 /root /root/.dsh 2>/dev/null;"
+                    + " echo PERM_DONE;"
+                    + " { test -w /tmp && echo TMP_W; } 2>/dev/null;"
+                    + " { test -w /root/.dsh && echo DSH_W; } 2>/dev/null;"
+                    + " { test -r /root/.dsh/sessions && echo SES_R; } 2>/dev/null");
+        String perm = sh(app, permCmd, T);
         if (perm != null && perm.contains("TMP_W") && perm.contains("DSH_W") && perm.contains("SES_R")) {
             s.fixed++;
             say(log, "④ 目录权限：✅ 已校正（/tmp、/root、/root/.dsh、sessions 都可读写）");
@@ -156,8 +164,9 @@ public final class ContainerRepair {
         }
 
         // ⑤ DNS（只在 resolv.conf 为空时补；有自己的配置就不动）
-        String dns = sh(app, "if [ -s /etc/resolv.conf ]; then echo \"DNS_KEEP:$(head -n1 /etc/resolv.conf)\";"
-                + " else printf 'nameserver 223.5.5.5\\nnameserver 1.1.1.1\\n' > /etc/resolv.conf 2>/dev/null"
+        String resolvTarget = Env.IS_SU ? "\"$TDSH_RESOLV_FILE\"" : "/etc/resolv.conf";
+        String dns = sh(app, "if [ -s " + resolvTarget + " ]; then echo \"DNS_KEEP:$(head -n1 " + resolvTarget + ")\";"
+                + " else printf 'nameserver 223.5.5.5\\nnameserver 1.1.1.1\\n' > " + resolvTarget + " 2>/dev/null"
                 + " && echo DNS_FIXED || echo DNS_FAIL; fi", T);
         if (dns != null && dns.contains("DNS_KEEP")) {
             say(log, "⑤ DNS：✅ 已有配置，未改动（" + trim(dns) + "）");
@@ -170,7 +179,8 @@ public final class ContainerRepair {
         }
 
         // ⑥ Node
-        String node = trim(sh(app, "/opt/" + Env.NODE_DIR + "/bin/node -v 2>&1 | head -n1", T));
+        String nodeCmd = Env.IS_SU ? "node -v 2>&1 | head -n1" : ("/opt/" + Env.NODE_DIR + "/bin/node -v 2>&1 | head -n1");
+        String node = trim(sh(app, nodeCmd, T));
         if (node != null && node.startsWith("v")) {
             say(log, "⑥ Node：✅ " + node);
         } else {
@@ -187,8 +197,9 @@ public final class ContainerRepair {
         Surface.emitAndFlush(app, "repair", "钩子体检：" + hr.oneLine());
 
         // ⑧ 内核
+        String dshVerCmd = Env.IS_SU ? "dsh --version 2>&1 | head -n3" : ("/opt/" + Env.NODE_DIR + "/bin/dsh --version 2>&1 | head -n3");
         String kver = KernelUpgrade.installedVersion(app);
-        String kout = trim(sh(app, "/opt/" + Env.NODE_DIR + "/bin/dsh --version 2>&1 | head -n3", 3 * 60 * 1000L));
+        String kout = trim(sh(app, dshVerCmd, 3 * 60 * 1000L));
         boolean kRuns = kout != null && kout.contains("0.2.");
         s.kernelOk = kRuns;
         say(log, "⑧ 内核：" + (kRuns ? "✅ " + firstLine(kout) : "❌ 跑不通（" + safe(kout) + "）")
@@ -217,7 +228,7 @@ public final class ContainerRepair {
                         line -> say(log, "     " + line));
                 if (err == null) {
                     say(log, "   → 解压完成，验证内核…");
-                    String again = trim(sh(app, "/opt/" + Env.NODE_DIR + "/bin/dsh --version 2>&1 | head -n3",
+                    String again = trim(sh(app, dshVerCmd,
                             3 * 60 * 1000L));
                     boolean okNow = again != null && again.contains("0.2.");
                     s.kernelOk = okNow;
@@ -239,7 +250,7 @@ public final class ContainerRepair {
                 say(log, "   → 用内核快照回滚（不联网、不跑 npm）…");
                 String err = Healthy.restoreKernel(app, sink(log));
                 if (err == null) {
-                    String again = trim(sh(app, "/opt/" + Env.NODE_DIR + "/bin/dsh --version 2>&1 | head -n3",
+                    String again = trim(sh(app, dshVerCmd,
                             3 * 60 * 1000L));
                     boolean okNow = again != null && again.contains("0.2.");
                     s.kernelOk = okNow;
@@ -285,11 +296,12 @@ public final class ContainerRepair {
                 say(log, "     内核：✅ 自检通过");
             }
             // 残留的半截目录（npm 换版本被打断会留下 .dsh-XXXX）
-            String leftover = sh(app, "ls -d /opt/" + Env.NODE_DIR + "/lib/node_modules/@deepseek-ai/.dsh-*"
-                    + " 2>/dev/null | head -n5", T);
+            String dshScoped = Env.IS_SU
+                    ? ("\"$TDSH_ROOTFS/opt/" + Env.NODE_DIR + "/lib/node_modules/@deepseek-ai\"/.dsh-*")
+                    : ("/opt/" + Env.NODE_DIR + "/lib/node_modules/@deepseek-ai/.dsh-*");
+            String leftover = sh(app, "ls -d " + dshScoped + " 2>/dev/null | head -n5", T);
             if (leftover != null && !leftover.trim().isEmpty()) {
-                sh(app, "rm -rf /opt/" + Env.NODE_DIR + "/lib/node_modules/@deepseek-ai/.dsh-* 2>/dev/null;"
-                        + " echo CLEARED", T);
+                sh(app, "rm -rf " + dshScoped + " 2>/dev/null; echo CLEARED", T);
                 s.fixed++;
                 say(log, "     npm 残留：🔧 已清掉 " + leftover.trim().replace('\n', ' '));
             } else {
@@ -324,9 +336,10 @@ public final class ContainerRepair {
         }
 
         // ⑩ 会话与插件：只读统计（证明"历史还在"）
-        String ses = trim(sh(app, "echo G=$(ls /root/.dsh/sessions 2>/dev/null | wc -l)"
-                + "; echo D=$(find /root/.dsh/sessions -type d 2>/dev/null | wc -l)"
-                + "; echo P=$(ls /root/.dsh/profiles/web/node_modules 2>/dev/null | wc -l)", T));
+        String dshBase = Env.IS_SU ? "\"$DSH_HOME\"" : "/root/.dsh";
+        String ses = trim(sh(app, "echo G=$(ls " + dshBase + "/sessions 2>/dev/null | wc -l)"
+                + "; echo D=$(find " + dshBase + "/sessions -type d 2>/dev/null | wc -l)"
+                + "; echo P=$(ls " + dshBase + "/profiles/web/node_modules 2>/dev/null | wc -l)", T));
         say(log, "⑩ 只读统计：工作区分组/容器内目录数/插件 = " + (ses == null ? "读不到" : ses.replace("\n", " ")));
         if (ses == null) s.warn++;
 

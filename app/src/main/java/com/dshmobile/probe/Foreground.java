@@ -33,9 +33,13 @@ public final class Foreground {
 
     private static volatile int sStarted = 0;
     private static volatile boolean sRegistered = false;
+    private static volatile Runnable sOnBackground = null;
 
     /** 我们的界面是否可见（有任意一个自己的 Activity 处于 started）。 */
     public static boolean ours() { return sStarted > 0; }
+
+    /** 注册切到后台瞬间回调（供悬浮球/原子岛立即响应，无需等轮询下一拍）。 */
+    public static void setOnBackgroundListener(Runnable r) { sOnBackground = r; }
 
     /** 在 Application.onCreate 里注册一次（幂等）。 */
     public static void install(Application app) {
@@ -43,7 +47,15 @@ public final class Foreground {
         sRegistered = true;
         app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
             @Override public void onActivityStarted(Activity a) { sStarted++; }
-            @Override public void onActivityStopped(Activity a) { if (sStarted > 0) sStarted--; }
+            @Override public void onActivityStopped(Activity a) {
+                if (sStarted > 0) sStarted--;
+                if (sStarted == 0) {
+                    Runnable cb = sOnBackground;
+                    if (cb != null) {
+                        try { cb.run(); } catch (Throwable ignore) { }
+                    }
+                }
+            }
 
             @Override public void onActivityCreated(Activity a, Bundle b) { }
             @Override public void onActivityResumed(Activity a) { }

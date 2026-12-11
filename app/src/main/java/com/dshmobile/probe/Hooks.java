@@ -235,7 +235,7 @@ public final class Hooks {
             regBad = "package.json 解析失败（" + t.getClass().getSimpleName() + "）";
         }
         reg.ok = regBad.isEmpty();
-        reg.detail = reg.ok ? "7 个插件都在加载名单里" : regBad;
+        reg.detail = reg.ok ? (Env.bundledPlugins().length + " 个插件都在加载名单里") : regBad;
         if (!reg.ok && repair) {
             int restored = Healthy.restoreConfig(c, log);
             if (restored > 0) reg.detail += "；已从快照恢复 " + restored + " 个配置";

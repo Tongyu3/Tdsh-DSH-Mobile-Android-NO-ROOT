@@ -50,6 +50,17 @@ public class DshService extends Service {
 
     /** 通知栏按钮的接收器（运行时注册，跟着服务生死）。 */
     private android.content.BroadcastReceiver ballReceiver;
+    /** 唤醒 ballLoop 的锁（切到后台瞬间立刻判定悬浮球/原子岛，不再干等轮询间隔）。 */
+    private static final Object BALL_WAKE_LOCK = new Object();
+    private static volatile boolean sBallNudged = false;
+
+    /** 立即唤醒悬浮球/原子岛巡检线程（例如 App 刚切后台时）。 */
+    public static void nudgeBallLoop() {
+        sBallNudged = true;
+        synchronized (BALL_WAKE_LOCK) {
+            BALL_WAKE_LOCK.notifyAll();
+        }
+    }
 
     /** 供 Activity 轮询/即时唤醒的状态。 */
     private static volatile String sUrl;
@@ -70,6 +81,8 @@ public class DshService extends Service {
     }
 
     private volatile boolean keepRunning = true;
+    /** Tdsh—su 兜底标记：若首次启动后发现 DSH 重写了 package.json 导致随包插件未挂上，最多自动补装重启一次。 */
+    private static volatile boolean sSuPostBootPluginFixDone = false;
     /** 实时任务阶段与思考过程（供悬浮球与原子岛共享）。 */
     private static volatile int sLiveStage = BallStage.IDLE;
     private static volatile String sLiveStageText = "空闲";
@@ -621,6 +634,11 @@ public class DshService extends Service {
             @Override
             public void onReceive(Context context, Intent intent) {
                 try {
+                    if (!BallWindow.canDraw(DshService.this)) {
+                        Toast.makeText(DshService.this, "请先在「手机权限 → 悬浮球」授予悬浮窗权限",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     if (BallWindow.isShown()) {
                         BallWindow.hide(DshService.this);
                         Toast.makeText(DshService.this, "已收起悬浮球（DSH 仍在跑）",
@@ -636,7 +654,13 @@ public class DshService extends Service {
                 }
             }
         };
-        registerReceiver(ballReceiver, new android.content.IntentFilter(ACTION_BALL_TOGGLE));
+        android.content.IntentFilter ballFilter = new android.content.IntentFilter(ACTION_BALL_TOGGLE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(ballReceiver, ballFilter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(ballReceiver, ballFilter);
+        }
+        Foreground.setOnBackgroundListener(DshService::nudgeBallLoop);
         new Thread(this::supervise, "dsh-supervisor").start();
         // 悬浮球单独一个看护线程 —— 为什么不能塞进 supervise()，见 ballLoop() 的注释
         new Thread(this::ballLoop, "dsh-ball").start();
@@ -820,16 +844,38 @@ public class DshService extends Service {
         BallStage.Memo stageMemo = new BallStage.Memo();
         /** 带 pid 缓存的采样器（进程列表 20 秒才重扫一次，见 TaskWatch.Sampler）。 */
         TaskWatch.Sampler sampler = null;
+        int lastSuSessionCount = -1;
+        long lastSuSessionCheckAt = 0L;
         BallWindow.trace("阶段心跳启动（悬浮球=" + BallWindow.enabled(this)
                 + "，原子岛=" + HudOverlayService.isEnabled(this)
                 + "，自动模式=" + BallWindow.autoMode(this) + "）");
         while (keepRunning) {
             try {
-                Thread.sleep(ballTickMs());
+                synchronized (BALL_WAKE_LOCK) {
+                    if (!sBallNudged) {
+                        BALL_WAKE_LOCK.wait(ballTickMs());
+                    }
+                    sBallNudged = false;
+                }
             } catch (InterruptedException ie) {
                 return;
             }
             try {
+                if (Env.IS_SU) {
+                    long tNow = System.currentTimeMillis();
+                    if (tNow - lastSuSessionCheckAt >= 15_000L) {
+                        lastSuSessionCheckAt = tNow;
+                        try {
+                            String[] sess = new File(Env.base(this), "rootfs/root/.dsh/sessions").list();
+                            int cnt = sess == null ? 0 : sess.length;
+                            if ((lastSuSessionCount >= 0 && cnt != lastSuSessionCount)
+                                    || (lastSuSessionCount < 0 && cnt > 0)) {
+                                Surface.flushAsync(this);
+                            }
+                            lastSuSessionCount = cnt;
+                        } catch (Throwable ignore) { }
+                    }
+                }
                 final boolean ballOn = BallWindow.enabled(this);
                 final boolean hudOn = HudOverlayService.isEnabled(this);
                 if (!ballOn && !hudOn) {
@@ -1130,11 +1176,12 @@ public class DshService extends Service {
         } catch (Throwable ignore) { }
     }
 
-    // ── 监督循环：首次启动 + 仅响应手动重启，不再自动循环重启 ──────────────
+    // ── 监督循环：首次启动 + 带熔断的异常自动恢复（10 分钟最多自动拉起 2 次）──────────────
     private void supervise() {
         int ticks = 0;
         boolean startedOnce = false;
         boolean stoppedNotified = false;
+        final java.util.ArrayDeque<Long> autoRestartAt = new java.util.ArrayDeque<>();
         while (keepRunning) {
             try {
                 if (!isAlive()) {
@@ -1144,16 +1191,32 @@ public class DshService extends Service {
                         stopSelf();
                         return;
                     }
-                    if (!startedOnce || sManualStartPending) {
+                    boolean canAutoRecover = false;
+                    if (startedOnce && !sManualStartPending) {
+                        long now = System.currentTimeMillis();
+                        while (!autoRestartAt.isEmpty() && now - autoRestartAt.peekFirst() > 10 * 60_000L) {
+                            autoRestartAt.removeFirst();
+                        }
+                        if (autoRestartAt.size() < 2) {
+                            autoRestartAt.addLast(now);
+                            canAutoRecover = true;
+                            appendReport("  ↻ 检测到 dsh 异常退出，3 秒后自动恢复（10 分钟内第 "
+                                    + autoRestartAt.size() + "/2 次）\n");
+                            updateNotification("DSH 异常退出，正在自动恢复…");
+                            Thread.sleep(3000L);
+                        }
+                    }
+                    if (!startedOnce || sManualStartPending || canAutoRecover) {
                         sManualStartPending = false;
                         startedOnce = true;
                         stoppedNotified = false;
                         startDsh();
                     } else if (!stoppedNotified) {
                         stoppedNotified = true;
-                        setState("已停止（等待手动重启）");
-                        updateNotification("DSH 已停止，可在初始化或终端界面点「手动重启」");
-                        appendReport("\n⏸ dsh 进程已退出，已关闭自动重启；需要时请点初始化/终端界面的「手动重启」按钮\n");
+                        setState("已停止（10 分钟内连续异常，等待手动重启）");
+                        updateNotification("DSH 多次异常退出，请查看 crash-last.log 并手动重启");
+                        appendReport("\n⏸ dsh 10 分钟内已连续异常退出超过 2 次，为防死循环已暂停自动恢复；"
+                                + "详细遗言见 " + Env.SHARED_DIR + "/crash-last.log\n");
                     }
                 }
                 if (++ticks % 60 == 0) {
@@ -1340,7 +1403,7 @@ public class DshService extends Service {
             } catch (Throwable t) {
                 Log.w(TAG, "装自带插件异常", t);
             }
-            // pnpm 仅在插件市场装插件时用到，放后台异步补齐，不阻塞 dsh 启动路径（Tdsh—su 无 proot 跳过）
+            // pnpm 仅在插件市场/第三方插件安装时用到，放后台异步补齐，不阻塞 dsh 启动路径
             if (!Env.IS_SU) {
                 final File baseRef = base;
                 final String tokenRef = tokenDir;
@@ -1355,6 +1418,19 @@ public class DshService extends Service {
                 }, "dsh-ensure-pnpm");
                 pnpmThread.setDaemon(true);
                 pnpmThread.start();
+            } else {
+                final File baseRef = base;
+                Thread suPnpmThread = new Thread(() -> {
+                    try {
+                        String pnpmLog = SuRuntime.ensureSuPnpm(DshService.this, baseRef);
+                        Log.i(TAG, pnpmLog);
+                        appendReport("  · [后台] " + pnpmLog + "\n");
+                    } catch (Throwable t) {
+                        Log.w(TAG, "后台补 Tdsh—su pnpm 异常", t);
+                    }
+                }, "dsh-su-ensure-pnpm");
+                suPnpmThread.setDaemon(true);
+                suPnpmThread.start();
             }
             appendReport("  · [启动] 自带插件 " + (System.currentTimeMillis() - tBoot) + "ms\n");
 
@@ -1385,10 +1461,30 @@ public class DshService extends Service {
              * 好处是密钥始终只在这台手机上（App 私有目录 + 启动参数），
              * 容器里、容器写出来的文件里都搜不到它。
              */
-            java.util.List<String> relayEnv = Providers.envPairs(this);
+            // 老容器 arm64 apt 源热修补（纯 Java 幂等，把误写的 /ubuntu/ 修正为 /ubuntu-ports/）
+            if (!Env.IS_SU) {
+                try {
+                    if (Region.repairArm64AptSourcesIfNeeded(this, new File(base, "rootfs"))) {
+                        appendReport("  · [启动] 已自动修正 arm64 容器 apt 源为 ubuntu-ports\n");
+                    }
+                } catch (Throwable ignore) { }
+            }
+
+            java.util.List<String> relayEnv = new java.util.ArrayList<>(Providers.envPairs(this));
             if (!relayEnv.isEmpty()) {
                 appendReport("  中转站密钥注入 " + relayEnv.size() + " 个（"
                         + Providers.load(this).size() + " 个自定义提供方）\n");
+            }
+            // Node 24 在 proot/Android 上禁用 io_uring 并给 V8 堆设合理上限，防夜间任务触发 syscall 崩溃或 LMKD 强杀
+            boolean hasIoUring = false, hasNodeOpts = false;
+            for (String kv : relayEnv) {
+                if (kv.startsWith("UV_USE_IO_URING=")) hasIoUring = true;
+                if (kv.startsWith("NODE_OPTIONS=")) hasNodeOpts = true;
+            }
+            if (!hasIoUring) relayEnv.add("UV_USE_IO_URING=0");
+            if (!hasNodeOpts) {
+                int heapMb = Math.max(1024, Math.min(3072, defaultMemLimitMb()));
+                relayEnv.add("NODE_OPTIONS=--max-old-space-size=" + heapMb);
             }
             String[] cmd = Env.dshWebCommand(base, apiKey, tokenDir, relayEnv);
 
@@ -1510,6 +1606,26 @@ public class DshService extends Service {
                             final String readyUrl = sUrl;
                             Thread postBoot = new Thread(() -> {
                                 try {
+                                    if (Env.IS_SU && !sSuPostBootPluginFixDone) {
+                                        java.util.List<String> curBundles = Env.profileBundles(DshService.this);
+                                        java.util.List<String> offBundles = Env.disabledBundles(DshService.this);
+                                        boolean missingBundled = false;
+                                        for (String[] spec : Env.bundledPlugins()) {
+                                            if (offBundles.contains(spec[1])) continue;
+                                            if (!curBundles.contains(spec[1])) {
+                                                missingBundled = true;
+                                                break;
+                                            }
+                                        }
+                                        if (missingBundled) {
+                                            sSuPostBootPluginFixDone = true;
+                                            String fixLog = Env.installPhonePlugin(DshService.this, base, tokenDir, libDir);
+                                            Log.i(TAG, "就绪后补装随包插件并重启: " + fixLog);
+                                            appendReport("  · [兜底] 检测到随包插件未注册，已补装并触发一次重启：" + fixLog + "\n");
+                                            requestRestart();
+                                            return;
+                                        }
+                                    }
                                     appendReport("  · 模型路由：" + Env.modelRoutes(DshService.this) + "\n");
                                     Services.startEnabled(DshService.this);
                                     Services.startWatchdog(DshService.this);
@@ -1541,14 +1657,50 @@ public class DshService extends Service {
             }
             int code = p.waitFor();
             Log.w(TAG, "dsh 进程退出, code=" + code);
-            appendReport("  ❌ dsh 进程退出 code=" + code + "\n" + getRecentOutput());
-            setState("进程已退出 (" + code + ")，等待手动重启");
-            updateNotification("DSH 已退出，可在初始化或终端点「手动重启」");
+            String recentSnap = getRecentOutput();
+            appendReport("  ❌ dsh 进程退出 code=" + code + "\n" + recentSnap);
+            if (!isUserStopped(this) && !sRestartRequested) {
+                writeCrashBlackbox(code, recentSnap);
+            }
+            setState("进程已退出 (" + code + ")");
+            updateNotification("DSH 已退出 (code=" + code + ")");
         } catch (Throwable t) {
             Log.e(TAG, "startDsh failed", t);
             setState("启动失败: " + t.getClass().getSimpleName() + " " + t.getMessage());
             updateNotification("DSH 启动失败，详见 App 内日志");
         }
+    }
+
+    /** 进程非预期退出时写一份脱敏遗言到共享存储（crash-last.log），方便定位夜间崩溃原因。 */
+    private void writeCrashBlackbox(int exitCode, String recentOutput) {
+        try {
+            File dir = new File(Env.SHARED_DIR);
+            if (!dir.exists()) //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+            String ts = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.ROOT)
+                    .format(new java.util.Date());
+            StringBuilder sb = new StringBuilder();
+            sb.append("== Tdsh 进程异常退出黑匣子 ==\n");
+            sb.append("时间: ").append(ts).append('\n');
+            sb.append("版本: ").append(BuildConfig.VERSION_NAME)
+              .append(" (code=").append(BuildConfig.VERSION_CODE)
+              .append(", su=").append(Env.IS_SU).append(")\n");
+            sb.append("退出码: ").append(exitCode)
+              .append(exitCode == 137 ? " (SIGKILL / 疑似 OOM 或系统 LMKD 强杀)"
+                      : exitCode == 139 ? " (SIGSEGV)"
+                      : exitCode == 134 ? " (SIGABRT)"
+                      : exitCode == 143 ? " (SIGTERM)" : "").append('\n');
+            sb.append("最后采样 RSS: ").append(sLastRssMb).append(" MB\n");
+            sb.append("Node 目录: ").append(NodeInfo.NODE_DIR).append('\n');
+            sb.append("省电模式: ").append(HighFps.isPowerSave(this)).append('\n');
+            sb.append("\n-- 末尾输出（已脱敏） --\n");
+            sb.append(recentOutput == null ? "(无输出)\n" : recentOutput);
+            String masked = Perf.mask(sb.toString());
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(
+                    new File(dir, "crash-last.log"), false)) {
+                fos.write(masked.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignore) { }
     }
 
     private void setState(String s) { sState = s; }
@@ -1612,7 +1764,7 @@ public class DshService extends Service {
          * "在后台 startForegroundService 会被系统拒"的踩坑记录）。
          */
         PendingIntent overlay = PendingIntent.getBroadcast(this, 2,
-                new Intent(this, DshService.class).setAction(ACTION_BALL_TOGGLE),
+                new Intent(ACTION_BALL_TOGGLE).setPackage(getPackageName()),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                 ? new Notification.Builder(this, CH_ID)

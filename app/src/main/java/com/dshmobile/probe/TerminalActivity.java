@@ -175,10 +175,10 @@ public class TerminalActivity extends Activity {
     /** 一排"点一下就懂"的常用命令：名字 / 说明 / 实际命令。 */
     private static final String[][] QUICK = {
             {"容器版本", "node 与 DSH 内核版本", "node -v && dsh --version"},
-            {"工作目录", "容器里 /root 有什么", "ls -la /root"},
+            {"工作目录", "主目录里有什么", Env.IS_SU ? "ls -la \"$HOME\"" : "ls -la /root"},
             {"系统信息", "发行版、内核、内存、磁盘", "uname -a; free -m; df -h /"},
             {"DSH 进程", "dsh 是否在跑、占了什么端口", "ps -A -o PID,ARGS | grep -v grep | grep -i dsh | head -10"},
-            {"已装插件", "profile 里装了哪些插件", "ls /root/.dsh/profiles/web/node_modules 2>/dev/null | head -30"},
+            {"已装插件", "profile 里装了哪些插件", Env.IS_SU ? "ls \"$DSH_HOME/profiles/web/node_modules\" 2>/dev/null | head -30" : "ls /root/.dsh/profiles/web/node_modules 2>/dev/null | head -30"},
             {"网络自检", "容器能不能连出去", "curl -s -m 8 -o /dev/null -w '%{http_code}\\n' https://registry.npmjs.org/ || echo 连不上"},
     };
 

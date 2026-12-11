@@ -132,21 +132,51 @@ public final class Region {
     }
 
     // ── 容器内 apt 源 ───────────────────────────────────────────
-    private static final String APT_CN =
-            "deb http://mirrors.aliyun.com/ubuntu/ noble main restricted universe multiverse\n"
-          + "deb http://mirrors.aliyun.com/ubuntu/ noble-updates main restricted universe multiverse\n"
-          + "deb http://mirrors.aliyun.com/ubuntu/ noble-security main restricted universe multiverse\n";
+    /*
+     * ⚠️ Ubuntu 的 arm64 / armhf 软件仓库在 `ubuntu-ports/` 下，而 `ubuntu/` 只有 amd64/i386！
+     * 此前误把 mirrors.aliyun.com/ubuntu/ 写给 arm64 手机容器，导致 apt-get update 全 404、
+     * 任何 apt install 报 "Unable to locate package"。现按 CPU 架构自动区分 ubuntu-ports 与 ubuntu。
+     */
+    private static boolean isArmAbi() {
+        try {
+            String[] abis = android.os.Build.SUPPORTED_ABIS;
+            if (abis != null && abis.length > 0 && abis[0] != null) {
+                String a = abis[0].toLowerCase(java.util.Locale.ROOT);
+                if (a.contains("x86")) return false;
+            }
+        } catch (Throwable ignore) { }
+        return true; // Android 真机绝大多数为 arm64-v8a / armeabi-v7a
+    }
 
-    private static final String APT_GLOBAL =
-            "deb http://archive.ubuntu.com/ubuntu/ noble main restricted universe multiverse\n"
-          + "deb http://archive.ubuntu.com/ubuntu/ noble-updates main restricted universe multiverse\n"
-          + "deb http://security.ubuntu.com/ubuntu/ noble-security main restricted universe multiverse\n";
+    private static String aptLegacy(Context c) {
+        boolean arm = isArmAbi();
+        if (isCn(c)) {
+            String base = arm ? "http://mirrors.aliyun.com/ubuntu-ports/"
+                              : "http://mirrors.aliyun.com/ubuntu/";
+            return "deb " + base + " noble main restricted universe multiverse\n"
+                 + "deb " + base + " noble-updates main restricted universe multiverse\n"
+                 + "deb " + base + " noble-security main restricted universe multiverse\n";
+        }
+        String mainBase = arm ? "http://ports.ubuntu.com/ubuntu-ports/"
+                              : "http://archive.ubuntu.com/ubuntu/";
+        String secBase  = arm ? "http://ports.ubuntu.com/ubuntu-ports/"
+                              : "http://security.ubuntu.com/ubuntu/";
+        return "deb " + mainBase + " noble main restricted universe multiverse\n"
+             + "deb " + mainBase + " noble-updates main restricted universe multiverse\n"
+             + "deb " + secBase  + " noble-security main restricted universe multiverse\n";
+    }
 
     /** Ubuntu 24.04 用的是 deb822 格式的 /etc/apt/sources.list.d/ubuntu.sources。 */
     private static String aptDeb822(Context c) {
-        String uris = isCn(c)
-                ? "http://mirrors.aliyun.com/ubuntu/"
-                : "http://archive.ubuntu.com/ubuntu/ http://security.ubuntu.com/ubuntu/";
+        boolean arm = isArmAbi();
+        String uris;
+        if (isCn(c)) {
+            uris = arm ? "http://mirrors.aliyun.com/ubuntu-ports/"
+                       : "http://mirrors.aliyun.com/ubuntu/";
+        } else {
+            uris = arm ? "http://ports.ubuntu.com/ubuntu-ports/"
+                       : "http://archive.ubuntu.com/ubuntu/ http://security.ubuntu.com/ubuntu/";
+        }
         return "Types: deb\n"
              + "URIs: " + uris + "\n"
              + "Suites: noble noble-updates noble-security\n"
@@ -155,9 +185,9 @@ public final class Region {
     }
 
     /**
-     * 把容器里的 apt 源改成所选地区的镜像。
+     * 把容器里的 apt 源改成所选地区的镜像（按架构区分 ubuntu-ports / ubuntu）。
      *
-     * <p>为什么现在就做：Ubuntu base 自带的是 archive.ubuntu.com，
+     * <p>为什么现在就做：Ubuntu base 自带的是 ports.ubuntu.com，
      * 大陆用户之后在容器里 `apt install` 任何东西都是龟速。
      * 这里顺手改掉，成本只有写两个文件（**不跑 apt-get update** ——
      * 那要联网、要几十秒，而装环境阶段最不该再添一个失败点）。
@@ -171,14 +201,67 @@ public final class Region {
             File deb822 = new File(rootfs, "etc/apt/sources.list.d/ubuntu.sources");
             File legacy = new File(rootfs, "etc/apt/sources.list");
             if (deb822.exists() || new File(rootfs, "etc/apt/sources.list.d").isDirectory()) {
-                write(deb822, aptDeb822(c));
+                writeAtomic(deb822, aptDeb822(c));
                 // 老格式那个文件如果存在，清空它，避免重复源
-                if (legacy.exists()) write(legacy, "");
+                if (legacy.exists()) writeAtomic(legacy, "");
             } else {
-                write(legacy, isCn(c) ? APT_CN : APT_GLOBAL);
+                writeAtomic(legacy, aptLegacy(c));
             }
         } catch (Throwable t) {
             // 改源失败不影响容器可用性，只是 apt 慢一点 —— 不该让初始化失败
+        }
+    }
+
+    /**
+     * 老容器无损热修补（幂等）：仅当 arm64 容器里的 apt 源被旧版本错写成 amd64 的 `/ubuntu/`
+     * （且不含 `ubuntu-ports`）时，才原地替换为正确的 `ubuntu-ports/`；不动用户其它任何文件。
+     *
+     * @return true = 本次确实修复了错误的 apt 源
+     */
+    public static boolean repairArm64AptSourcesIfNeeded(Context c, File rootfs) {
+        if (!isArmAbi() || rootfs == null || !rootfs.isDirectory()) return false;
+        boolean fixed = false;
+        File[] targets = new File[] {
+                new File(rootfs, "etc/apt/sources.list.d/ubuntu.sources"),
+                new File(rootfs, "etc/apt/sources.list"),
+        };
+        for (File f : targets) {
+            if (!f.isFile() || f.length() == 0 || f.length() > 65536) continue;
+            try {
+                byte[] buf = new byte[(int) f.length()];
+                int off = 0, r;
+                try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                    while (off < buf.length && (r = in.read(buf, off, buf.length - off)) > 0) off += r;
+                }
+                String txt = new String(buf, 0, off, StandardCharsets.UTF_8);
+                if (txt.contains("ubuntu-ports")) continue;
+                String next = txt
+                        .replace("http://mirrors.aliyun.com/ubuntu/", "http://mirrors.aliyun.com/ubuntu-ports/")
+                        .replace("https://mirrors.aliyun.com/ubuntu/", "https://mirrors.aliyun.com/ubuntu-ports/")
+                        .replace("http://archive.ubuntu.com/ubuntu/", "http://ports.ubuntu.com/ubuntu-ports/")
+                        .replace("http://security.ubuntu.com/ubuntu/", "http://ports.ubuntu.com/ubuntu-ports/");
+                if (!next.equals(txt)) {
+                    writeAtomic(f, next);
+                    fixed = true;
+                }
+            } catch (Throwable ignore) { }
+        }
+        return fixed;
+    }
+
+    private static void writeAtomic(File f, String text) throws Exception {
+        File parent = f.getParentFile();
+        if (parent != null) //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        File tmp = new File(parent, f.getName() + ".tmp");
+        try (OutputStream os = new FileOutputStream(tmp)) {
+            os.write(text.getBytes(StandardCharsets.UTF_8));
+            os.flush();
+        }
+        if (!tmp.renameTo(f)) {
+            write(f, text);
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
         }
     }
 

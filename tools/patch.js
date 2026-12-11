@@ -64,12 +64,12 @@
     } catch (e4) { }
     return false;
   }
-  /** head 里必须有 width=device-width,initial-scale=1：没有就补，有但不对就纠正（所有 viewport meta 一并改）。 */
+  /** head 里必须有 width=device-width,initial-scale=1,viewport-fit=cover：没有就补，有但不对就纠正。 */
   function ensureViewport() {
     try {
       var head = document.head || document.getElementsByTagName('head')[0];
       if (!head) return;
-      var want = 'width=device-width,initial-scale=1';
+      var want = 'width=device-width,initial-scale=1,viewport-fit=cover';
       var metas = document.querySelectorAll('meta[name="viewport"]');
       if (!metas.length) {
         var m = document.createElement('meta');
@@ -82,7 +82,8 @@
         var c = (metas[i].getAttribute('content') || '').replace(/\s+/g, '').toLowerCase();
         var okW = /(^|,)width=device-width(,|$)/.test(c);
         var okS = /(^|,)initial-scale=1(\.0)?(,|$)/.test(c);
-        if (!(okW && okS)) metas[i].setAttribute('content', want);
+        var okV = /(^|,)viewport-fit=cover(,|$)/.test(c);
+        if (!(okW && okS && okV)) metas[i].setAttribute('content', want);
       }
     } catch (e) { }
   }
@@ -182,9 +183,75 @@
      *    所有按钮的反馈都被推迟 0.3 秒 —— 这就是"点下去半天才有反应"的来源。
      *    manipulation 仍然允许单指滑动和双指缩放，只是不再等双击。
      */
-    'html{-webkit-tap-highlight-color:transparent!important;}',
+    'html{-webkit-tap-highlight-color:transparent!important;overflow-x:clip!important;}',
+    'body,#root,[data-dsh-frame]{overflow-x:clip!important;}',
     'html,body,a,button,[role="button"],[role="treeitem"],input,textarea,'
         + '[contenteditable="true"]{touch-action:manipulation!important;}',
+    /*
+     * ══════════ 手机端输入框字号跟随 DSH 正文设置（2026-12-11 修复发送瞬间字体跳大 & 不随字号设置变化）══════════
+     * 此前硬编码 15px !important 导致输入框不随 DSH 字体大小设置走，且发送清空瞬间占位节点与输入区字号切换闪烁。
+     * 现在统一继承 DSH 的 --dsh-content-font-size（默认 14px），与正文完全协调且无跳变。
+     */
+    'html[data-dsh-mobile="1"] [contenteditable="true"],'
+        + 'html[data-dsh-mobile="1"] [contenteditable="true"] p,'
+        + 'html[data-dsh-mobile="1"] [contenteditable="true"] ~ [class*="placeholder" i],'
+        + 'html[data-dsh-mobile="1"] [data-dsh-composer-ph="1"]{',
+    '  font-size:var(--dsh-content-font-size,14px)!important;'
+        + 'line-height:calc(22px + var(--dsh-content-font-delta,0px))!important;',
+    '}',
+    /*
+     * ══════════ 真全屏边到边壁纸适配 + 顶栏/边框紧凑对齐 + 扩大对话显示区（2026-12-11）══════════
+     * 1) 只在最外层 header 加一次 --dsh-top-pad（修复此前 header 与 titleRow 重复加两次导致标题被压低、与鲸鱼错位）；
+     * 2) 标题行固定 42px 居中排布，配合 36px 圆形鲸鱼按钮动态中心齐平，整块顶栏与底边框紧凑协调；
+     * 3) 收窄聊天区左右留白与底部输入座外边距，让对话正文上下左右显示空间明显更大。
+     */
+    'html[data-dsh-e2e="1"] [data-dsh-frame] header[class*="header"],'
+        + 'html[data-dsh-e2e="1"] [data-slot="main"] > div > header{',
+    '  padding-top:var(--dsh-top-pad,0px)!important;padding-bottom:0!important;'
+        + 'height:auto!important;min-height:0!important;box-sizing:border-box!important;',
+    '}',
+    'html[data-dsh-mobile="1"] [data-dsh-frame] header[class*="header"] [class*="titleRow"],'
+        + 'html[data-dsh-mobile="1"] [data-slot="main"] header [class*="titleRow"]{',
+    '  padding-top:2px!important;padding-bottom:2px!important;'
+        + 'height:42px!important;min-height:42px!important;'
+        + 'display:flex!important;align-items:center!important;box-sizing:border-box!important;',
+    '}',
+    'html[data-dsh-mobile="1"] [data-dsh-frame] header[class*="header"] [role="tablist"],'
+        + 'html[data-dsh-mobile="1"] [data-slot="main"] header [role="tablist"]{',
+    '  height:32px!important;min-height:32px!important;padding-top:0!important;padding-bottom:0!important;'
+        + 'align-items:center!important;',
+    '}',
+    'html[data-dsh-mobile="1"] [data-dsh-frame] header[class*="header"] [role="tab"],'
+        + 'html[data-dsh-mobile="1"] [data-slot="main"] header [role="tab"]{',
+    '  padding-top:4px!important;padding-bottom:6px!important;line-height:20px!important;',
+    '}',
+    /* 扩大对话显示区域：收紧左右页边距、拉宽消息列、精简底部输入框上下外留白 */
+    'html[data-dsh-mobile="1"]{',
+    '  --dsh-chat-content-width:calc(100vw - 24px)!important;',
+    '}',
+    'html[data-dsh-mobile="1"] [data-conversation-scroll]{',
+    '  padding-left:12px!important;padding-right:12px!important;box-sizing:border-box!important;',
+    '}',
+    'html[data-dsh-mobile="1"] [data-composer-seat]{',
+    '  padding-left:10px!important;padding-right:10px!important;'
+        + 'padding-top:4px!important;padding-bottom:6px!important;',
+    '}',
+    'html[data-dsh-e2e="1"][data-dsh-mobile="1"] [data-slot="sidebar"] > [role="dialog"],'
+        + 'html[data-dsh-e2e="1"][data-dsh-mobile="1"] [data-sidebar-right-panel]{',
+    '  padding-top:var(--dsh-top-pad,0px)!important;box-sizing:border-box!important;',
+    '}',
+    'html[data-dsh-e2e="1"][data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"],'
+        + 'html[data-dsh-e2e="1"][data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]{',
+    '  top:0!important;height:100%!important;max-height:100%!important;'
+        + 'padding-top:var(--dsh-top-pad,0px)!important;box-sizing:border-box!important;',
+    '}',
+    /* 底部统计浮层（「会话统计 / Token 用量」）钉在输入框上方，不随流式输出向上漂移 */
+    'html[data-dsh-mobile="1"] [data-dsh-stat-pop="1"]{',
+    '  position:fixed!important;top:auto!important;'
+        + 'bottom:calc(var(--dsh-composer-height,124px) + 12px)!important;'
+        + 'left:12px!important;right:auto!important;max-width:calc(100vw - 24px)!important;'
+        + 'transform:none!important;z-index:1060!important;',
+    '}',
     /*
      * ══════════ 低电量模式降载（2026-11-27）══════════
      * 系统开启省电模式后 CPU 降频且刷新率锁 60Hz，长过渡动画、毛玻璃滤镜与大面积阴影
@@ -364,11 +431,9 @@
      */
     '#dsh-rail-btn{',
     /*
-     * top 运行时由 pinRailBelowStatusBar() 覆盖成「状态栏高度 / dpr」，
-     * 这里 8px 只是首帧兜底。
+     * top 运行时由 syncRailPin() 与标题行垂直中心实时对齐；36×36 精巧圆钮，与 42px 标题行中心完美平齐。
      */
-    '  position:fixed;left:10px;top:8px;width:40px;height:40px;',
-    /* 圆形（2026-10-17 用户要求改回球形）—— 方形改 50% 圆角即可，尺寸不动 */
+    '  position:fixed;left:10px;top:6px;width:36px;height:36px;',
     '  border:none;border-radius:50%;z-index:950;',
     '  background:rgba(255,255,255,.94);color:#3b6ef5;cursor:pointer;',
     '  display:flex;align-items:center;justify-content:center;',
@@ -376,9 +441,25 @@
     '  transition:opacity .2s ease,transform .22s cubic-bezier(.33,1,.68,1);',
     '  opacity:1;transform:scale(1);',
     '}',
-    '#dsh-rail-btn svg{width:22px;height:22px;}',
+    '#dsh-rail-btn svg{width:20px;height:20px;}',
     /* 按下反馈：原来点下去没任何变化，发虚。只缩 6%，不影响位置。 */
     '#dsh-rail-btn:active{transform:scale(.94);}',
+    /* 整页视图（Agent 预设 / 插件 / 自动化等）顶部胶囊返回键，与左上角鲸鱼中心齐平，不遮挡标题 */
+    '#dsh-page-back-btn{',
+    '  position:fixed;left:54px;top:8px;height:32px;padding:0 12px;',
+    '  border:1px solid rgba(0,0,0,.10);border-radius:999px;z-index:1200;',
+    '  background:rgba(255,255,255,.94);color:#1f2937;cursor:pointer;',
+    '  display:none;align-items:center;justify-content:center;gap:4px;',
+    '  font-size:13px;font-weight:500;line-height:1;white-space:nowrap;',
+    '  box-shadow:0 1px 4px rgba(0,0,0,.12);',
+    '  transition:opacity .16s ease,transform .16s ease;',
+    '}',
+    '#dsh-page-back-btn:active{transform:scale(.95);}',
+    'html[data-dsh-mobile="1"] body[data-dsh-fullpage="1"] #dsh-page-back-btn{display:inline-flex!important;}',
+    'html[data-dsh-mobile="1"] body:has([data-dsh-frame]:not([data-sidebar-collapsed])) #dsh-page-back-btn,'
+        + 'html[data-dsh-mobile="1"] body:has([role="dialog"]:not([data-shortcut-modal="sidebar"])) #dsh-page-back-btn{display:none!important;}',
+    'html[data-dsh-mobile="1"] body[data-dsh-drawer-open="1"] #dsh-page-back-btn,'
+        + 'html[data-dsh-mobile="1"] body[data-dsh-dialog-open="1"] #dsh-page-back-btn{display:none!important;}',
     /*
      * ⚠️ 不要用 `#dsh-rail-btn > :not(svg)` 去清内层 ——
      * 实测鲸鱼本身就是个非 svg 的子节点，那条规则会把鲸鱼一起隐藏，
@@ -565,8 +646,9 @@
      * 实测会话标题按钮在 [20,11]，鲸鱼占 [8..50]，两者重叠。
      * 侧边栏隐藏时把标题行整体右移，腾出鲸鱼的位置。
      */
-    'html[data-dsh-mobile="1"] body[data-dsh-rail-hidden="1"] [class*="titleRow"]{',
-    '  padding-left:54px!important;',
+    'html[data-dsh-mobile="1"] body[data-dsh-rail-hidden="1"] [class*="titleRow"],'
+        + 'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [class*="titleRow"]{',
+    '  padding-left:52px!important;',
     '}',
     /*
      * 非手机模式（真平板）下**不要**显示浮动鲸鱼。
@@ -681,6 +763,11 @@
     'html[data-dsh-mobile="1"] body:has([role="dialog"]:not([data-shortcut-modal="sidebar"])) #dsh-rail-btn{',
     '  display:none!important;',
     '}',
+    /* Chrome < 105 不支持 :has()，上面的规则会被整条丢弃 → 用 tagOverlayState() 打的 body 属性兜底 */
+    'html[data-dsh-mobile="1"]:not([data-dsh-v21="1"]) body[data-dsh-drawer-open="1"] #dsh-rail-btn,',
+    'html[data-dsh-mobile="1"] body[data-dsh-dialog-open="1"] #dsh-rail-btn{',
+    '  display:none!important;',
+    '}',
     /*
      * 会话行右侧的「…」按钮（2026-11-05 用户报「点右侧直接进了会话，不弹菜单」）：
      * 0.2.2 把它做成了 hover 才出现的 0 宽按钮，触屏没有 hover，于是永远点不到。
@@ -695,69 +782,88 @@
      * 聊天壁纸透到插件页上，文字糊在图上没法看）。
      * 用数据页自带的颜色变量，深色/浅色主题都跟着走。
      */
+    'html[data-dsh-mobile="1"] [role="dialog"][data-shortcut-modal="settings"],',
     'html[data-dsh-mobile="1"] [role="dialog"][data-dsh-page]{',
     '  background:var(--dsw-alias-bg-base,#0b0e13)!important;',
     '  backdrop-filter:none!important;-webkit-backdrop-filter:none!important;',
     '}',
     /*
-     * 设置整页往下让开状态栏（2026-11-05 用户："设置页面整体偏高"）。
+     * 设置整页钉死在视口内并显式保底 3 行网格（2026-12-04 修复 Chrome 104 WebView 设置顶栏与分类切换条被顶出屏外）：
      *
-     * 它自己是 position:fixed;inset:0，body 的 padding-top 管不到它 ——
-     * 所以标题「设置」直接顶在状态栏上、右上角 × 有一半在状态栏后面。
-     * 用 --dsh-top-pad（= body 的 padding-top，由 padForStatusBar 每拍写一次）
-     * 整体下移同样的距离，横竖屏/不同状态栏高度都自动对齐。
+     * 实测真机事故（Android 13 / Chrome 104）：
+     *   1) 旧规则只写了 height:calc(100dvh - ...)，dvh 要 Chrome 108+，在 Chrome 104 上整条作废；
+     *   2) DSH 0.2.2 的 SettingsRoot overlay 是 display:flex; align-items:center，
+     *      且窄屏媒体查询编译为 @media (width<=767px)；当面板高度未受视口约束时被内容撑高，
+     *      flex 居中把「设置标题 + 关闭× + 横向分类切换条」整整 ~100px 顶出屏幕顶端。
+     *
+     * 现在改用 position:fixed + top/left/right/bottom + height:calc(100% - var(--dsh-top-pad,0px))，
+     * 不依赖 dvh、不依赖 :has()、也不依赖 overlay 的 flex 居中，在 Chrome 80~140 上均与原生窄屏 1:1 对齐。
      */
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"],',
     'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]{',
-    '  margin-top:var(--dsh-top-pad,32px)!important;',
-    '  height:calc(100dvh - var(--dsh-top-pad,32px))!important;',
-    '  max-height:calc(100dvh - var(--dsh-top-pad,32px))!important;',
+    '  position:fixed!important;',
+    '  top:var(--dsh-top-pad,0px)!important;left:0!important;right:0!important;bottom:0!important;',
+    '  width:100%!important;max-width:none!important;',
+    '  height:calc(100% - var(--dsh-top-pad,0px))!important;',
+    '  max-height:calc(100% - var(--dsh-top-pad,0px))!important;',
+    '  margin:0!important;border-radius:0!important;overflow:hidden!important;',
+    '  display:grid!important;',
+    '  grid-template-columns:minmax(0,1fr) auto!important;',
+    '  grid-template-rows:auto auto minmax(0,1fr)!important;',
+    '  grid-template-areas:"title header" "nav nav" "options options"!important;',
     '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] > [class*="_navTitle"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] > [class*="_navTitle"]{',
+    '  grid-area:title!important;padding:18px 0 0 16px!important;',
+    '  overflow:hidden!important;white-space:nowrap!important;text-overflow:ellipsis!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] > [class*="_header"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] > [class*="_header"]{',
+    '  grid-area:header!important;height:auto!important;padding:16px 16px 0 10px!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] > nav,',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] > nav{',
+    '  grid-area:nav!important;padding:0!important;min-width:0!important;min-height:0!important;',
+    '  width:100%!important;max-width:none!important;display:flex!important;flex-direction:column!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] [class*="_navList"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] [class*="_navList"]{',
+    '  display:flex!important;flex-direction:row!important;gap:4px!important;',
+    '  padding:12px 16px 14px!important;width:100%!important;max-width:none!important;',
+    '  overflow-x:auto!important;overflow-y:hidden!important;box-sizing:border-box!important;',
+    '  scrollbar-width:none!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] [class*="_navList"] button,',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] [class*="_navList"] button{',
+    '  flex:1 0 auto!important;min-width:108px!important;justify-content:center!important;padding:0 14px!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] [class*="_options"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
+    '  grid-area:options!important;min-width:0!important;min-height:0!important;',
+    '  width:100%!important;max-width:none!important;padding:0 16px 24px!important;',
+    '  overflow-y:auto!important;box-sizing:border-box!important;',
+    '}',
+    'html[data-dsh-mobile="1"] [role="dialog"][data-shortcut-modal="settings"] > *,',
     'html[data-dsh-mobile="1"] [role="dialog"][data-dsh-page] > *{',
     '  background-color:var(--dsw-alias-bg-base,#0b0e13);',
     '}',
     'html[data-dsh-mobile="1"] [role="treeitem"] [class*="rowActions"]{',
     '  opacity:1!important;pointer-events:auto!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [data-slot="sidebar"] > [role="dialog"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-sb-gap="1"]:not([data-dsh-e2e="1"]) [data-slot="sidebar"] > [role="dialog"]{',
     '  margin-top:-32px!important;height:calc(100% + 32px)!important;max-height:none!important;',
     '}',
     /*
-     * 强制窄屏版式（2026-11-25）：仅当 apply() 判定为手机、但 DSH 原生
-     * @media (max-width:767px) 没命中时，才会有 data-dsh-force-narrow="1"。
-     * 此时把设置弹窗手动掰成原生窄屏的样子：单列 grid、nav 横向 tab、options 吃满宽。
-     * 选择器全部用类名通配（不依赖 CSS Module 哈希），不用 :has()；
-     * 弹窗识别沿用 data-dsh-page 标记（settingsDialog() 打的），0.2.1 及更老内核逻辑不动。
+     * 强制窄屏版式兜底（2026-11-25，2026-12-04 修正选择器空格）：
+     * _panel 与 [role="dialog"] 在同一个 DOM 节点上，去掉中间空格。
      */
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_panel"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page][class*="_panel"]{',
     '  display:grid!important;',
-    '  grid-template-columns:minmax(0,1fr)!important;',
+    '  grid-template-columns:minmax(0,1fr) auto!important;',
     '  grid-template-rows:auto auto minmax(0,1fr)!important;',
     '  width:100%!important;height:100%!important;',
     '  max-width:none!important;max-height:none!important;',
     '  border-radius:0!important;',
-    '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_panel"] > *{',
-    '  grid-column:1!important;min-width:0!important;',
-    '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_title"],',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_header"]{',
-    '  display:flex!important;align-items:center!important;',
-    '  width:100%!important;max-width:none!important;box-sizing:border-box!important;',
-    '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_nav"],',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
-    '  width:100%!important;max-width:none!important;min-width:0!important;box-sizing:border-box!important;',
-    '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_navList"]{',
-    '  display:flex!important;flex-direction:row!important;',
-    '  overflow-x:auto!important;overflow-y:hidden!important;',
-    '  width:100%!important;max-width:none!important;',
-    '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_navList"] button{',
-    '  flex:1 0 auto!important;min-width:108px!important;justify-content:center!important;',
-    '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
-    '  padding:0 16px 24px!important;overflow-y:auto!important;',
     '}',
     /*
      * 2) 设置弹窗在 0.2.2 上**完全交给 DSH 原生**。
@@ -972,10 +1078,16 @@
       var hit = document.querySelector('[data-plugin-panel],[data-sidebar-right-panel][data-sidebar-right-open]');
       var right = !!hit && hit.hasAttribute('data-sidebar-right-panel');
       var plug = !!hit && !right;
+      var dlgOpen = !!document.querySelector('[role="dialog"]:not([data-shortcut-modal="sidebar"]):not([aria-label="导航"])');
+      var drawerOpen = !!document.querySelector('[data-dsh-frame]:not([data-sidebar-collapsed])');
       if (right) b.setAttribute('data-dsh-right-open', '1');
       else if (b.hasAttribute('data-dsh-right-open')) b.removeAttribute('data-dsh-right-open');
       if (plug) b.setAttribute('data-dsh-plugin-open', '1');
       else if (b.hasAttribute('data-dsh-plugin-open')) b.removeAttribute('data-dsh-plugin-open');
+      if (dlgOpen) b.setAttribute('data-dsh-dialog-open', '1');
+      else if (b.hasAttribute('data-dsh-dialog-open')) b.removeAttribute('data-dsh-dialog-open');
+      if (drawerOpen) b.setAttribute('data-dsh-drawer-open', '1');
+      else if (b.hasAttribute('data-dsh-drawer-open')) b.removeAttribute('data-dsh-drawer-open');
     } catch (e) { }
   }
 
@@ -3142,13 +3254,48 @@
     window.__dshThemePatched = true;
 
     var last = null;
+    var lastBg = null;
+    function readPageBgArgb() {
+      try {
+        var cands = [
+          document.querySelector('[data-dsh-frame]'),
+          document.getElementById('root') && document.getElementById('root').firstElementChild,
+          document.getElementById('root'),
+          document.body,
+          document.documentElement
+        ];
+        for (var i = 0; i < cands.length; i++) {
+          var el = cands[i];
+          if (!el) continue;
+          var bg = getComputedStyle(el).backgroundColor || '';
+          var m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)/i);
+          if (!m) continue;
+          var a = m[4] === undefined ? 1 : parseFloat(m[4]);
+          if (a < 0.92) continue;
+          var r = parseInt(m[1], 10) & 255;
+          var g = parseInt(m[2], 10) & 255;
+          var b = parseInt(m[3], 10) & 255;
+          return ((0xFF << 24) | (r << 16) | (g << 8) | b) | 0;
+        }
+      } catch (e) { }
+      return 0;
+    }
     function report() {
       try {
-        if (!(window.DshAndroid && window.DshAndroid.setTheme)) return;
-        var t = detectDshTheme();
-        if (!t || t === last) return;         // 只有真的变了才推，否则原生侧会被反复触发
-        last = t;
-        window.DshAndroid.setTheme(t);
+        if (window.DshAndroid && window.DshAndroid.setTheme) {
+          var t = detectDshTheme();
+          if (t && t !== last) {
+            last = t;
+            window.DshAndroid.setTheme(t);
+          }
+        }
+        if (window.DshAndroid && window.DshAndroid.setPageBgColor) {
+          var argb = readPageBgArgb();
+          if (argb !== 0 && argb !== lastBg) {
+            lastBg = argb;
+            window.DshAndroid.setPageBgColor(argb);
+          }
+        }
       } catch (e) { }
     }
 
@@ -3295,6 +3442,7 @@ function patchDownloads() {
   function apply() {
     ensureViewport();
     ensureStyle();
+    tagOverlayState();
     var narrow = narrowNow();
     root.setAttribute('data-dsh-mobile', narrow ? '1' : '0');
     /*
@@ -3359,49 +3507,89 @@ function patchDownloads() {
        */
       try {
         /*
-         * ⚠️ 选择器必须**精确到主面板的整页容器**（2026-11-05 用户报「顶部畸形延展」）。
-         *
-         * 原来写的是 `[class*="_page_"], section[class*="page"]` —— 那是全文档撒网：
-         * DSH 里带 page 字样的类一大把（pageBar / pageBody / 各种 _page_ 变体），
-         * 谁先被查到就给谁 -40px margin + 一个 calc(100dvh - 40px) 的 min-height。
-         * 于是在启动、切页面这些"还没渲染完"的时刻，被顶上去的可能是聊天页的
-         * 某个容器 —— 头部被拉长、正文从标题栏底下钻出来，就是截图里那条畸形。
-         * 现在只认 [data-slot="main"] 的**直接子级**整页容器，别的一律不碰。
+         * 统一识别主面板的整页视图（内置自动化/插件页 + Purge 等任意第三方整页插件）：
+         * 1) 优先匹配显式 section[class*="page"] 或 [data-plugin-panel]；
+         * 2) 若 [data-slot="main"] 内当前没有聊天输入框也没有对话滚动流，
+         *    则其可见主面板子元素同样视为第三方插件整页视图，自动挂载「‹ 返回」胶囊与系统返回键支持。
          */
-        var pg = document.querySelector('[data-slot="main"] > section[class*="page"],'
-                                     + ' [data-slot="main"] > [data-plugin-panel]');
+        var findMainFullPage = function () {
+          var direct = document.querySelector('[data-slot="main"] > section[class*="page"],'
+                                            + ' [data-slot="main"] > [data-plugin-panel]');
+          if (direct) {
+            var dr = direct.getBoundingClientRect ? direct.getBoundingClientRect() : null;
+            if (dr && dr.width > 120 && dr.height > 120) return direct;
+          }
+          var mainSlot = document.querySelector('[data-slot="main"]');
+          if (!mainSlot) return null;
+          if (mainSlot.querySelector('[contenteditable="true"],[data-conversation-scroll],[data-composer-seat]')) {
+            return null;
+          }
+          var kids = mainSlot.children;
+          for (var ci = 0; ci < kids.length; ci++) {
+            var k = kids[ci];
+            if (!k || k.nodeType !== 1) continue;
+            var kr = k.getBoundingClientRect ? k.getBoundingClientRect() : null;
+            if (kr && kr.width > 160 && kr.height > 200) return k;
+          }
+          return null;
+        };
+        W.__dshFindMainFullPage = findMainFullPage;
+        var pg = findMainFullPage();
         var prev = W.__dshShiftEl;
         if (prev && prev !== pg) {
           try {
             prev.style.removeProperty('margin-top');
+            prev.style.removeProperty('padding-top');
             prev.style.removeProperty('min-height');
           } catch (e0) { }
           W.__dshShiftEl = null;
         }
-        if (pg) {
+        var pgVisible = !!pg;
+        if (document.body) {
+          if (pgVisible && narrow) {
+            if (document.body.getAttribute('data-dsh-fullpage') !== '1') {
+              document.body.setAttribute('data-dsh-fullpage', '1');
+            }
+          } else if (document.body.hasAttribute('data-dsh-fullpage')) {
+            document.body.removeAttribute('data-dsh-fullpage');
+          }
+        }
+        if (pg && pgVisible && narrow) {
           /*
-           * 不要顶到 0（2026-11-05 用户：「太靠上了，右边气泡显示不全」）——
-           * 留到「窗口顶 + 8px」，标题行和右上角的按钮才不会被裁掉。
-           * 偏移每轮按实测差值算，不写死；但**只往上顶**，绝不往下推 ——
-           * 一旦算错方向，页面就会被推到标题栏底下（就是上面那条畸形的另一种形态）。
+           * 整页视图顶部避让（含边到边安全区 + 左上角鲸鱼与「‹ 返回」胶囊，不压住页面标题）
            */
           var fr = document.querySelector('[data-dsh-frame]');
           var base = fr ? Math.max(0, fr.getBoundingClientRect().top) : 0;
-          var target = base + 8;
+          var e2ePad = parseFloat(document.documentElement.style.getPropertyValue('--dsh-top-pad') || '0') || 0;
+          var target = Math.max(base, e2ePad) + 54;
           var curM = parseFloat(pg.style.marginTop || '0') || 0;
-          var natural = pg.getBoundingClientRect().top - curM;   // 不我们那份偏移时的原位
-          var want = target - natural;                            // 负数 = 往上顶
-          if (want > 0) want = 0;                                 // 永不往下推
-          if (want < -80) want = -80;
+          var natural = pg.getBoundingClientRect().top - curM;
+          var want = target - natural;
+          if (want < -24) want = -24;
+          if (want > 96) want = 96;
           if (Math.abs(want) < 2) {
             if (pg.style.marginTop) pg.style.removeProperty('margin-top');
           } else {
-            var wantPx = want + 'px';
+            var wantPx = Math.round(want) + 'px';
             if (pg.style.marginTop !== wantPx) pg.style.setProperty('margin-top', wantPx, 'important');
           }
-          var wantMinH = 'calc(100dvh - ' + (target + Math.max(0, want)) + 'px)';
-          if (pg.style.minHeight !== wantMinH) pg.style.setProperty('min-height', wantMinH, 'important');
+          if (pg.style.minHeight) pg.style.removeProperty('min-height');
           W.__dshShiftEl = pg;
+        }
+        // 确保整页视图顶部「‹ 返回」胶囊按钮已挂载
+        if (narrow && document.body && !document.getElementById('dsh-page-back-btn')) {
+          var pb = document.createElement('button');
+          pb.id = 'dsh-page-back-btn';
+          pb.type = 'button';
+          pb.setAttribute('aria-label', '返回对话');
+          pb.textContent = '‹ 返回';
+          pb.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (W.__dshHandleBack) W.__dshHandleBack();
+          }, true);
+          document.body.appendChild(pb);
+          if (W.__dshSyncRailPin) W.__dshSyncRailPin(false);
         }
       } catch (e) { }
       /*
@@ -3529,6 +3717,22 @@ function patchDownloads() {
      * ③ 仅在实际内联样式值变化或被 React 冲掉时才 setProperty，避免无效重排。
      */
     var cachedStatusBarH = -1;
+    var pushedSafeTopCss = -1;
+    var pushedHardSafe = null;
+    function hasNativeTopInset() {
+      if (pushedHardSafe !== null) return pushedHardSafe;
+      try {
+        return !!(window.DshAndroid && typeof window.DshAndroid.hasNativeTopInset === 'function'
+            && window.DshAndroid.hasNativeTopInset());
+      } catch (e) { return false; }
+    }
+    function hasEdgeToEdgeTop() {
+      if (pushedHardSafe !== null) return !pushedHardSafe;
+      try {
+        return !!(window.DshAndroid && typeof window.DshAndroid.hasEdgeToEdgeTop === 'function'
+            && window.DshAndroid.hasEdgeToEdgeTop());
+      } catch (e) { return false; }
+    }
     function readStatusBarHeight(force) {
       if (!force && cachedStatusBarH >= 0) return cachedStatusBarH;
       try {
@@ -3539,16 +3743,78 @@ function patchDownloads() {
       } catch (e) { }
       return 0;
     }
+    function readSafeTopCss(force) {
+      if (pushedSafeTopCss >= 0 && !force) return pushedSafeTopCss;
+      try {
+        if (window.DshAndroid && typeof window.DshAndroid.safeTopCssPx === 'function') {
+          var v = window.DshAndroid.safeTopCssPx();
+          if (typeof v === 'number' && v >= 0) {
+            pushedSafeTopCss = v;
+            return v;
+          }
+        }
+      } catch (e) { }
+      var h = readStatusBarHeight(force);
+      if (h <= 0) return 0;
+      if (window.innerWidth > window.innerHeight) return 0;
+      return Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
+    }
+    W.__dshSetSafeTop = function (cssPx) {
+      try {
+        var n = Math.max(0, Math.round(Number(cssPx) || 0));
+        pushedSafeTopCss = n;
+        if (W.__dshSyncStatusPad) W.__dshSyncStatusPad(false);
+        if (W.__dshSyncRailPin) W.__dshSyncRailPin(false);
+      } catch (e) { }
+    };
+    W.__dshSetTopMode = function (hardSafe, cssPx) {
+      try {
+        pushedHardSafe = !!hardSafe;
+        var n = Math.max(0, Math.round(Number(cssPx) || 0));
+        pushedSafeTopCss = n;
+        if (W.__dshSyncStatusPad) W.__dshSyncStatusPad(false);
+        if (W.__dshSyncRailPin) W.__dshSyncRailPin(false);
+      } catch (e) { }
+    };
     if (!W.__dshRailPinPatched) {
       W.__dshRailPinPatched = true;
       var syncRailPin = function (forceH) {
         try {
           var el = document.getElementById('dsh-rail-btn');
           if (!el) return;
-          var h = readStatusBarHeight(forceH);
-          if (h <= 0) return;
-          var railBase = Math.max(0, (h / (window.devicePixelRatio || 1)) - TOP_GAP);
-          var want = railBase + 'px';
+          var nativeTop = hasNativeTopInset();
+          var e2eTop = hasEdgeToEdgeTop();
+          var btnH = 36;
+          var wantNum = -1;
+          /*
+           * 优先按实际对话标题行（titleRow）几何中心严格对齐（2026-12-11）：
+           * 不管安全区多高、标题行字号多大，鲸鱼圆心始终与对话标题及右侧图标垂直居中齐平。
+           */
+          try {
+            var trEl = document.querySelector('[data-dsh-frame] header[class*="header"] [class*="titleRow"],'
+                + ' [data-slot="main"] header [class*="titleRow"],'
+                + ' [class*="titleRow"]');
+            if (trEl) {
+              var trRect = trEl.getBoundingClientRect ? trEl.getBoundingClientRect() : null;
+              var minTop = e2eTop ? Math.max(0, readSafeTopCss(forceH) - 2) : 0;
+              if (trRect && trRect.height >= 24 && trRect.height <= 76 && trRect.top >= minTop - 4) {
+                wantNum = Math.max(minTop + 2, Math.round(trRect.top + (trRect.height - btnH) / 2));
+              }
+            }
+          } catch (eTr) { }
+          var want;
+          if (wantNum >= 0) {
+            want = wantNum + 'px';
+          } else if (nativeTop) {
+            want = '3px';
+          } else if (e2eTop) {
+            want = (readSafeTopCss(forceH) + 3) + 'px';
+          } else {
+            var h = readStatusBarHeight(forceH);
+            if (h <= 0) return;
+            var railBase = Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
+            want = (railBase + 3) + 'px';
+          }
           if (el.style.top !== want) el.style.setProperty('top', want, 'important');
           var light = true;
           try {
@@ -3565,6 +3831,17 @@ function patchDownloads() {
             el.style.setProperty('border-color', bd, 'important');
             el.dataset.dshPinTheme = themeKey;
           }
+          var pbtn = document.getElementById('dsh-page-back-btn');
+          if (pbtn) {
+            var pTop = (parseFloat(want) + 2) + 'px';
+            if (pbtn.style.top !== pTop) pbtn.style.setProperty('top', pTop, 'important');
+            if (pbtn.dataset.dshPinTheme !== themeKey || !pbtn.style.backgroundColor) {
+              pbtn.style.setProperty('background', light ? 'rgba(255,255,255,.94)' : 'rgba(58,62,72,.92)', 'important');
+              pbtn.style.setProperty('color', light ? '#1f2937' : '#f3f4f6', 'important');
+              pbtn.style.setProperty('border-color', light ? 'rgba(0,0,0,.10)' : 'rgba(255,255,255,.16)', 'important');
+              pbtn.dataset.dshPinTheme = themeKey;
+            }
+          }
         } catch (e) { }
       };
       W.__dshSyncRailPin = syncRailPin;
@@ -3575,22 +3852,147 @@ function patchDownloads() {
       W.__dshStatusPadPatched = true;
       var syncStatusPad = function (forceH) {
         try {
-          var h = readStatusBarHeight(forceH);
-          if (h <= 0) return;
-          var landscape = window.innerWidth > window.innerHeight;
-          var base = landscape ? 0 : Math.max(0, (h / (window.devicePixelRatio || 1)) - TOP_GAP);
-          var px = base + 'px';
-          if (document.body && document.body.style.paddingTop !== px) {
-            document.body.style.setProperty('padding-top', px, 'important');
-            document.body.style.setProperty('box-sizing', 'border-box', 'important');
+          var nativeTop = hasNativeTopInset();
+          var e2eTop = hasEdgeToEdgeTop();
+          var px = '0px';
+          if (nativeTop) {
+            if (document.documentElement.getAttribute('data-dsh-native-top') !== '1') {
+              document.documentElement.setAttribute('data-dsh-native-top', '1');
+            }
+            if (document.documentElement.hasAttribute('data-dsh-e2e')) {
+              document.documentElement.removeAttribute('data-dsh-e2e');
+            }
+          } else if (e2eTop) {
+            if (document.documentElement.getAttribute('data-dsh-e2e') !== '1') {
+              document.documentElement.setAttribute('data-dsh-e2e', '1');
+            }
+            if (document.documentElement.hasAttribute('data-dsh-native-top')) {
+              document.documentElement.removeAttribute('data-dsh-native-top');
+            }
+            px = readSafeTopCss(forceH) + 'px';
+          } else {
+            var h = readStatusBarHeight(forceH);
+            if (h > 0) {
+              var landscape = window.innerWidth > window.innerHeight;
+              var base = landscape ? 0 : Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
+              px = base + 'px';
+            }
+          }
+          if (document.body) {
+            // 真全屏 e2e 与原生外垫模式都不给 body 加 padding-top，确保壁纸铺到 y=0 零黑条
+            if (nativeTop || e2eTop) {
+              if (document.body.style.paddingTop) document.body.style.removeProperty('padding-top');
+            } else if (document.body.style.paddingTop !== px) {
+              document.body.style.setProperty('padding-top', px, 'important');
+              document.body.style.setProperty('box-sizing', 'border-box', 'important');
+            }
           }
           try {
             if (document.documentElement.style.getPropertyValue('--dsh-top-pad') !== px) {
               document.documentElement.style.setProperty('--dsh-top-pad', px);
             }
+            if (document.documentElement.style.getPropertyValue('--status-bar-height') !== px) {
+              document.documentElement.style.setProperty('--status-bar-height', px);
+            }
           } catch (e) { }
           var side = document.querySelector('[class*="sidebarCol"]');
-          if (side && side.style.paddingTop !== px) side.style.setProperty('padding-top', px, 'important');
+          if (side) {
+            if (!nativeTop && !e2eTop && side.style.paddingTop !== px) {
+              side.style.setProperty('padding-top', px, 'important');
+            }
+            var sbPt = parseFloat(getComputedStyle(side).paddingTop || '0') || 0;
+            if (!e2eTop && sbPt >= 20) {
+              if (document.documentElement.getAttribute('data-dsh-sb-gap') !== '1') {
+                document.documentElement.setAttribute('data-dsh-sb-gap', '1');
+              }
+            } else if (document.documentElement.hasAttribute('data-dsh-sb-gap')) {
+              document.documentElement.removeAttribute('data-dsh-sb-gap');
+            }
+          }
+          // 底部统计浮层（「会话统计 / Token 用量」）防漂移打标
+          var dialogs = document.querySelectorAll('[role="dialog"]:not([data-shortcut-modal="sidebar"]):not([data-shortcut-modal="settings"]):not([data-dsh-page])');
+          for (var di = 0; di < dialogs.length; di++) {
+            var dl = dialogs[di];
+            var dt = (dl.textContent || '').slice(0, 80);
+            if (/会话统计|Token\s*用量|模型用时|缓存命中/.test(dt)) {
+              if (dl.getAttribute('data-dsh-stat-pop') !== '1') dl.setAttribute('data-dsh-stat-pop', '1');
+            }
+          }
+          /*
+           * 第三方全屏固定浮层（如星海/交互世界插件）顶部按钮自动避让状态栏（绝不触碰无按钮的壁纸层）：
+           * - 开启硬安全区（nativeTop=true）时恢复已下移节点，避免双重留白；
+           * - 默认全屏壁纸模式（e2eTop=true）下，仅当某全屏 fixed 交互层内确实存在 y < safeTop 的可点按钮时，
+           *   将该按钮（或其顶部绝对/固定工具条）顺延下移 safeTop，既保壁纸满屏又保证返回/关闭键一定点得到。
+           */
+          var safeNum = parseFloat(px) || 0;
+          if (!e2eTop || safeNum <= 10) {
+            var nudged = document.querySelectorAll('[data-dsh-e2e-nudge="1"]');
+            for (var ni = 0; ni < nudged.length; ni++) {
+              nudged[ni].style.removeProperty('margin-top');
+              nudged[ni].removeAttribute('data-dsh-e2e-nudge');
+            }
+          } else if (document.body) {
+            var vw2 = W.innerWidth || 0, vh2 = W.innerHeight || 0;
+            var kids2 = document.body.children;
+            for (var oi = 0; oi < kids2.length; oi++) {
+              var ov = kids2[oi];
+              if (!ov || ov.nodeType !== 1) continue;
+              if (ov.id === 'root' || ov.id === 'dsh-rail-btn' || ov.id === 'dsh-page-back-btn'
+                  || ov.id === 'dsh-img-lightbox') continue;
+              if (ov.querySelector && ov.querySelector('[data-shortcut-modal="settings"],[data-dsh-page],[data-shortcut-modal="sidebar"]')) continue;
+              var ocs = getComputedStyle(ov);
+              if (ocs.position !== 'fixed' || ocs.pointerEvents === 'none' || ocs.display === 'none') continue;
+              var or = ov.getBoundingClientRect ? ov.getBoundingClientRect() : null;
+              if (!or || or.top > 6 || or.width < vw2 * 0.82 || or.height < vh2 * 0.65) continue;
+              var btns = ov.querySelectorAll('button,[role="button"],a');
+              for (var bi2 = 0; bi2 < btns.length; bi2++) {
+                var bt = btns[bi2];
+                if (!bt || bt.getAttribute('data-dsh-e2e-nudge') === '1') continue;
+                var br = bt.getBoundingClientRect ? bt.getBoundingClientRect() : null;
+                if (!br || br.width < 12 || br.height < 12) continue;
+                if (br.top >= -4 && br.top < safeNum - 2) {
+                  var targetEl = bt;
+                  var par = bt.parentElement;
+                  if (par && par !== ov) {
+                    var pcs = getComputedStyle(par);
+                    var pr = par.getBoundingClientRect ? par.getBoundingClientRect() : null;
+                    if ((pcs.position === 'fixed' || pcs.position === 'absolute')
+                        && pr && pr.top >= -4 && pr.top < safeNum && pr.height < 96) {
+                      targetEl = par;
+                    }
+                  }
+                  if (targetEl.getAttribute('data-dsh-e2e-nudge') !== '1') {
+                    var curMt = parseFloat(getComputedStyle(targetEl).marginTop || '0') || 0;
+                    targetEl.style.setProperty('margin-top', Math.round(curMt + safeNum) + 'px', 'important');
+                    targetEl.setAttribute('data-dsh-e2e-nudge', '1');
+                  }
+                }
+              }
+            }
+          }
+          // 深色模式下第三方顶栏按钮白底白字对比度兜底（如「人设」「标点」）
+          var isDark = false;
+          try {
+            if (window.DshAndroid && window.DshAndroid.isLightTheme) isDark = !window.DshAndroid.isLightTheme();
+          } catch (eDark) { }
+          if (isDark) {
+            var hBtns = document.querySelectorAll('header button, [class*="titleRow"] button, [class*="headerRow"] button');
+            for (var bi = 0; bi < hBtns.length; bi++) {
+              var hb = hBtns[bi];
+              if (!hb || hb.id === 'dsh-rail-btn' || hb.id === 'dsh-page-back-btn') continue;
+              var cs = getComputedStyle(hb);
+              var bgm = cs.backgroundColor && cs.backgroundColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+              var fgm = cs.color && cs.color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+              if (bgm && fgm) {
+                var bga = bgm[4] === undefined ? 1 : parseFloat(bgm[4]);
+                var bgl = (Number(bgm[1]) * 299 + Number(bgm[2]) * 587 + Number(bgm[3]) * 114) / 1000;
+                var fgl = (Number(fgm[1]) * 299 + Number(fgm[2]) * 587 + Number(fgm[3]) * 114) / 1000;
+                if (bga > 0.7 && bgl >= 200 && fgl >= 180) {
+                  hb.style.setProperty('color', '#1f2937', 'important');
+                }
+              }
+            }
+          }
         } catch (e) { }
       };
       W.__dshSyncStatusPad = syncStatusPad;
@@ -3601,6 +4003,57 @@ function patchDownloads() {
         if (W.__dshSyncRailPin) W.__dshSyncRailPin(true);
       });
       every(guarded(function () { syncStatusPad(false); }), POLL_MS);
+    }
+    /*
+     * 底部触发菜单防跳顶守卫（2026-12-03：修左下角账号菜单偶发弹到屏幕顶部）：
+     * 点击屏幕下半区按钮（如侧栏左下角账号头像）后 500ms 内，若浮出菜单被算到了视口顶部（top < 80px），
+     * 自动将其锚回触发按钮正上方并约束在视口安全范围内。
+     */
+    if (!W.__dshBottomMenuGuard) {
+      W.__dshBottomMenuGuard = true;
+      var lastBottomTrigger = null;
+      var fixBottomMenu = function () {
+        try {
+          if (!lastBottomTrigger || (Date.now() - lastBottomTrigger.at) > 700) return;
+          var tr = lastBottomTrigger.rect;
+          var vh = W.innerHeight || document.documentElement.clientHeight || 0;
+          var vw = W.innerWidth || document.documentElement.clientWidth || 0;
+          if (!vh || !vw) return;
+          var menus = document.querySelectorAll(
+            '[data-radix-popper-content-wrapper],[data-floating-ui-portal] [role="menu"],'
+            + 'body > [role="menu"],body > div > [role="menu"]'
+          );
+          for (var i = 0; i < menus.length; i++) {
+            var m = menus[i];
+            var r = m.getBoundingClientRect ? m.getBoundingClientRect() : null;
+            if (!r || r.width < 40 || r.height < 24 || r.height > vh * 0.6) continue;
+            if (r.top < 80 && tr.top > vh * 0.62) {
+              var bottomPx = Math.max(8, Math.round(vh - tr.top + 8));
+              var leftPx = Math.max(8, Math.min(Math.round(tr.left), Math.round(vw - r.width - 8)));
+              m.style.setProperty('position', 'fixed', 'important');
+              m.style.setProperty('top', 'auto', 'important');
+              m.style.setProperty('bottom', bottomPx + 'px', 'important');
+              m.style.setProperty('left', leftPx + 'px', 'important');
+              m.style.setProperty('transform', 'none', 'important');
+            }
+          }
+        } catch (e) { }
+      };
+      document.addEventListener('click', function (ev) {
+        try {
+          var t = ev && ev.target;
+          var btn = t && t.closest ? t.closest('button,[role="button"]') : null;
+          if (!btn) return;
+          var r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+          var vh = W.innerHeight || document.documentElement.clientHeight || 0;
+          if (r && vh > 300 && r.top > vh * 0.62) {
+            lastBottomTrigger = { rect: { top: r.top, left: r.left, right: r.right, bottom: r.bottom }, at: Date.now() };
+            setTimeout(fixBottomMenu, 16);
+            setTimeout(fixBottomMenu, 90);
+            setTimeout(fixBottomMenu, 220);
+          }
+        } catch (e) { }
+      }, true);
     }
     patchThemeReport();
     // 侧边栏工作区名改成"用户选的手机文件夹名"（见 patchWorkspaceNames 的注释）
@@ -3638,6 +4091,7 @@ function patchDownloads() {
      */
     var dlgAny = settingsDialog();
     if (dlgAny) injectAppSettingsEntry(dlgAny);
+    if (W.__dshSyncRailPin) W.__dshSyncRailPin(false);
 
     /*
      * 下面这些都是手机窄屏专属的布局修补，平板不能套用：
@@ -3730,10 +4184,18 @@ function patchDownloads() {
         apply();
         return 'true';
       }
-      // 2) 设置弹窗本身 → 关掉
+      // 2) 设置弹窗本身 → 关掉（兼容 0.2.2 原生关闭键与老内核注入的返回键）
       if (dlg) {
-        var close = dlg.querySelector('[data-dsh-close]');
+        var close = dlg.querySelector('[data-dsh-close]')
+          || dlg.querySelector('button[aria-label*="关闭"],button[aria-label*="返回"],button[aria-label*="close" i],button[aria-label*="back" i]');
         if (close) { close.click(); return 'true'; }
+        try {
+          var escEv = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true });
+          dlg.dispatchEvent(escEv);
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+        } catch (eEsc) { }
+        return 'true';
       }
       // 3) 其它模态浮层（图片大图、DSH 自己的对话框）—— 它们普遍认 Escape
       var modal = document.querySelector('[role="dialog"][aria-modal="true"]');
@@ -3754,23 +4216,66 @@ function patchDownloads() {
         if (collapse) { collapse.click(); return 'true'; }
       }
       /*
-       * 5) 插件页：它占的是**中间栏**，DSH 自己没给返回入口（没按钮、返回键也没用），
-       *    用户点进去就出不来。这里替它退：切回当前会话即可。
+       * 4b) 第三方全屏 fixed 浮层（如交互世界/星海/自定义面板）系统返回键逃生舱：
+       *     即便其顶部按钮被遮挡或找不到入口，按手机返回键也能自动点击其「返回/关闭/退出」或派发 Escape 退出。
        */
-      if (document.querySelector('[data-plugin-panel]')) {
-        /*
-         * 5) 插件页返回（2026-11-27 修「从插件页退出后对话反复刷新一次」）：
-         *
-         * 以前无条件走 0.2.0 的双跳绕路（先点别的会话 other.click() → 等 900ms → 再点回原会话），
-         * 导致在 0.2.2 上每次退出插件页都会先切到第二条会话、1 秒后再刷回原会话。
-         *
-         * 现在改为「一步直达优先 + 防重入 + 老内核兜底」：
-         *   ① 先直接点目标会话 cur.click() —— 0.2.2 上一次就能退出插件页且不切会话；
-         *   ② 160ms 后若插件页已消失，直接收尾（零闪烁、零重复刷新）；
-         *   ③ 只有插件页仍在（0.2.0/0.2.1 点已选中会话为 no-op 的老内核），才回落到
-         *      双跳中转，并用短轮询一旦退出插件页就立刻回切，不再死等 900ms。
-         */
-        if (W.__dshPluginBackBusy) return 'true';
+      if (document.body) {
+        var vwB = W.innerWidth || 0, vhB = W.innerHeight || 0;
+        var bKids = document.body.children;
+        var topOverlay = null, topZ = -1;
+        for (var bk = 0; bk < bKids.length; bk++) {
+          var elB = bKids[bk];
+          if (!elB || elB.nodeType !== 1) continue;
+          if (elB.id === 'root' || elB.id === 'dsh-rail-btn' || elB.id === 'dsh-page-back-btn'
+              || elB.id === 'dsh-img-lightbox') continue;
+          if (elB.querySelector && elB.querySelector('[data-shortcut-modal="settings"],[data-dsh-page],[data-shortcut-modal="sidebar"]')) continue;
+          var csB = getComputedStyle(elB);
+          if (csB.position !== 'fixed' || csB.pointerEvents === 'none' || csB.display === 'none' || csB.visibility === 'hidden') continue;
+          var rB = elB.getBoundingClientRect ? elB.getBoundingClientRect() : null;
+          if (!rB || rB.width < vwB * 0.82 || rB.height < vhB * 0.65) continue;
+          var zB = parseInt(csB.zIndex, 10) || 0;
+          if (zB >= topZ) { topZ = zB; topOverlay = elB; }
+        }
+        if (topOverlay) {
+          var oBtns = topOverlay.querySelectorAll('button,[role="button"],a');
+          for (var ob = 0; ob < oBtns.length; ob++) {
+            var obEl = oBtns[ob];
+            var obLab = ((obEl.getAttribute('aria-label') || '') + ' '
+                + (obEl.getAttribute('title') || '') + ' '
+                + (obEl.textContent || '')).trim();
+            if (/返回|退出|关闭|离开|close|back|exit|×|✕|✖/i.test(obLab)) {
+              var obr = obEl.getBoundingClientRect ? obEl.getBoundingClientRect() : null;
+              if (obr && obr.width > 10 && obr.height > 10) {
+                obEl.click();
+                return 'true';
+              }
+            }
+          }
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          return 'true';
+        }
+      }
+      /*
+       * 5) 整页视图（插件页 / Agent 预设 / 自动化等）：它们占的是**中间栏**，
+       *    DSH 自己没给返回入口，这里统一退回当前会话（或新会话）。
+       */
+      var activeFullPage = function () {
+        if (W.__dshFindMainFullPage) return W.__dshFindMainFullPage();
+        var p = document.querySelector('[data-plugin-panel],[data-slot="main"] > section[class*="page"]');
+        if (!p) return null;
+        var r = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+        return (r && r.width > 120 && r.height > 120) ? p : null;
+      };
+      var exitFullPage = function () {
+        var fp = activeFullPage();
+        if (!fp) return false;
+        // 若该页自身带有可见返回/关闭按钮，优先点它
+        var nativeBack = fp.querySelector('button[aria-label*="返回"],button[aria-label*="back" i]');
+        if (nativeBack) {
+          var nbr = nativeBack.getBoundingClientRect ? nativeBack.getBoundingClientRect() : null;
+          if (nbr && nbr.width > 12 && nbr.height > 12) { nativeBack.click(); return true; }
+        }
+        if (W.__dshPluginBackBusy) return true;
         var rowsOf = function () {
           var all = document.querySelectorAll(
             '[data-slot="sidebar"] [role="treeitem"], [class*="sidebarCol"] [role="treeitem"]');
@@ -3786,7 +4291,6 @@ function patchDownloads() {
           return (r.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 8);
         };
         var last = W.__dshLastSession || null;
-        /* "这一行就是我要回去的会话"：节点 → row-key → 标题前缀 → 最后才看 aria-selected */
         var isTarget = function (r) {
           if (last) {
             if (r === last.row) return true;
@@ -3796,7 +4300,10 @@ function patchDownloads() {
           return r.getAttribute('aria-selected') === 'true';
         };
         var openRail = function () {
-          if (document.body.getAttribute('data-dsh-rail-hidden') === '1') {
+          var fr = document.querySelector('[data-dsh-frame]');
+          var collapsed = (document.body.getAttribute('data-dsh-rail-hidden') === '1')
+              || (fr && fr.hasAttribute('data-sidebar-collapsed'));
+          if (collapsed) {
             var b = document.getElementById('dsh-rail-btn');
             if (b) b.click();
           }
@@ -3804,7 +4311,7 @@ function patchDownloads() {
         var finish = function () {
           W.__dshHoldDrawer = false;
           W.__dshPluginBackBusy = false;
-          if (!document.querySelector('[data-plugin-panel]')) collapseRail();
+          if (!activeFullPage()) collapseRail();
         };
         var findHit = function (target) {
           var back = rowsOf();
@@ -3815,37 +4322,52 @@ function patchDownloads() {
           }
           return null;
         };
+        var clickNewSessionFallback = function () {
+          var nb = document.querySelector(
+            '[data-slot="sidebar"] button[aria-label*="新会话"],[data-slot="sidebar"] button[aria-label*="新建"],'
+            + '[class*="sidebarCol"] button[aria-label*="新会话"],[class*="sidebarCol"] button[aria-label*="新建"]');
+          if (nb) { nb.click(); setTimeout(finish, 180); return; }
+          var allBtns = document.querySelectorAll('[data-slot="sidebar"] button,[class*="sidebarCol"] button');
+          for (var i = 0; i < allBtns.length; i++) {
+            if (/新会话|新建对话|new\s*chat/i.test(allBtns[i].textContent || '')) {
+              allBtns[i].click();
+              setTimeout(finish, 180);
+              return;
+            }
+          }
+          W.__dshHoldDrawer = false;
+          W.__dshPluginBackBusy = false;
+          openRail();
+        };
         var start = function () {
           var rows = rowsOf();
-          if (!rows.length) { W.__dshPluginBackBusy = false; openRail(); return; }
+          if (!rows.length) { clickNewSessionFallback(); return; }
           var cur = null, other = null;
           for (var n = 0; n < rows.length; n++) { if (isTarget(rows[n])) { cur = rows[n]; break; } }
           if (!cur) cur = rows[0];
           for (var m = 0; m < rows.length; m++) {
             if (rows[m] !== cur) { other = rows[m]; break; }
           }
-          if (!cur) { W.__dshPluginBackBusy = false; openRail(); return; }
+          if (!cur) { clickNewSessionFallback(); return; }
           var target = cur;
           W.__dshHoldDrawer = true;
-          // ① 优先直接点原会话：DSH 0.2.2+ 一步退出插件页，绝不先切到别的对话
+          // ① 优先直接点原会话：DSH 0.2.2+ 一步退出整页视图，绝不先切到别的对话
           target.click();
           setTimeout(function () {
-            if (!document.querySelector('[data-plugin-panel]')) {
+            if (!activeFullPage()) {
               finish();
               return;
             }
             // ② 仅老内核（点当前会话为 no-op）才走中转兜底
             if (!other) {
-              W.__dshHoldDrawer = false;
-              W.__dshPluginBackBusy = false;
-              openRail();
+              clickNewSessionFallback();
               return;
             }
             other.click();
             var tries = 0;
             var pollBack = function () {
               tries++;
-              if (!document.querySelector('[data-plugin-panel]') || tries >= 10) {
+              if (!activeFullPage() || tries >= 10) {
                 var hit = findHit(target);
                 if (hit) hit.click();
                 setTimeout(finish, 220);
@@ -3857,10 +4379,6 @@ function patchDownloads() {
           }, 160);
         };
         var tryStart = function (left) {
-          /*
-           * 会话行是**懒渲染**的：抽屉没拉开时 rowsOf() 是空的。
-           * 拉开后给它几次机会（每 250ms 一次），别一次没渲染出来就放弃。
-           */
           if (!rowsOf().length && left > 0) {
             setTimeout(function () { tryStart(left - 1); }, 250);
             return;
@@ -3869,12 +4387,17 @@ function patchDownloads() {
         };
 
         W.__dshPluginBackBusy = true;
-        if (rowsOf().length || document.body.getAttribute('data-dsh-rail-hidden') !== '1') {
+        if (rowsOf().length) {
           tryStart(0);
         } else {
           openRail();
           tryStart(5);
         }
+        return true;
+      };
+      W.__dshExitFullPage = exitFullPage;
+      if (activeFullPage()) {
+        exitFullPage();
         return 'true';
       }      // 5) 左侧抽屉
       if (document.body.getAttribute('data-dsh-rail-hidden') !== '1') {
@@ -3926,7 +4449,7 @@ function patchDownloads() {
       scheduleApply();
     }).observe(document.documentElement, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ['class', 'aria-selected'],
+      attributeFilter: ['class', 'aria-selected', 'data-sidebar-collapsed', 'data-sidebar-right-open'],
     });
   }
   window.addEventListener('resize', scheduleApply);
@@ -4248,6 +4771,27 @@ function patchDownloads() {
       } catch (e) { return false; }
     }
 
+    /**
+     * 通过 DOM 结构定位输入框卡片容器（不依赖混淆后的 CSS 类名，也不依赖屏幕 Y 坐标）：
+     * 从节点向上找 1..6 层，找到包含 [contenteditable="true"] 且高度小于屏幕 65% 的最小祖先。
+     * 这样在居中的落地页（探索未至之境）和底部对话栏里都能 100% 命中。
+     */
+    function findComposerContainer(el) {
+      try {
+        var cur = el && (el.nodeType === 1 ? el : el.parentElement);
+        var maxH = Math.max(420, (W.innerHeight || 900) * 0.65);
+        for (var d = 0; d < 7 && cur && cur !== document.body && cur !== document.documentElement; d++) {
+          if (cur.id === 'root' || cur.tagName === 'MAIN') break;
+          if (cur.querySelector && cur.querySelector('[contenteditable="true"]')) {
+            var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+            if (r && r.height > 30 && r.height < maxH) return cur;
+          }
+          cur = cur.parentElement;
+        }
+      } catch (e) { }
+      return null;
+    }
+
     /** 手指点的是不是发送 / 停止按钮（键盘弹起时绝不能拦截或提前收键盘）。 */
     function isSendButton(node) {
       try {
@@ -4255,18 +4799,22 @@ function patchDownloads() {
         if (!el || !el.closest) return false;
         var btn = el.closest('button,[role="button"]');
         if (!btn) return false;
-        var tp = (btn.getAttribute('type') || '').toLowerCase();
-        if (tp === 'submit') return true;
         var label = ((btn.getAttribute('aria-label') || '') + ' '
             + (btn.getAttribute('title') || '') + ' '
             + (btn.textContent || '')).trim();
         if (/发送|提交|send|submit|停止|stop|中断|abort/i.test(label)) return true;
-        // 兜底：输入栏右下角最右侧的图标发送键（排除左侧加号/模型/权限等按钮）
-        var comp = btn.closest('[class*="composer" i],[class*="input" i],form,footer');
+        var tp = (btn.getAttribute('type') || '').toLowerCase();
+        if (tp === 'submit') return true;
+        // 显式排除加号 / 附件 / 指令 / 模型 / 权限 / 模式等按钮，避免误判为发送键
+        if (/添加|附件|指令|文件|模型|权限|模式|工作区|attach|command|model|permission|mode|workspace|^\+$/i.test(label)) {
+          return false;
+        }
+        // 兜底：输入卡片最右侧的图标发送键（不依赖混淆 CSS 类名）
+        var comp = findComposerContainer(btn) || btn.closest('[class*="composer" i],[class*="input" i],form,footer');
         if (comp && btn.querySelector && btn.querySelector('svg')) {
           var r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
           var cr = comp.getBoundingClientRect ? comp.getBoundingClientRect() : null;
-          if (r && cr && r.width > 12 && r.width <= 68 && cr.width > 160 && (cr.right - r.right) < 40) {
+          if (r && cr && r.width > 12 && r.width <= 72 && cr.width > 160 && (cr.right - r.right) < 48) {
             return true;
           }
         }
@@ -4275,9 +4823,9 @@ function patchDownloads() {
     }
 
     /**
-     * 手指点的是不是输入区工具栏按钮（如加号 `+`、权限、模型）或 `/` 菜单项（如「文件 file」）。
-     * DSH 点 `+` 会自动给 contenteditable 聚焦并插入 `/`，若不抑制输入法，
-     * 安卓软键盘会瞬间弹起把输入框和菜单顶飞。
+     * 手指点的是不是输入区工具栏按钮（如加号 `+`、权限、模型、模式）或 `/` 菜单项（如「文件 file」）。
+     * DSH 点 `+` 会自动给 contenteditable 聚焦并展开菜单，若不抑制输入法，
+     * 安卓软键盘会瞬间弹起把输入框和选择框一起顶飞。
      * 注意：显式排除发送/停止按钮！
      */
     function isComposerActionTarget(node) {
@@ -4287,11 +4835,19 @@ function patchDownloads() {
         if (isEditorTextTarget(el)) return false;
         if (isSendButton(el)) return false;
         if (el.closest('[role="menu"],[role="listbox"],[role="menuitem"],[role="option"],'
-            + '[data-radix-popper-content-wrapper],[class*="popover" i],[class*="dropdown" i]')) {
+            + '[data-radix-popper-content-wrapper],[data-floating-ui-portal],'
+            + '[class*="popover" i],[class*="dropdown" i],[class*="menu" i]')) {
           return true;
         }
         var btn = el.closest('button,[role="button"],label');
         if (!btn) return false;
+        var label = ((btn.getAttribute('aria-label') || '') + ' '
+            + (btn.getAttribute('title') || '') + ' '
+            + (btn.textContent || '')).trim();
+        if (/添加文件|调用指令|添加附件|附件|指令|权限|模型|模式|attach|command|^\+$/i.test(label)) {
+          return true;
+        }
+        if (findComposerContainer(btn)) return true;
         if (btn.closest('[class*="composer" i],[class*="input" i],form,footer')) return true;
         var r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
         if (r && r.bottom > (W.innerHeight || 0) - 240) return true;
@@ -4326,6 +4882,9 @@ function patchDownloads() {
             var orig = ed.getAttribute('inputmode');
             ed.setAttribute('data-dsh-orig-im', orig == null ? '' : orig);
             ed.setAttribute('data-dsh-ime-suppressed', '1');
+          }
+          // 即使 React 重渲染抹掉了 inputmode，也再次写回 none
+          if (ed.getAttribute('inputmode') !== 'none') {
             ed.setAttribute('inputmode', 'none');
           }
         }
@@ -4377,6 +4936,17 @@ function patchDownloads() {
     }
 
     var pendingHideAfterAction = false;
+    var pendingSendTap = null;
+    var lastSendClickAt = 0;
+
+    function resolveSendButton(node) {
+      try {
+        var el = node && (node.nodeType === 1 ? node : node.parentElement);
+        if (!el || !el.closest) return null;
+        var btn = el.closest('button,[role="button"]');
+        return (btn && isSendButton(btn)) ? btn : null;
+      } catch (e) { return null; }
+    }
 
     function markGesture(ev) {
       try {
@@ -4404,20 +4974,37 @@ function patchDownloads() {
           }
           return;
         }
-        if (isSendButton(t)) {
-          // 键盘弹出时点发送键：在 mousedown 阻止按钮抢走编辑器焦点，避免键盘提前收起把发送键抽走导致 click 丢失
-          if (ev && ev.type === 'mousedown' && keyboardVisible()) {
-            ev.preventDefault();
+        var sendBtn = resolveSendButton(t);
+        if (sendBtn) {
+          /*
+           * 键盘弹出时单次点按发送键直发（2026-12-11 修复 Android 14~17 / vivo 点发送要按两次）：
+           * 在 touchstart / pointerdown / mousedown 阶段立即阻止焦点移出编辑器，防止键盘先收起把发送键抽走；
+           * 并记录按压坐标，抬手时若 60ms 内原生 click 仍被视口抖动吞掉，则安全补发一次 btn.click()。
+           */
+          toolbarSuppressUntil = 0;
+          pendingHideAfterAction = false;
+          if (keyboardVisible()) {
+            try { if (ev && ev.cancelable) ev.preventDefault(); } catch (ePrev) { }
+            if (ev && (ev.type === 'touchstart' || ev.type === 'pointerdown')) {
+              var pt = (ev.touches && ev.touches[0]) ? ev.touches[0] : ev;
+              pendingSendTap = {
+                btn: sendBtn,
+                x: pt ? (pt.clientX || 0) : 0,
+                y: pt ? (pt.clientY || 0) : 0,
+                at: now
+              };
+            }
           }
           return;
         }
-        if (isComposerActionTarget(t) && !composing) {
-          // 点击 `+` / 附件菜单项时禁止拉起软键盘，但保留编辑器焦点以便 `/` 菜单正常展开
-          toolbarSuppressUntil = now + 2200;
+        if (isComposerActionTarget(t)) {
+          // 点击 `+` / 权限 / 模型 / 菜单项时禁止拉起软键盘，但保留编辑器焦点以便菜单正常展开
+          if (!keyboardVisible()) composing = false;
+          toolbarSuppressUntil = now + 3000;
           suppressComposerIme(null);
           if (!keyboardVisible()) {
             // 键盘原本没开：立即挂原生静默窗口，彻底阻断 Chromium 异步弹键盘把选择框顶飞
-            suppressNativeIme(2200);
+            suppressNativeIme(3000);
           } else {
             // 键盘原本开着：绝不在 pointerdown 立刻收键盘（否则按钮会下移导致点不到），等 click 落地后再收起并静默
             pendingHideAfterAction = true;
@@ -4429,20 +5016,124 @@ function patchDownloads() {
     ['pointerdown', 'touchstart', 'mousedown', 'keydown', 'input'].forEach(function (t) {
       try { document.addEventListener(t, markGesture, true); } catch (e) { }
     });
+    function onSendRelease(ev) {
+      try {
+        var tap = pendingSendTap;
+        if (!tap) return;
+        pendingSendTap = null;
+        if ((Date.now() - tap.at) > 900) return;
+        var pt = (ev.changedTouches && ev.changedTouches[0]) ? ev.changedTouches[0] : ev;
+        if (pt) {
+          var dx = (pt.clientX || 0) - tap.x;
+          var dy = (pt.clientY || 0) - tap.y;
+          if (Math.abs(dx) > 16 || Math.abs(dy) > 16) return;
+        }
+        var btn = tap.btn;
+        var downAt = tap.at;
+        setTimeout(function () {
+          try {
+            if (lastSendClickAt >= downAt) return; // 原生 click 已触发，绝不重复发送
+            if (!btn || !btn.isConnected || btn.disabled) return;
+            lastSendClickAt = Date.now();
+            btn.click();
+          } catch (e2) { }
+        }, 55);
+      } catch (e) { }
+    }
+    ['pointerup', 'touchend'].forEach(function (t) {
+      try { document.addEventListener(t, onSendRelease, true); } catch (e) { }
+    });
     try {
       document.addEventListener('click', function (ev) {
+        var t = ev && ev.target;
+        if (resolveSendButton(t)) {
+          lastSendClickAt = Date.now();
+          pendingSendTap = null;
+          return;
+        }
         if (!pendingHideAfterAction) return;
         pendingHideAfterAction = false;
-        var t = ev && ev.target;
         if (isComposerActionTarget(t) && !isSendButton(t)) {
-          toolbarSuppressUntil = Date.now() + 2200;
+          toolbarSuppressUntil = Date.now() + 3000;
           suppressComposerIme(null);
-          setTimeout(function () { suppressNativeIme(2200); }, 20);
+          setTimeout(function () { suppressNativeIme(3000); }, 20);
         }
       }, true);
     } catch (e) { }
+    /*
+     * ── 左半屏右滑呼出对话历史抽屉 + 抽屉内左滑关闭（2026-12-11 用户要求）──
+     * 1) 起点在屏幕左半边（18px ~ 55% 屏宽，主动避开系统最边缘 0~18px 侧滑返回手势区）；
+     * 2) 自动避开代码块/表格等横向可滚动区域、输入框与正在划选的文字，避免误触；
+     * 3) 向右滑 >= 52px 且横向位移 > 纵向 1.85 倍时直接拉出对话历史抽屉（等同点左上角鲸鱼按钮）；
+     * 4) 抽屉展开时向左滑 >= 56px 顺手收起抽屉。
+     */
+    if (!W.__dshSwipeDrawerBound) {
+      W.__dshSwipeDrawerBound = true;
+      var sw = null;
+      var inHorizScroll = function (node) {
+        var cur = node && (node.nodeType === 1 ? node : node.parentElement);
+        for (var d = 0; d < 8 && cur && cur !== document.body; d++) {
+          if (cur.tagName === 'PRE' || cur.tagName === 'TABLE'
+              || (cur.matches && cur.matches('[class*="_navList"],[role="tablist"],[contenteditable="true"],input,textarea'))) {
+            return true;
+          }
+          if (cur.scrollWidth > cur.clientWidth + 8) {
+            var ox = getComputedStyle(cur).overflowX;
+            if (ox === 'auto' || ox === 'scroll') return true;
+          }
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+      document.addEventListener('touchstart', function (ev) {
+        try {
+          if (root.getAttribute('data-dsh-mobile') !== '1') return;
+          if (!ev.touches || ev.touches.length !== 1) return;
+          var t0 = ev.touches[0];
+          var vwS = W.innerWidth || document.documentElement.clientWidth || 360;
+          var drawerOpenNow = !!(document.body && document.body.getAttribute('data-dsh-drawer-open') === '1');
+          var dialogOpenNow = !!(document.body && document.body.getAttribute('data-dsh-dialog-open') === '1');
+          if (dialogOpenNow) return;
+          if (!drawerOpenNow) {
+            // 左半屏起滑呼出抽屉（避开最左 0~18px 系统返回边缘）
+            if (t0.clientX < 18 || t0.clientX > Math.max(180, vwS * 0.55)) return;
+            if (inHorizScroll(ev.target)) return;
+            var selStr = W.getSelection ? String(W.getSelection()) : '';
+            if (selStr && selStr.length > 0) return;
+            sw = { mode: 'open', x: t0.clientX, y: t0.clientY, at: Date.now() };
+          } else {
+            sw = { mode: 'close', x: t0.clientX, y: t0.clientY, at: Date.now() };
+          }
+        } catch (e) { }
+      }, { passive: true, capture: true });
+      document.addEventListener('touchend', function (ev) {
+        try {
+          if (!sw) return;
+          var s = sw;
+          sw = null;
+          if ((Date.now() - s.at) > 550) return;
+          var t1 = ev.changedTouches && ev.changedTouches[0];
+          if (!t1) return;
+          var dx = t1.clientX - s.x;
+          var dy = Math.abs(t1.clientY - s.y);
+          if (s.mode === 'open') {
+            var selEnd = W.getSelection ? String(W.getSelection()) : '';
+            if (selEnd && selEnd.length > 0) return;
+            if (dx >= 52 && dx > dy * 1.85) {
+              var rb = document.getElementById('dsh-rail-btn');
+              if (rb) rb.click();
+            }
+          } else if (s.mode === 'close') {
+            if (dx <= -56 && Math.abs(dx) > dy * 1.85) {
+              if (W.__dshHandleBack) W.__dshHandleBack();
+            }
+          }
+        } catch (e) { }
+      }, { passive: true, capture: true });
+    }
     try {
       document.addEventListener('focusout', function (ev) {
+        composing = false;
         var el = ev && ev.target;
         if (el && el.isContentEditable) {
           setTimeout(function () {
@@ -4481,10 +5172,13 @@ function patchDownloads() {
         var el = ev.target;
         if (!el || !el.isContentEditable) return;
         var now = Date.now();
-        if (now < toolbarSuppressUntil && !composing && !inFloating(el)) {
+        if (now < toolbarSuppressUntil && !inFloating(el)) {
           // 由 `+` / 工具栏按钮引发的聚焦：保持焦点不关菜单，但锁定 inputmode="none" 并压住原生软键盘
           suppressComposerIme(el);
-          suppressNativeIme(1600);
+          suppressNativeIme(2200);
+          setTimeout(function () {
+            if (Date.now() < toolbarSuppressUntil) suppressComposerIme(el);
+          }, 40);
           return;
         }
         if (keyboardVisible()) return;                 // ① 键盘已经弹着，拦它只会丢字

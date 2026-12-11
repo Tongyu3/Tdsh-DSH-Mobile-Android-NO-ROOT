@@ -83,9 +83,32 @@ public final class ShizukuBridge {
         }
     }
 
+    /** 拉起 Shizuku 主界面（手机重启后引导用户一键重新启动 Shizuku 服务）。 */
+    public static boolean openShizukuApp(Context c) {
+        if (c == null) return false;
+        try {
+            android.content.Intent it = c.getPackageManager().getLaunchIntentForPackage(SHIZUKU_PKG);
+            if (it == null) return false;
+            it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            c.startActivity(it);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "打开 Shizuku 失败: " + t);
+            return false;
+        }
+    }
+
+    /** 供报错/工具返回的人话引导：明确区分未安装、重启后未启动、未授权。 */
+    public static String needStartHint(Context c) {
+        if (!isInstalled(c)) return "未安装 Shizuku（请先安装并启动 Shizuku）";
+        if (!isRunning()) return "Shizuku 未在运行（手机重启后需打开 Shizuku App 重新通过无线调试或 Root 启动）";
+        if (!hasPermission()) return "Shizuku 在运行，但尚未授权给本应用（请在「手机权限」中点授权）";
+        return "Shizuku 就绪";
+    }
+
     public static String statusText(Context c) {
         if (!isInstalled(c)) return "未安装 Shizuku";
-        if (!isRunning()) return "Shizuku 已安装，但没在运行";
+        if (!isRunning()) return "Shizuku 已安装，但没在运行（手机重启后需打开 Shizuku 启动）";
         if (!hasPermission()) return "Shizuku 在运行，本应用还没被授权";
         int u = uid();
         return "Shizuku 就绪（身份 " + (u == 0 ? "root" : u == 2000 ? "shell" : "uid=" + u) + "）";
@@ -152,8 +175,12 @@ public final class ShizukuBridge {
     }
 
     private static String execShell(Context c, String command, boolean daemon) throws Exception {
-        if (!isRunning()) throw new IllegalStateException("Shizuku 没有在运行");
-        if (!hasPermission()) throw new IllegalStateException("本应用还没有拿到 Shizuku 权限");
+        if (!isRunning()) {
+            throw new IllegalStateException(needStartHint(c));
+        }
+        if (!hasPermission()) {
+            throw new IllegalStateException(needStartHint(c));
+        }
 
         final CountDownLatch latch = new CountDownLatch(1);
         final IShellService[] box = new IShellService[1];
