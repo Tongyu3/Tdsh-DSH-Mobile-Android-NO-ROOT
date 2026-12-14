@@ -294,7 +294,7 @@ public final class KernelUpgrade {
      * {@link Tags#newest} 也不再返回 alpha；用户要试 alpha 请自己在「内核升级」里指定。
      * 已经被升到 alpha 的机器由 {@code MainActivity} 的页面失败自愈按基线重装回来。
      */
-    public static final String BUNDLED_VERSION = "0.2.2-rc.5";
+    public static final String BUNDLED_VERSION = "0.3.0-rc.1";
 
     /** 容器里的 dsh 启动器（npm 的 bin 软链；离线包只带 node_modules，不会自动生成）。 */
     public static File dshBinFile(Context c) {
@@ -721,6 +721,10 @@ public final class KernelUpgrade {
                 + "，用时 " + ((System.currentTimeMillis() - t0) / 1000) + "s";
         say(cb, msg);
         if (files < 1000) return "解压出来的文件太少（" + files + " 个），包可能不完整";
+        ensureDshLauncher(c);
+        repairExecBits(c);
+        int patched = applyKnownKernelHotfixes(c);
+        if (patched > 0) say(cb, "已自动应用内核热修补（dsh-system-prompt order 兼容补丁）");
         // 旧树确认新树能跑之后再清：这里先留着，由调用方在自检通过后删
         return null;
     }
@@ -778,6 +782,9 @@ public final class KernelUpgrade {
                     nodeDir + "/bin/npm",
                     nodeDir + "/bin/npx",
                     nodeDir + "/lib/node_modules/@deepseek-ai/dsh/lib/bin.js",
+                    nodeDir + "/lib/node_modules/@vscode/ripgrep-linux-arm64/bin/rg",
+                    nodeDir + "/lib/node_modules/node-pty/prebuilds/linux-arm64/spawn-helper",
+                    nodeDir + "/lib/node_modules/@deepseek-ai/dsh/node_modules/node-pty/prebuilds/linux-arm64/spawn-helper",
             };
             for (String p : bins) {
                 File f = new File(p);
@@ -787,11 +794,230 @@ public final class KernelUpgrade {
                 } catch (Throwable ignore) {
                 }
             }
+            if (Env.IS_SU) {
+                File base = Env.base(c);
+                File rf = SuRuntime.rootfs(base);
+                File[] suBins = {
+                        SuRuntime.ldSo(base),
+                        SuRuntime.bashReal(base),
+                        new File(rf, "bin/sh"),
+                        new File(rf, "bin/env"),
+                        new File(rf, "bin/bash"),
+                        new File(rf, "bin/node"),
+                        new File(rf, "bin/dsh"),
+                        new File(rf, "bin/npm"),
+                        new File(rf, "bin/npx"),
+                        new File(rf, "bin/pnpm"),
+                        new File(rf, "bin/pnpx"),
+                        new File(rf, "bin/phone"),
+                };
+                for (File f : suBins) {
+                    try {
+                        if (!f.exists() || f.canExecute()) continue;
+                        if (f.setExecutable(true, false)) fixed++;
+                    } catch (Throwable ignore) {
+                    }
+                }
+            }
             if (fixed > 0) Log.i(TAG, "repairExecBits: 修复 " + fixed + " 个入口的可执行位");
         } catch (Throwable t) {
             Log.w(TAG, "repairExecBits 失败", t);
         }
         return fixed;
+    }
+
+    /**
+     * 判断 {@code dsh --version} 的输出是否为合法的内核版本号（不再硬编码 {@code 0.2.}）。
+     * 兼容 {@code 0.2.2-rc.5}、{@code 0.3.0-rc.1}、{@code 1.0.0} 等任意语义化版本，同时过滤报错输出。
+     */
+    public static boolean isValidVersionOutput(String out) {
+        return extractVersionFromOutput(out) != null;
+    }
+
+    /** 从 {@code dsh --version} 输出中提取合法语义化版本号；失败或包含致命错误时返回 null。 */
+    public static String extractVersionFromOutput(String out) {
+        if (out == null) return null;
+        if (out.contains("ERR_INVALID_PACKAGE_CONFIG")
+                || out.contains("ERR_MODULE_NOT_FOUND")
+                || out.contains("Cannot find module")
+                || out.contains("Cannot find package")
+                || out.contains("Permission denied")
+                || out.contains("Segmentation fault")
+                || out.contains("Bus error")) {
+            return null;
+        }
+        for (String raw : out.split("\n")) {
+            String s = raw.trim();
+            if (s.isEmpty() || s.startsWith("PROBE_EXIT=")) continue;
+            if (s.startsWith("v") && s.length() > 1 && Character.isDigit(s.charAt(1))) {
+                s = s.substring(1);
+            }
+            if (s.matches("\\d+\\.\\d+\\.\\d+(?:[-+][A-Za-z0-9._-]+)?")) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 定位已安装内核里的 {@code @deepseek-ai/dsh-system-prompt/lib/index.js}（顶层及嵌套路径）。
+     */
+    private static java.util.List<File> systemPromptEntryFiles(Context c) {
+        java.util.List<File> list = new java.util.ArrayList<>(2);
+        try {
+            File rootNm = new File(Env.base(c), "rootfs/opt/" + Env.NODE_DIR + "/lib/node_modules");
+            File a = new File(rootNm, "@deepseek-ai/dsh-system-prompt/lib/index.js");
+            if (a.isFile()) list.add(a);
+            File b = new File(rootNm, "@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js");
+            if (b.isFile() && !b.equals(a)) list.add(b);
+        } catch (Throwable ignore) { }
+        return list;
+    }
+
+    /**
+     * 针对 DSH 0.3.0-rc.1 {@code @deepseek-ai/dsh-system-prompt/lib/index.js} 的纯文本热修补：
+     * <ul>
+     *   <li>{@code appendRetirement()} 遗漏必填 {@code order} 字段，导致退役 section 时
+     *       {@code system/message} 写入 {@code order: undefined} 并触发
+     *       {@code carries non-JSON-serializable data (UNKNOWN)} 永久打坏会话；</li>
+     *   <li>{@code appendSection()} 对 {@code section.order} 补齐数字兜底，防未知扩展传入非数字。</li>
+     * </ul>
+     *
+     * @return 修补后的完整文本；若已修补或无需修补返回 {@code null}（严格幂等）。
+     */
+    static String patchSystemPromptOrderBug(String src) {
+        if (src == null || src.isEmpty()) return null;
+        String out = src;
+        boolean changed = false;
+
+        // 1. appendRetirement: 若函数体内 push 对象缺少 order 字段，则在 name: section.name, 后补上 order 兜底
+        int retIdx = out.indexOf("function appendRetirement(");
+        if (retIdx >= 0) {
+            int retOpen = out.indexOf('{', retIdx);
+            int retClose = findMatchingBrace(out, retOpen);
+            if (retOpen > 0 && retClose > retOpen) {
+                String body = out.substring(retOpen, retClose + 1);
+                if (!body.contains("order:")) {
+                    int nameIdx = body.indexOf("name: section.name,");
+                    if (nameIdx >= 0) {
+                        int lineStart = body.lastIndexOf('\n', nameIdx);
+                        String indent = "";
+                        if (lineStart >= 0) {
+                            String prefix = body.substring(lineStart + 1, nameIdx);
+                            if (prefix.trim().isEmpty()) indent = prefix;
+                        }
+                        String nl = body.contains("\r\n") ? "\r\n" : "\n";
+                        int insertPos = nameIdx + "name: section.name,".length();
+                        String patchedBody = body.substring(0, insertPos)
+                                + nl + indent + "order: typeof section.order === \"number\" ? section.order : 0,"
+                                + body.substring(insertPos);
+                        out = out.substring(0, retOpen) + patchedBody + out.substring(retClose + 1);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 2. appendSection: 防止 section.order 为 undefined/非数字
+        int secIdx = out.indexOf("function appendSection(");
+        if (secIdx >= 0) {
+            int secOpen = out.indexOf('{', secIdx);
+            int secClose = findMatchingBrace(out, secOpen);
+            if (secOpen > 0 && secClose > secOpen) {
+                String body = out.substring(secOpen, secClose + 1);
+                String target = "order: section.order,";
+                if (body.contains(target)) {
+                    String patchedBody = body.replace(
+                            target,
+                            "order: typeof section.order === \"number\" ? section.order : 0,");
+                    if (!patchedBody.equals(body)) {
+                        out = out.substring(0, secOpen) + patchedBody + out.substring(secClose + 1);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        return changed ? out : null;
+    }
+
+    private static int findMatchingBrace(String s, int openIdx) {
+        if (s == null || openIdx < 0 || openIdx >= s.length() || s.charAt(openIdx) != '{') return -1;
+        int depth = 0;
+        boolean inSingle = false, inDouble = false, inTemplate = false, esc = false;
+        for (int i = openIdx; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (esc) { esc = false; continue; }
+            if (inSingle) {
+                if (ch == '\\') esc = true;
+                else if (ch == '\'') inSingle = false;
+                continue;
+            }
+            if (inDouble) {
+                if (ch == '\\') esc = true;
+                else if (ch == '"') inDouble = false;
+                continue;
+            }
+            if (inTemplate) {
+                if (ch == '\\') esc = true;
+                else if (ch == '`') inTemplate = false;
+                continue;
+            }
+            if (ch == '\'') inSingle = true;
+            else if (ch == '"') inDouble = true;
+            else if (ch == '`') inTemplate = true;
+            else if (ch == '{') depth++;
+            else if (ch == '}') {
+                depth--;
+                if (depth == 0) return i;
+            }
+        }
+        return -1;
+    }
+
+    /** 只读检查：当前已装内核是否仍存在已知未修补的内核缺陷（供 Hooks 体检用）。 */
+    public static boolean hasPendingKernelHotfixes(Context c) {
+        for (File f : systemPromptEntryFiles(c)) {
+            try {
+                if (patchSystemPromptOrderBug(readFile(f)) != null) return true;
+            } catch (Throwable ignore) { }
+        }
+        return false;
+    }
+
+    /**
+     * 纯 Java 幂等应用所有已知内核热修补（~1 ms，不跑 proot、不联网、不动用户数据）。
+     *
+     * @return 实际修补的文件数（0 表示已全部修补或当前版本无此缺陷）
+     */
+    public static int applyKnownKernelHotfixes(Context c) {
+        int patched = 0;
+        for (File f : systemPromptEntryFiles(c)) {
+            try {
+                String src = readFile(f);
+                String next = patchSystemPromptOrderBug(src);
+                if (next == null) continue;
+                File tmp = new File(f.getAbsolutePath() + ".hotfix.tmp");
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp, false)) {
+                    fos.write(next.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    fos.flush();
+                }
+                if (!tmp.renameTo(f)) {
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, false)) {
+                        fos.write(next.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        fos.flush();
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+                try { android.system.Os.chmod(f.getAbsolutePath(), 0644); } catch (Throwable ignore) { }
+                patched++;
+                Log.i(TAG, "applyKnownKernelHotfixes: 已修补 " + f.getAbsolutePath());
+            } catch (Throwable t) {
+                Log.w(TAG, "applyKnownKernelHotfixes 失败: " + f, t);
+            }
+        }
+        return patched;
     }
 
     /**
@@ -822,27 +1048,32 @@ public final class KernelUpgrade {
                 if (!a.isFile() && !b.isFile()) missing.add(name + "@" + deps.optString(name));
             }
             /*
-             * 必检平台原生扩展（2026-11-27 线上报错）：
-             * @deepseek-ai/node-addon-system 的 lib/flock.js 运行时会 require
-             * '@deepseek-ai/node-addon-system-linux-arm64/package.json'，它在
-             * optionalDependencies 里而不在主包 dependencies 里，dsh --version 也测不到，
-             * 缺失时一发消息就报 resume failed (gateway/internal)。
+             * 必检平台原生扩展（2026-11-27 线上报错 & 0.3.0-rc.1 新增）：
+             * @deepseek-ai/node-addon-system（flock）与 node-addon-require-builtin（cordis loader）
+             * 运行时都依赖 linux-arm64 平台扩展包；它们在 optionalDependencies 里而不在主包
+             * dependencies 里，dsh --version 也测不到，缺失时会在会话恢复或插件加载阶段报错。
              */
-            File addonPkg = new File(rootNm, "@deepseek-ai/node-addon-system/package.json");
-            if (!addonPkg.isFile()) addonPkg = new File(nested, "@deepseek-ai/node-addon-system/package.json");
-            if (addonPkg.isFile()) {
-                org.json.JSONObject ao = new org.json.JSONObject(readFile(addonPkg));
-                org.json.JSONObject opt = ao.optJSONObject("optionalDependencies");
-                if (opt != null) {
-                    java.util.Iterator<String> oit = opt.keys();
-                    while (oit.hasNext()) {
-                        String oname = oit.next();
-                        if (!oname.contains("linux-arm64")) continue;
-                        File oa = new File(rootNm, oname + "/package.json");
-                        File ob = new File(nested, oname + "/package.json");
-                        File oc = new File(addonPkg.getParentFile(), "node_modules/" + oname + "/package.json");
-                        if (!oa.isFile() && !ob.isFile() && !oc.isFile()) {
-                            missing.add(oname + "@" + opt.optString(oname));
+            String[] nativeOwners = {
+                    "@deepseek-ai/node-addon-system",
+                    "node-addon-require-builtin"
+            };
+            for (String owner : nativeOwners) {
+                File addonPkg = new File(rootNm, owner + "/package.json");
+                if (!addonPkg.isFile()) addonPkg = new File(nested, owner + "/package.json");
+                if (addonPkg.isFile()) {
+                    org.json.JSONObject ao = new org.json.JSONObject(readFile(addonPkg));
+                    org.json.JSONObject opt = ao.optJSONObject("optionalDependencies");
+                    if (opt != null) {
+                        java.util.Iterator<String> oit = opt.keys();
+                        while (oit.hasNext()) {
+                            String oname = oit.next();
+                            if (!oname.contains("linux-arm64") || oname.contains("musl")) continue;
+                            File oa = new File(rootNm, oname + "/package.json");
+                            File ob = new File(nested, oname + "/package.json");
+                            File oc = new File(addonPkg.getParentFile(), "node_modules/" + oname + "/package.json");
+                            if (!oa.isFile() && !ob.isFile() && !oc.isFile()) {
+                                missing.add(oname + "@" + opt.optString(oname));
+                            }
                         }
                     }
                 }
@@ -900,9 +1131,11 @@ public final class KernelUpgrade {
     }
 
     public static String probeKernel(Context c, Progress cb) {
-        // 探之前先把可执行位补回来（见 repairExecBits 的说明）
+        // 探之前先把可执行位与已知内核热修补补回来
         int fixed = repairExecBits(c);
         if (fixed > 0) say(cb, "可执行位丢失 → 已修复 " + fixed + " 个（dsh/node/npm）");
+        int hotfixed = applyKnownKernelHotfixes(c);
+        if (hotfixed > 0) say(cb, "已自动应用内核热修补（dsh-system-prompt order 兼容补丁）");
         String dshCmd;
         if (Env.IS_SU) {
             File base = Env.base(c);
@@ -1035,6 +1268,7 @@ public final class KernelUpgrade {
             return "内核正在安装中（别打断它）";
         }
         repairExecBits(c);
+        applyKnownKernelHotfixes(c);
         String p = probeKernel(c, null);
         if (p == null) { say.accept("内核自检通过（" + installedVersion(c) + "）"); return null; }
         say.accept("内核跑不通：" + p);
@@ -1287,6 +1521,7 @@ public final class KernelUpgrade {
                     "内核装不全（缺 " + miss.size() + " 个："
                             + miss.subList(0, Math.min(5, miss.size())) + "）", cb);
         }
+        applyKnownKernelHotfixes(c);
         String probe = probeKernel(c, cb);
         if (probe != null) {
             return rollback(c, backupDirJava, hasBackup, "装完自检不过：" + probe, cb);

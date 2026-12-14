@@ -117,7 +117,7 @@ public final class NetworkEpochMonitor {
                     boolean changed = (sActiveNet == null || !sActiveNet.equals(network));
                     sActiveNet = network;
                     sWasBlocked = false;
-                    syncDnsForNetwork(cm, network, base);
+                    syncDnsForNetwork(app, cm, network, base);
                     if (changed) {
                         advanceEpoch(base, "network-available");
                     }
@@ -131,7 +131,7 @@ public final class NetworkEpochMonitor {
                     if (!sameNet) {
                         sActiveNet = network;
                         sWasValidated = validated;
-                        syncDnsForNetwork(cm, network, base);
+                        syncDnsForNetwork(app, cm, network, base);
                         advanceEpoch(base, "network-caps-switch");
                         return;
                     }
@@ -146,7 +146,7 @@ public final class NetworkEpochMonitor {
                 @Override
                 public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
                     if (lp != null) {
-                        writeResolvConf(base, extractDnsIps(lp));
+                        writeResolvConf(app, base, extractDnsIps(lp));
                     }
                 }
 
@@ -182,20 +182,20 @@ public final class NetworkEpochMonitor {
             if (cm != null) {
                 Network net = cm.getActiveNetwork();
                 if (net != null) {
-                    syncDnsForNetwork(cm, net, base);
+                    syncDnsForNetwork(ctx, cm, net, base);
                     return;
                 }
             }
         } catch (Throwable ignore) { }
-        writeResolvConf(base, new ArrayList<>());
+        writeResolvConf(ctx, base, new ArrayList<>());
     }
 
-    private static void syncDnsForNetwork(ConnectivityManager cm, Network network, File base) {
+    private static void syncDnsForNetwork(Context ctx, ConnectivityManager cm, Network network, File base) {
         try {
             LinkProperties lp = cm.getLinkProperties(network);
-            writeResolvConf(base, lp != null ? extractDnsIps(lp) : new ArrayList<>());
+            writeResolvConf(ctx, base, lp != null ? extractDnsIps(lp) : new ArrayList<>());
         } catch (Throwable ignore) {
-            writeResolvConf(base, new ArrayList<>());
+            writeResolvConf(ctx, base, new ArrayList<>());
         }
     }
 
@@ -204,15 +204,17 @@ public final class NetworkEpochMonitor {
         try {
             List<InetAddress> servers = lp.getDnsServers();
             if (servers != null) {
-                // IPv4 优先，避免残缺 IPv6 DNS 拖慢首包
+                // IPv4 优先，剔除链路本地 / 回环 / 未指定地址（无 scope id 的 fe80:: 会让 glibc/c-ares 空等超时）
                 for (InetAddress a : servers) {
                     if (a instanceof Inet4Address) {
+                        if (a.isLoopbackAddress() || a.isAnyLocalAddress() || a.isLinkLocalAddress()) continue;
                         String host = a.getHostAddress();
                         if (host != null && !host.isEmpty()) ips.add(host);
                     }
                 }
                 for (InetAddress a : servers) {
                     if (a instanceof Inet6Address) {
+                        if (a.isLoopbackAddress() || a.isAnyLocalAddress() || a.isLinkLocalAddress()) continue;
                         String host = a.getHostAddress();
                         if (host != null && !host.isEmpty()) {
                             int pct = host.indexOf('%');
@@ -225,7 +227,7 @@ public final class NetworkEpochMonitor {
         return new ArrayList<>(ips);
     }
 
-    private static void writeResolvConf(File base, List<String> systemDns) {
+    private static void writeResolvConf(Context ctx, File base, List<String> systemDns) {
         try {
             File f = resolvFile(base);
             File parent = f.getParentFile();
@@ -233,15 +235,28 @@ public final class NetworkEpochMonitor {
                 //noinspection ResultOfMethodCallIgnored
                 parent.mkdirs();
             }
-            Set<String> merged = new LinkedHashSet<>(systemDns);
-            merged.add("223.5.5.5");
-            merged.add("119.29.29.29");
-            merged.add("1.1.1.1");
+            // glibc resolv.conf 最多只读前 3 条 nameserver（MAXNS=3）：
+            // 系统 DNS 最多占前 2 槽，确保第 3 槽必定是可靠的公共 DNS 兜底，避免运营商/VPN 异常 DNS 饿死所有解析。
+            Set<String> merged = new LinkedHashSet<>();
+            int sysCount = 0;
+            for (String ip : systemDns) {
+                if (merged.add(ip) && ++sysCount >= 2) break;
+            }
+            boolean cn = (ctx == null) || Region.isCn(ctx);
+            if (cn) {
+                merged.add("223.5.5.5");
+                merged.add("119.29.29.29");
+                merged.add("1.1.1.1");
+            } else {
+                merged.add("8.8.8.8");
+                merged.add("1.1.1.1");
+                merged.add("223.5.5.5");
+            }
             StringBuilder sb = new StringBuilder();
             int count = 0;
             for (String ip : merged) {
                 sb.append("nameserver ").append(ip).append('\n');
-                if (++count >= 5) break;
+                if (++count >= 4) break;
             }
             atomicWrite(f, sb.toString());
         } catch (Throwable t) {

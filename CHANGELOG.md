@@ -6,6 +6,34 @@
 
 ---
 
+## v0.4.10.5-r2（第 116 版）
+
+### 内核热修补、自动修复重构与容器终端修复
+- **修复：DSH `0.3.0-rc.1` 内核 `dsh-system-prompt` 退役段落缺少 `order` 导致会话永久损坏** —— 新增纯 Java 幂等内核热修补（`KernelUpgrade.applyKnownKernelHotfixes`），在安装、每次启动、快照恢复与钩子巡检时自动为 `appendRetirement()` 与 `appendSection()` 补齐数字 `order` 兜底，彻底消除 `system/message carries non-JSON-serializable data (UNKNOWN)` 致命报错。
+- **重做：容器自动修复与钩子体检系统全面重构** —— 移除写死的 `0.2.` 版本判断，改为语义化版本与完整子包校验；修复前自动刷新 proot、清理陈旧锁、补可执行位（含 `node-pty` `spawn-helper`）、同步系统 DNS 与 `su-preload.cjs` 并应用内核热修补；深度修复优先走纯 Java 零 SIGBUS 重装通道，修复后自动唤醒服务并等待就绪；钩子体检新增内核热修补与网络预加载自检。
+- **修复：设置内「容器终端」连不上、常用命令报错与无法中止** —— `Env.execInContainer` 执行前自动准备 proot 与实时 DNS/预加载，补齐 `UV_USE_IO_URING=0` 与 `NODE_OPTIONS`，工作目录默认 `/root` 不再因未授权 `/sdcard/dsh` 失败；终端显示真实退出码并新增「中止」按钮，「网络自检」改用 Node `fetch` 替代缺失的 `curl`。
+
+### 状态栏安全区与 120 帧精密科技开屏
+- **修复：启动界面与设置/容器终端顶部超出手机状态栏** —— 启动页外套可滚动容器并自动避让状态栏与挖孔（同时保持 WebView 默认真全屏壁纸零黑条）；所有原生设置页与容器终端在 Android 11–17 统一启用精确 `WindowInsets` 避让，彻底消除顶部文字被状态栏裁切的问题。
+- **优化：正式版开屏动画恢复最高 120 帧并升级精密科技视觉** —— 解除普通模式 30fps 节流，改为纳秒高精度时间轴驱动原生最高 120Hz VSync（省电模式自动回落 30fps）且全链路零每帧内存分配；保留经典几何科技基因并升级微点阵坐标系、扫描光带、双层反向轨道校准环、景深分层 4D 超立方体与径向光晕、游标扫描刻度尺与脉冲进度端点。
+
+---
+
+## v0.4.10.5-r1（第 115 版）
+
+- **修复：新版本网络异常与 DNS 兼容链路修复** —— 修复 `DshService` 注入 V8 堆上限时覆盖 `NODE_OPTIONS` 导致丢失 `--dns-result-order=ipv4first` 的回归，改由 `Env.mergeNodeOptions` 安全合并；正式版同步启用 `su-preload.cjs` 双栈 DNS 兜底（宿主 `/net/resolve`）与切网僵尸连接回收，过滤无效 `fe80::` 链路本地地址并将 `/net/resolve` 迁入控制桥无阻塞快路径。
+- **修复：安卓 Web 通知桥（`window.Notification`）完全无效** —— 无条件接管 WebView 空壳 `window.Notification` 并补齐 `EventTarget`、`close()` 与异步 `requestPermission()`；清单补齐 `POST_NOTIFICATIONS` 并改用 `NotificationManager.areNotificationsEnabled()` 判断权限，升级至 `IMPORTANCE_HIGH` 通道并在 `onPageFinished` 兜底重注垫片，控制桥新增 `/notify` 快路径。
+
+---
+
+## v0.4.10.5（第 114 版）
+
+- **更新：全面适配全新 DSH `0.3.0-rc.1` 内核（纯 Java 零 SIGBUS 660 包锁表）** —— 随包内核清单升级至 `kernel-030-manifest.json`，自检新增 `node-addon-require-builtin-linux-arm64-gnu` 与 `rg` 可执行位修复，为超大可选组件增加低存储自动跳过与容错机制。
+- **新增：为 DSH `0.3.0` 重大新能力补齐安卓原生接口** —— 开放 WebView 免手势媒体播放 + `AudioContext` 自动唤醒（官方朗读与语音输入）、开启 HttpOnly Cookie 支持新认证、新增 `window.Notification` 通知桥、`navigator.share` 分享桥、`navigator.clipboard.writeText` 原生剪贴板兜底及 `Popover` 垫片。
+- **修复：消除 `0.3.0` 新外壳交互冲突** —— 适配 `AppFrame` 展开抽屉时的 `inert` 与多语言侧栏按钮，统一 `[data-global-panel]` 顶距与返回胶囊，悬浮会话面板窄屏防溢出，随包插件升至 `dsh-mobile-ui@1.0.12`。
+
+---
+
 ## v0.4.10.4-r2（第 113 版）
 
 ### 容器与底层稳定性修复

@@ -160,6 +160,9 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA_PERM = 1005;
     /** Tdsh—su 专属：dsh-anywhere 远程遥控原生扫码请求码。 */
     private static final int REQ_QR_SCAN = 1006;
+    private static final int REQ_NOTIF = 1007;
+    /** 正在等待用户完成系统通知授权（用于返回前台或权限回调后唤醒 Web Notification.requestPermission Promise）。 */
+    private volatile boolean pendingNotifPerm = false;
 
     /** 相机要写入的照片文件与其 FileProvider URI（onActivityResult 里回收）。 */
     private File pendingCameraFile;
@@ -620,8 +623,26 @@ public class MainActivity extends Activity {
      */
     private void applyContentPadding() {
         if (contentRoot == null) return;
-        int topPad = isTopSafeAreaMode(this) ? insTop : 0;
+        int safeTop = insTop;
+        if (safeTop <= 0) {
+            try {
+                android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                if (dm != null && dm.heightPixels >= dm.widthPixels) {
+                    int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+                    if (id > 0) safeTop = getResources().getDimensionPixelSize(id);
+                }
+            } catch (Throwable ignore) { }
+        }
+        int topPad = isTopSafeAreaMode(this) ? safeTop : 0;
         contentRoot.setPadding(0, topPad, 0, insBottom);
+        // 默认真全屏壁纸模式下 contentRoot.paddingTop=0，但启动页与顶部状态栏卡片仍需严格避让状态栏与挖孔
+        int extraTop = (topPad == 0) ? safeTop : 0;
+        if (topBar != null) {
+            topBar.setPadding(0, extraTop, 0, 0);
+        }
+        if (initPanel != null) {
+            initPanel.setPadding(0, extraTop, 0, 0);
+        }
     }
 
     /** 根据页面底色明暗切换状态栏文字/图标颜色（浅底深字 / 深底白字），兼容 MIUI / Android 11+。 */
@@ -1580,7 +1601,7 @@ public class MainActivity extends Activity {
                     .setTitle("清空容器重新初始化？")
                     .setMessage("会删除已下载的 Linux 容器与 Node（约 150MB），然后重新下载。\n\n"
                             + "⚠️ 历史对话（含已归档）就存在容器里。\n"
-                            + "清空之前会先自动备份一份到 /sdcard/.dsh-phone/backup/ ——\n"
+                            + "清空之前会先自动备份一份到 " + Env.SHARED_DIR + "/backup/ ——\n"
                             + "备份成功：那份副本还在，可以拷回来；\n"
                             + "备份失败：删掉就没法恢复了（日志里会写明）。\n\n"
                             + "API Key、白名单、/sdcard 上的文件不受影响。")
@@ -1811,6 +1832,10 @@ public class MainActivity extends Activity {
                  * 插件已经跑过（__dshMobileUiActive）就**不再注入** —— 否则监听器会注册两遍、
                  * 点击被处理两次。插件没装/没加载时才走这条兜底注入。
                  */
+                // 兜底重注一次幂等 webCompatShim：防止 0.3.0 认证 303 重定向（/?token=... -> ./）期间错过 onPageStarted 导致通知桥/剪贴板桥未挂载
+                if (isDshAppUrl(url) && webCompatShim != null && !webCompatShim.isEmpty()) {
+                    view.evaluateJavascript(webCompatShim, null);
+                }
                 String mp = mobilePatchCached;
                 if (mp == null) {
                     mp = readAssetText("dsh-mobile.js");
@@ -2151,6 +2176,15 @@ public class MainActivity extends Activity {
         ws.setDatabaseEnabled(true);
         ws.setUseWideViewPort(true);
         ws.setLoadWithOverviewMode(true);
+        // DSH 0.3.0 官方语音朗读（Web Audio PCM 流）与语音输入会在异步 RPC 后创建 AudioContext，
+        // 关闭手势限制避免音频上下文停在 suspended 状态无声。
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        // DSH 0.3.0 认证改由 dsh-host-authentication-token 签发 HttpOnly Cookie，显式开启 Cookie 接受。
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            cm.setAcceptThirdPartyCookies(webView, true);
+        } catch (Throwable ignore) { }
 
         /*
          * 老 WebView 的**语法**降级开关（见 JsCompat 的类注释）。
@@ -2255,6 +2289,10 @@ public class MainActivity extends Activity {
         applyContentPadding();
         syncLowPowerToWeb();
         syncSafeTopToWeb();
+        if (pendingNotifPerm) {
+            pendingNotifPerm = false;
+            dispatchNotifPermToWeb(isAppNotificationsEnabled() ? "granted" : "denied");
+        }
         if (splash == null || splash.getVisibility() != View.VISIBLE) {
             showStatusBarAfterSplash();
         }
@@ -3767,6 +3805,17 @@ public class MainActivity extends Activity {
                     camCb.onReceiveValue(null);
                 }
                 Toast.makeText(this, "没有相机权限，请在系统设置里授权后再拍照", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if (requestCode == REQ_NOTIF) {
+            boolean enabled = isAppNotificationsEnabled();
+            if (!enabled) {
+                // targetSdk 28 在部分 Android 13+ 系统上 requestPermissions 会静默返回拒绝，改跳系统通知设置页让用户一键打开
+                openAppNotificationSettings();
+            } else {
+                pendingNotifPerm = false;
+                dispatchNotifPermToWeb("granted");
             }
             return;
         }
@@ -7377,6 +7426,113 @@ public class MainActivity extends Activity {
         }
 
         /**
+         * DSH 0.3.0 Web Notification API 原生桥接：查询通知权限状态。
+         * 以系统真实的 {@code NotificationManager.areNotificationsEnabled()} 为准
+         * （修复 targetSdk 28 在 Android 13+ 上误判 POST_NOTIFICATIONS 为未授权的问题）。
+         * 返回 "granted" / "default"。
+         */
+        @android.webkit.JavascriptInterface
+        public String notificationPermission() {
+            return isAppNotificationsEnabled() ? "granted" : "default";
+        }
+
+        /**
+         * DSH 0.3.0 Web Notification API 原生桥接：在通知被关闭时请求授权或跳转系统通知设置页。
+         */
+        @android.webkit.JavascriptInterface
+        public String requestNotificationPermission() {
+            if (isAppNotificationsEnabled()) return "granted";
+            pendingNotifPerm = true;
+            runOnUiThread(() -> {
+                try {
+                    if (Build.VERSION.SDK_INT >= 33
+                            && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF);
+                    } else {
+                        openAppNotificationSettings();
+                    }
+                } catch (Throwable ignore) {
+                    openAppNotificationSettings();
+                }
+            });
+            return "default";
+        }
+
+        /**
+         * DSH 0.3.0 Web Notification API 原生桥接：发出真实可点击的安卓系统通知（点按拉回 Tdsh）。
+         */
+        @android.webkit.JavascriptInterface
+        public String showNotification(String title, String body, String tag) {
+            return PhoneBridge.postAppNotification(MainActivity.this, title, body, tag);
+        }
+
+        /**
+         * DSH 0.3.0 Web Notification API 原生桥接：取消已发出的安卓系统通知（供 Notification.prototype.close 调用）。
+         */
+        @android.webkit.JavascriptInterface
+        public String cancelNotification(String tagOrId) {
+            return PhoneBridge.cancelAppNotification(MainActivity.this, tagOrId);
+        }
+
+        /**
+         * DSH 0.3.0 Web Share API 原生桥接：调用系统分享面板（适用于远程登录链接、会话内容等）。
+         */
+        @android.webkit.JavascriptInterface
+        public String shareText(final String title, final String text, final String url) {
+            try {
+                final StringBuilder sb = new StringBuilder();
+                if (text != null && !text.trim().isEmpty()) sb.append(text.trim());
+                if (url != null && !url.trim().isEmpty()) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(url.trim());
+                }
+                if (sb.length() == 0 && title != null) sb.append(title.trim());
+                if (sb.length() == 0) return "ERROR EMPTY";
+                final String content = sb.toString();
+                runOnUiThread(() -> {
+                    try {
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType("text/plain");
+                        if (title != null && !title.trim().isEmpty()) {
+                            send.putExtra(Intent.EXTRA_SUBJECT, title.trim());
+                        }
+                        send.putExtra(Intent.EXTRA_TEXT, content);
+                        startActivity(Intent.createChooser(send, "分享内容"));
+                    } catch (Throwable t) {
+                        Log.w(TAG, "shareText 失败", t);
+                    }
+                });
+                return "OK";
+            } catch (Throwable t) {
+                Log.w(TAG, "shareText 失败", t);
+                return "ERROR " + t;
+            }
+        }
+
+        /**
+         * 返回本机壳与内核适配能力快照，供前端补丁与插件做特性探测。
+         */
+        @android.webkit.JavascriptInterface
+        public String getKernelCapabilities() {
+            try {
+                org.json.JSONObject o = new org.json.JSONObject();
+                o.put("bundledKernel", KernelUpgrade.BUNDLED_VERSION);
+                o.put("installedKernel", KernelUpgrade.installedVersion(MainActivity.this));
+                o.put("isSu", BuildConfig.IS_SU_EDITION);
+                o.put("notification", true);
+                o.put("share", true);
+                o.put("clipboard", true);
+                o.put("mic", true);
+                o.put("audioAutoplay", true);
+                o.put("tts", true);
+                return o.toString();
+            } catch (Throwable t) {
+                return "{}";
+            }
+        }
+
+        /**
          * 用系统浏览器打开一个外部地址。
          *
          * <p>为什么需要它：DSH 的**账号登录**要开一个网页完成授权
@@ -8563,6 +8719,45 @@ public class MainActivity extends Activity {
         else startService(it);
     }
 
+    private boolean isAppNotificationsEnabled() {
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager)
+                    getSystemService(NOTIFICATION_SERVICE);
+            return nm == null || nm.areNotificationsEnabled();
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private void openAppNotificationSettings() {
+        try {
+            Intent it;
+            if (Build.VERSION.SDK_INT >= 26) {
+                it = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                it.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+            } else {
+                it = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", getPackageName(), null));
+            }
+            startActivity(it);
+        } catch (Throwable t) {
+            Log.w(TAG, "打开系统通知设置失败", t);
+        }
+    }
+
+    private void dispatchNotifPermToWeb(final String status) {
+        final String safe = "granted".equals(status) ? "granted" : "denied";
+        runOnUiThread(() -> {
+            try {
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                            "if(typeof window.__tdshOnNotifPermission==='function')window.__tdshOnNotifPermission('" + safe + "');",
+                            null);
+                }
+            } catch (Throwable ignore) { }
+        });
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -8574,6 +8769,10 @@ public class MainActivity extends Activity {
         applyContentPadding();
         syncLowPowerToWeb();
         syncSafeTopToWeb();
+        if (pendingNotifPerm) {
+            pendingNotifPerm = false;
+            dispatchNotifPermToWeb(isAppNotificationsEnabled() ? "granted" : "denied");
+        }
         if (splash == null || splash.getVisibility() != View.VISIBLE) {
             showStatusBarAfterSplash();
         }

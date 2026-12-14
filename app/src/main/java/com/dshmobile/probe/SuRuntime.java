@@ -438,13 +438,25 @@ public final class SuRuntime {
         }
         File rf = rootfs(base);
         File rootHome = new File(rf, "root");
+        mkdirs(rootHome);
+        mkdirs(new File(rf, "tmp"));
         List<String> cmd = new ArrayList<>();
-        cmd.add(ldSo(base).getAbsolutePath());
-        cmd.add("--library-path");
-        cmd.add(libDir(base).getAbsolutePath());
-        cmd.add(bashReal(base).getAbsolutePath());
-        cmd.add("-c");
-        cmd.add(shellCmd);
+        File ld = ldSo(base);
+        File bash = bashReal(base);
+        if (ld.isFile() && bash.isFile()) {
+            chmodExec(ld);
+            chmodExec(bash);
+            cmd.add(ld.getAbsolutePath());
+            cmd.add("--library-path");
+            cmd.add(libDir(base).getAbsolutePath());
+            cmd.add(bash.getAbsolutePath());
+            cmd.add("-c");
+            cmd.add(shellCmd);
+        } else {
+            cmd.add("/system/bin/sh");
+            cmd.add("-c");
+            cmd.add(shellCmd);
+        }
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
@@ -572,14 +584,11 @@ public final class SuRuntime {
         env.put("NODE_COMPILE_CACHE", new File(rf, "root/.node-compile-cache").getAbsolutePath());
         env.put("NARB_DISABLE_NATIVE_CACHE", "1");
 
-        // 注入统一预加载脚本（裸 Android 兼容 + 双栈 DNS + 切网僵尸连接回收）
-        String reqFlag = "--require=" + preload;
-        String oldOpts = env.get("NODE_OPTIONS");
-        if (oldOpts == null || oldOpts.isEmpty()) {
-            env.put("NODE_OPTIONS", reqFlag);
-        } else if (!oldOpts.contains(preload)) {
-            env.put("NODE_OPTIONS", oldOpts + " " + reqFlag);
-        }
+        // 注入统一预加载脚本（裸 Android 兼容 + 双栈 DNS + 切网僵尸连接回收）与 IPv4 优先，
+        // 统一经 Env.mergeNodeOptions 合并，绝不丢失 --require。
+        env.put("NODE_OPTIONS", Env.mergeNodeOptions(
+                env.get("NODE_OPTIONS"),
+                "--dns-result-order=ipv4first --require=" + preload));
 
         // su-preload.cjs 所需元数据
         env.put("TDSH_SU_BARE", "1");

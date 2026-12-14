@@ -9,7 +9,9 @@ import android.graphics.Canvas;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Paint;
+import android.graphics.RadialGradient;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.os.SystemClock;
 import android.util.AttributeSet;
@@ -48,10 +50,10 @@ public class TdshSplashView extends View {
      * 白色模式下所有线条都是黑色（DSH 图标 logo 除外）"。
      * 所以只有两种"笔画色"：INK（所有线条/描边/刻度/进度格/文字）+ DIM（次要文字）。
      */
-    private static final int DARK_BG = 0xFF04070A, DARK_INK = 0xFFFFFFFF, DARK_DIM = 0xFF9AA3A8;
-    private static final int LIGHT_BG = 0xFFEDEEEA, LIGHT_INK = 0xFF000000, LIGHT_DIM = 0xFF5A625F;
+    private static final int DARK_BG = 0xFF04070A, DARK_INK = 0xFFFFFFFF, DARK_DIM = 0xFF9AA3A8, DARK_ACCENT = 0xFF38BDF8;
+    private static final int LIGHT_BG = 0xFFEDEEEA, LIGHT_INK = 0xFF000000, LIGHT_DIM = 0xFF5A625F, LIGHT_ACCENT = 0xFF0284C7;
 
-    private int cBG, cINK, cDIM;
+    private int cBG, cINK, cDIM, cACCENT;
     private volatile boolean lightMode = false;
     /** DSH 内定主题覆盖：null = 跟随系统。 */
     private volatile Boolean themeOverride = null;
@@ -112,10 +114,17 @@ public class TdshSplashView extends View {
     /** 收尾时"文字/读数"在整段收尾的前多少比例内淡出干净（之后才轮到几何往回缩）。 */
     private static final float CONTENT_FADE_OUT = 0.25f;
 
-    // ─────────────────── 画笔 ───────────────────
+    // ─────────────────── 画笔与预分配缓冲（120fps 零每帧 GC）───────────────────
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
+    private final RectF orbRect = new RectF();
+    private final float[] tessPx = new float[16];
+    private final float[] tessPy = new float[16];
+    private final float[] tessDep = new float[16];
+    private final float[] tessZ = new float[16];
+    private final float[] gridPts = buildGridPts();
 
     private final Typeface tfBold = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD);
     private final Typeface tfMono = Typeface.MONOSPACE;
@@ -125,6 +134,7 @@ public class TdshSplashView extends View {
 
     // ─────────────────── 运行状态 ───────────────────
     private long startAt;
+    private long startNs;
     /** 已终止（开屏被收掉）—— 之后不再绘制、也不再请求重绘。 */
     private volatile boolean stopped = false;
     /** 诊断日志限频。 */
@@ -137,7 +147,25 @@ public class TdshSplashView extends View {
 
     private volatile boolean collapsing = false;
     private long collapseStart = 0L;
+    private long collapseStartNs = 0L;
     private Runnable collapseCb;
+
+    private static float[] buildGridPts() {
+        final int cols = 12, rows = 26;
+        final float[] pts = new float[cols * rows * 2];
+        int k = 0;
+        final float x0 = BR_M + 14f, x1 = LW - BR_M - 14f;
+        final float y0 = BR_M + 26f, y1 = LH - BR_M - 26f;
+        for (int r = 0; r < rows; r++) {
+            float y = y0 + (y1 - y0) * r / (rows - 1);
+            for (int c = 0; c < cols; c++) {
+                float x = x0 + (x1 - x0) * c / (cols - 1);
+                pts[k++] = x;
+                pts[k++] = y;
+            }
+        }
+        return pts;
+    }
 
 
     public TdshSplashView(Context c) { super(c); init(); }
@@ -149,27 +177,24 @@ public class TdshSplashView extends View {
         setClickable(true);
         setFocusable(false);
         startAt = SystemClock.uptimeMillis();
+        startNs = System.nanoTime();
         /*
-         * 60fps 心跳驱动重绘。画成什么样完全由 elapsed time 算出来（不依赖
-         * ValueAnimator 的插值值），所以任何一帧都能独立求出，偶发掉帧只是少画几帧，
-         * 不会让动画变形或错位。
+         * 原生最高 120fps VSync 心跳驱动重绘（省电模式自动回落 ~30fps）。
+         * 每帧基于纳秒高精度时间差独立求值，120Hz（8.33ms/帧）丝滑无抖动，且零每帧对象分配。
          */
         anim = ValueAnimator.ofFloat(0f, 1f);
         anim.setDuration(1000);
         anim.setRepeatCount(ValueAnimator.INFINITE);
         anim.setInterpolator(new LinearInterpolator());
-        /*
-         * 启动期动画节流（2026-11-28）：常规模式节流到 ~30fps（33ms），省电模式 ~16fps（60ms），
-         * 避免在 120Hz 屏幕上全屏抗锯齿重绘与后台 proot + node 争抢大核 CPU 拖慢冷启动。
-         * 收尾动画（collapsing）仅 420ms，放开到 16ms 保持顺滑收拢。
-         */
         final long[] lastDraw = { 0L };
         anim.addUpdateListener(a -> {
             if (stopped) return;
-            long minGap = collapsing ? 16L : (HighFps.isPowerSave(getContext()) ? 60L : 33L);
-            long now = SystemClock.uptimeMillis();
-            if (now - lastDraw[0] < minGap) return;
-            lastDraw[0] = now;
+            long minGap = (!collapsing && HighFps.isPowerSave(getContext())) ? 33L : 0L;
+            if (minGap > 0L) {
+                long now = SystemClock.uptimeMillis();
+                if (now - lastDraw[0] < minGap) return;
+                lastDraw[0] = now;
+            }
             invalidate();
         });
         anim.start();
@@ -184,6 +209,16 @@ public class TdshSplashView extends View {
         cBG = lightMode ? LIGHT_BG : DARK_BG;
         cINK = lightMode ? LIGHT_INK : DARK_INK;
         cDIM = lightMode ? LIGHT_DIM : DARK_DIM;
+        cACCENT = lightMode ? LIGHT_ACCENT : DARK_ACCENT;
+        // 预缓存超立方体背后微弱径向光晕，onDraw 零 Shader 分配
+        int haloCenter = lightMode ? 0x160284C7 : 0x2238BDF8;
+        int haloMid = lightMode ? 0x08000000 : 0x0CFFFFFF;
+        haloPaint.setStyle(Paint.Style.FILL);
+        haloPaint.setShader(new RadialGradient(
+                LW / 2f, Y_TESS, 118f,
+                new int[]{ haloCenter, haloMid, 0x00000000 },
+                new float[]{ 0f, 0.55f, 1f },
+                Shader.TileMode.CLAMP));
         if (MainActivity.LOG_SHELL) android.util.Log.i("DSH_SPLASH", "主题: uiMode=" + Integer.toHexString(mode)
                 + " DSH覆盖=" + themeOverride + " → " + (lightMode ? "浅色" : "深色")
                 + " 底色=" + Integer.toHexString(cBG));
@@ -261,6 +296,7 @@ public class TdshSplashView extends View {
         collapseCb = onDone;
         collapsing = true;
         collapseStart = SystemClock.uptimeMillis();
+        collapseStartNs = System.nanoTime();
         postInvalidateOnAnimation();
     }
 
@@ -359,31 +395,24 @@ public class TdshSplashView extends View {
          * 不会出现"文字被收缩的线条穿过去"的穿模。
          */
         final float tGeom;
+        final float tLive = (System.nanoTime() - startNs) / 1_000_000_000f;
         final float fadeA;                       // 内容整体不透明度（0 时完全不画内容）
         if (collapsing) {
-            final long el = SystemClock.uptimeMillis() - collapseStart;
-            final float k = clamp(el / (float) COLLAPSE_MS);
+            final float elMs = (System.nanoTime() - collapseStartNs) / 1_000_000f;
+            final float k = clamp(elMs / (float) COLLAPSE_MS);
             // 几何用前 85% 的时间倒放完，末尾留一点时间让最后的点也收干净
             final float gk = clamp(k / 0.85f);
             tGeom = T_FACE * (1f - gk);
             fadeA = 1f - clamp(k / CONTENT_FADE_OUT);   // 前 25% 淡出文字
-            if (el >= COLLAPSE_MS) {
+            if (elMs >= COLLAPSE_MS) {
                 collapsing = false;
-                /*
-                 * 收尾一结束就**在这里**置停，不再等外面的 dismissSplash()。
-                 *
-                 * 踩过的坑：dismissSplash() 是幂等的，若它先前已被别的路径调用过（点一下屏幕、
-                 * 失败路径、SPLASH_MAX_MS 兜底），这次就会直接 return，里面的
-                 * stopAnimating() 根本不会执行 —— 于是心跳继续跑，动画从起点又播一遍。
-                 * 真机日志里那条 t=10.941（收尾已到 0 之后又跳回满画面）就是它。
-                 */
                 stopped = true;
                 final Runnable cb = collapseCb;
                 collapseCb = null;
                 if (cb != null) post(cb);
             }
         } else {
-            tGeom = (SystemClock.uptimeMillis() - startAt) / 1000f;
+            tGeom = tLive;
             fadeA = 1f;
         }
         final float t = tGeom;
@@ -414,6 +443,26 @@ public class TdshSplashView extends View {
         halfH += (LINE_HALF_H - halfH) * lineA;
         halfH += (FACE_HH - halfH) * faceA;
 
+        // 精密科技背景层（坐标微点阵 + 光学十字准星 + 扫描光带 + 顶角遥测标号）
+        final float inA = clamp((t - T_LINE) / (T_FACE - T_LINE));
+        if (inA > 0.02f && fadeA > 0.01f) {
+            drawTechBackdrop(cv, cx, cy, inA * fadeA, tLive);
+        }
+
+        // 起于一点的脉冲波纹（仅在圆点展开期出现，赋予 120fps 灵动起手）
+        if (!collapsing && t < T_LINE && dotA > 0.08f) {
+            final float pWave = clamp((t - 0.08f) / 0.72f);
+            if (pWave > 0f && pWave < 1f) {
+                final float rWave = R_DOT + 44f * easeOut(pWave);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(1.0f * (1f - pWave) + 0.4f);
+                p.setColor(cACCENT);
+                p.setAlpha((int) (130 * (1f - pWave)));
+                cv.drawCircle(cx, cy, rWave, p);
+                p.setAlpha(255);
+            }
+        }
+
         drawGrowth(cv, cx, cy, halfW, halfH, dotA, faceA);
 
         // 诊断（限频 300ms）：把真实时间轴与三段进度打出来，定位"点看不到"的根因
@@ -426,20 +475,11 @@ public class TdshSplashView extends View {
         }
 
         // 内容：在"面"之上浮现
-        final float inA = clamp((t - T_LINE) / (T_FACE - T_LINE));
         if (inA > 0.02f && fadeA > 0.01f) {
-            /*
-             * 每一项的入场进度都乘上 fadeA。
-             *
-             * 为什么必须乘：收尾是"几何倒放"（直角→矩形→线→点），
-             * 如果文字不跟着退场，收缩中的线条会直接压在锁标/立方体/读数上 ——
-             * 看起来就是"文字穿模"。乘上 fadeA 后，文字在收尾前 25% 就退干净了，
-             * 几何才开始往回缩，两者在时间上完全不重叠。
-             */
             drawLockup(cv, clamp((inA - 0.05f) / 0.30f) * fadeA);
-            drawTesseract(cv, cx, Y_TESS, 50f * clamp((inA - 0.12f) / 0.40f) * fadeA, t);
-            drawRuler(cv, clamp((inA - 0.40f) / 0.30f) * fadeA);
-            drawBottom(cv, clamp((inA - 0.50f) / 0.35f) * fadeA);
+            drawTesseract(cv, cx, Y_TESS, 50f * clamp((inA - 0.12f) / 0.40f) * fadeA, tLive);
+            drawRuler(cv, clamp((inA - 0.40f) / 0.30f) * fadeA, tLive);
+            drawBottom(cv, clamp((inA - 0.50f) / 0.35f) * fadeA, tLive);
         }
 
         cv.restore();
@@ -652,20 +692,112 @@ public class TdshSplashView extends View {
         return e.toArray(new int[0][]);
     }
 
+    /** 精密科技背景：微点阵坐标系 + 居中细准星 + 缓扫激光线 + 顶角工程标号。 */
+    private void drawTechBackdrop(Canvas cv, float cx, float cy, float a, float tLive) {
+        if (a <= 0.02f) return;
+        // 1. 精密微点阵（单次 drawPoints，零额外开销）
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeCap(Paint.Cap.ROUND);
+        p.setStrokeWidth(1.1f);
+        p.setColor(cINK);
+        p.setAlpha((int) ((lightMode ? 24 : 30) * a));
+        cv.drawPoints(gridPts, p);
+
+        // 2. 极细垂直/水平光学轴线（围绕超立方体中心交汇）
+        p.setStrokeCap(Paint.Cap.BUTT);
+        p.setStrokeWidth(0.55f);
+        p.setAlpha((int) ((lightMode ? 18 : 22) * a));
+        cv.drawLine(BR_M + 10f, Y_TESS, LW - BR_M - 10f, Y_TESS, p);
+        cv.drawLine(cx, Y_TESS - 122f, cx, Y_TESS + 122f, p);
+
+        // 3. 轻盈周期性扫描光带（仅 1 条极淡细线沿视口垂直轻扫）
+        final float scanPhase = (tLive * 0.24f) % 1f;
+        final float scanY = BR_M + 16f + (LH - BR_M * 2f - 32f) * scanPhase;
+        final float scanEdge = Math.sin(scanPhase * Math.PI) < 0 ? 0f : (float) Math.sin(scanPhase * Math.PI);
+        p.setColor(cACCENT);
+        p.setStrokeWidth(0.9f);
+        p.setAlpha((int) ((lightMode ? 48 : 68) * a * scanEdge));
+        cv.drawLine(BR_M + 10f, scanY, LW - BR_M - 10f, scanY, p);
+
+        // 4. 顶角极简工程遥测编号（与四角括号贴合）
+        final int sa = text.getAlpha();
+        text.setTypeface(tfMono);
+        text.setTextSize(8.2f);
+        text.setColor(cDIM);
+        text.setAlpha((int) (165 * a));
+        text.setTextAlign(Paint.Align.LEFT);
+        cv.drawText("SYS.INIT // ARM64", BR_M + 12f, BR_M + 19f, text);
+        text.setTextAlign(Paint.Align.RIGHT);
+        String fpsTag = HighFps.isPowerSave(getContext()) ? "ECO" : "120HZ";
+        cv.drawText("DSH · " + fpsTag, LW - BR_M - 12f, BR_M + 19f, text);
+        text.setTextAlign(Paint.Align.LEFT);
+        text.setAlpha(sa);
+        p.setAlpha(255);
+    }
+
     /**
-     * 画四维超立方体，并把 Tdsh 写在**体内**。
-     * 图层顺序：下层细棱线 → 中层 Tdsh（黑体、平直笔画、无描边/阴影）→
-     * 上层粗棱线再叠一遍（线条自然遮住笔画）→ 顶点方点。
+     * 画四维超立方体 + 双层反向精密轨道校准环 + 径向微光晕，并把 Tdsh 写在**体内**。
+     * 按真实 Z 深度分远近层绘制棱线，120fps 下立体空间纵深感极强且零内存分配。
      */
     private void drawTesseract(Canvas cv, float cx, float cy, float scale, float t) {
         if (scale <= 0.5f) return;
-        final float a1 = t * 0.55f * (float) Math.PI;
-        final float a2 = t * 0.55f * (float) Math.PI * 0.63f + 0.9f;
+        final float norm = clamp(scale / 50f);
+
+        // 0. 中心径向光晕
+        haloPaint.setAlpha((int) (255 * norm));
+        cv.drawCircle(cx, cy, 118f * (0.65f + 0.35f * norm), haloPaint);
+
+        // 1. 双层反向精密校准轨道环
+        final float outerR = scale * 2.02f;
+        final float innerR = scale * 1.62f;
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeCap(Paint.Cap.BUTT);
+
+        // 外环细底圆 + 3 段旋转高亮弧 + 24 个微刻度
+        p.setColor(cINK);
+        p.setStrokeWidth(0.55f);
+        p.setAlpha((int) ((lightMode ? 32 : 40) * norm));
+        cv.drawCircle(cx, cy, outerR, p);
+
+        final float rotOuter = (t * 18f) % 360f;
+        orbRect.set(cx - outerR, cy - outerR, cx + outerR, cy + outerR);
+        p.setColor(cACCENT);
+        p.setStrokeWidth(1.25f);
+        p.setAlpha((int) ((lightMode ? 150 : 185) * norm));
+        for (int k = 0; k < 3; k++) {
+            cv.drawArc(orbRect, rotOuter + k * 120f, 34f, false, p);
+        }
+
+        // 外环精密角度刻度
+        p.setColor(cINK);
+        for (int i = 0; i < 24; i++) {
+            final double rad = Math.toRadians(i * 15f + rotOuter * 0.25f);
+            final float cos = (float) Math.cos(rad), sin = (float) Math.sin(rad);
+            final boolean major = (i % 6 == 0);
+            final float r0 = outerR + (major ? 2.5f : 3.5f);
+            final float r1 = outerR + (major ? 8.5f : 6.0f);
+            p.setStrokeWidth(major ? 1.0f : 0.55f);
+            p.setAlpha((int) ((major ? 135 : 55) * norm));
+            cv.drawLine(cx + cos * r0, cy + sin * r0, cx + cos * r1, cy + sin * r1, p);
+        }
+
+        // 内环反向细虚弧 + 四方位菱形指针
+        final float rotInner = (-t * 26f) % 360f;
+        orbRect.set(cx - innerR, cy - innerR, cx + innerR, cy + innerR);
+        p.setColor(cINK);
+        p.setStrokeWidth(0.75f);
+        p.setAlpha((int) ((lightMode ? 75 : 95) * norm));
+        for (int k = 0; k < 4; k++) {
+            cv.drawArc(orbRect, rotInner + k * 90f + 12f, 66f, false, p);
+        }
+
+        // 2. 四维超立方体投影（预分配缓冲，零 GC）
+        final float a1 = t * 0.52f * (float) Math.PI;
+        final float a2 = t * 0.52f * (float) Math.PI * 0.63f + 0.9f;
         final float c1 = (float) Math.cos(a1), s1 = (float) Math.sin(a1);
         final float c2 = (float) Math.cos(a2), s2 = (float) Math.sin(a2);
         final float d4 = 4.6f, d3 = 7.2f;
 
-        final float[] px = new float[16], py = new float[16], dep = new float[16];
         for (int i = 0; i < 16; i++) {
             final float x = TV[i][0], y = TV[i][1], z = TV[i][2], w = TV[i][3];
             float x1 = x * c1 - w * s1; final float w1 = x * s1 + w * c1;
@@ -674,62 +806,111 @@ public class TdshSplashView extends View {
             x1 *= f; y1 *= f;
             final float zz = z1 * f;
             final float g = d3 / (d3 + zz);
-            px[i] = cx + x1 * scale * g;
-            py[i] = cy + y1 * scale * g;
-            dep[i] = Math.abs(x1) + Math.abs(y1) + Math.abs(zz);
+            tessPx[i] = cx + x1 * scale * g;
+            tessPy[i] = cy + y1 * scale * g;
+            tessDep[i] = Math.abs(x1) + Math.abs(y1) + Math.abs(zz);
+            tessZ[i] = zz;
         }
 
+        // 远景背面棱线（淡雅景深）
         p.setStyle(Paint.Style.STROKE);
         p.setColor(cINK);
-        p.setStrokeWidth(0.55f);
-        for (int[] e : TE) cv.drawLine(px[e[0]], py[e[0]], px[e[1]], py[e[1]], p);
+        for (int[] e : TE) {
+            final float zAvg = (tessZ[e[0]] + tessZ[e[1]]) * 0.5f;
+            if (zAvg >= 0f) {
+                p.setStrokeWidth(0.65f);
+                p.setAlpha((int) ((lightMode ? 90 : 105) * norm));
+                cv.drawLine(tessPx[e[0]], tessPy[e[0]], tessPx[e[1]], tessPy[e[1]], p);
+            }
+        }
 
+        // 中层核心标识 Tdsh
         text.setTypeface(tfBold);
         text.setTextSize(scale * 0.62f);
         text.setTextAlign(Paint.Align.CENTER);
         text.setColor(cINK);
+        text.setAlpha((int) (255 * norm));
         cv.drawText("Tdsh", cx, cy + scale * 0.24f, text);
         text.setTextAlign(Paint.Align.LEFT);
+        text.setAlpha(255);
 
+        // 近景前面棱线（锐利高亮 + 前沿科技微青）
         for (int[] e : TE) {
-            p.setStrokeWidth((dep[e[0]] + dep[e[1]]) < 3.4f ? 1.35f : 0.85f);
-            cv.drawLine(px[e[0]], py[e[0]], px[e[1]], py[e[1]], p);
+            final float zAvg = (tessZ[e[0]] + tessZ[e[1]]) * 0.5f;
+            if (zAvg < 0f) {
+                final boolean front = (tessDep[e[0]] + tessDep[e[1]]) < 3.4f;
+                p.setColor(front ? cINK : cINK);
+                p.setStrokeWidth(front ? 1.45f : 0.95f);
+                p.setAlpha((int) ((front ? 245 : 185) * norm));
+                cv.drawLine(tessPx[e[0]], tessPy[e[0]], tessPx[e[1]], tessPy[e[1]], p);
+            }
         }
 
+        // 16 个顶点节点（近景发光节点，远景微方点）
         p.setStyle(Paint.Style.FILL);
-        p.setColor(cINK);
         for (int i = 0; i < 16; i++) {
-            cv.drawRect(px[i] - 1.1f, py[i] - 1.1f, px[i] + 1.1f, py[i] + 1.1f, p);
+            final boolean near = tessZ[i] < 0f;
+            if (near) {
+                p.setColor(cACCENT);
+                p.setAlpha((int) (120 * norm));
+                cv.drawCircle(tessPx[i], tessPy[i], 2.8f, p);
+                p.setColor(cINK);
+                p.setAlpha((int) (255 * norm));
+                cv.drawRect(tessPx[i] - 1.25f, tessPy[i] - 1.25f, tessPx[i] + 1.25f, tessPy[i] + 1.25f, p);
+            } else {
+                p.setColor(cINK);
+                p.setAlpha((int) (135 * norm));
+                cv.drawRect(tessPx[i] - 0.9f, tessPy[i] - 0.9f, tessPx[i] + 0.9f, tessPy[i] + 0.9f, p);
+            }
         }
+        p.setAlpha(255);
     }
 
-    /** 刻度尺：等分均匀、三级线宽，随入场从左向右长出。 */
-    private void drawRuler(Canvas cv, float a) {
+    /** 刻度尺：等分均匀、三级线宽 + 连续扫描光标，随入场从左向右长出。 */
+    private void drawRuler(Canvas cv, float a, float tLive) {
         if (a <= 0.02f) return;
         final float x0 = M, span = (LW - M * 2) * a, y = Y_RULER;
         p.setStyle(Paint.Style.STROKE);
         p.setColor(cINK);
+        p.setAlpha((int) (235 * a));
         p.setStrokeWidth(0.8f);
         cv.drawLine(x0, y, x0 + span, y, p);
         for (int i = 0; i <= 36; i++) {
             final float x = x0 + span * i / 36f;
             p.setStrokeWidth(0.4f);
+            p.setAlpha((int) (150 * a));
             cv.drawLine(x, y, x, y + 3f, p);
         }
         for (int i = 0; i <= 9; i++) {
             final float x = x0 + span * i / 9f;
             p.setStrokeWidth(0.65f);
+            p.setAlpha((int) (200 * a));
             cv.drawLine(x, y, x, y + 6f, p);
         }
         for (int i = 0; i <= 3; i++) {
             final float x = x0 + span * i / 3f;
             p.setStrokeWidth(1.2f);
+            p.setAlpha((int) (255 * a));
             cv.drawLine(x, y - 4f, x, y + 10f, p);
         }
+        // 往复高频扫描游标（三角波平滑滑动）
+        if (a > 0.6f) {
+            final float cyc = (tLive * 0.42f) % 2f;
+            final float pos = cyc <= 1f ? easeInOut(cyc) : easeInOut(2f - cyc);
+            final float sx = x0 + span * pos;
+            p.setColor(cACCENT);
+            p.setStrokeWidth(1.5f);
+            p.setAlpha((int) (220 * a));
+            cv.drawLine(sx, y - 6f, sx, y + 11f, p);
+            p.setStyle(Paint.Style.FILL);
+            p.setAlpha((int) (90 * a));
+            cv.drawCircle(sx, y, 4.5f, p);
+        }
+        p.setAlpha(255);
     }
 
-    /** 底部读数：中英阶段 + 百分比 + 24 格进度 + 呼吸点 + 设置入口。跟真实进度。 */
-    private void drawBottom(Canvas cv, float a) {
+    /** 底部读数：中英阶段 + 百分比 + 光晕进度条 + 呼吸点 + TY 标识。跟真实进度。 */
+    private void drawBottom(Canvas cv, float a, float tLive) {
         if (a <= 0.02f) return;
         // ★ 进度条读的是**同一个** progressFraction，所以它和动画永远同步、且真的会动
         final float pv = progressFraction();
@@ -773,7 +954,14 @@ public class TdshSplashView extends View {
             p.setAlpha((int) (255 * a));
             cv.drawLine(trackX0, trackY, doneX, trackY, p);
             p.setStyle(Paint.Style.FILL);
-            cv.drawCircle(doneX, trackY, 3f, p);
+            // 端点脉冲光晕 + 锐利中心点
+            final float pulse = 0.5f + 0.5f * (float) Math.sin(tLive * 6.5f);
+            p.setColor(cACCENT);
+            p.setAlpha((int) ((75 + 65 * pulse) * a));
+            cv.drawCircle(doneX, trackY, 5.2f + 1.8f * pulse, p);
+            p.setColor(cINK);
+            p.setAlpha((int) (255 * a));
+            cv.drawCircle(doneX, trackY, 2.8f, p);
         }
         p.setStrokeCap(Paint.Cap.BUTT);
         p.setAlpha(255);

@@ -384,6 +384,268 @@
     def(S, 'isDisjointFrom', function (o) { for (var v of this) if (o.has(v)) return false; return true; });
   });
 
+  // ── HTMLElement Popover API（Chrome 114+，DSH 0.3.0 primitives 使用）──
+  need(function () {
+    return typeof HTMLElement !== 'undefined' && typeof HTMLElement.prototype.showPopover === 'function';
+  }, 'HTMLElement.popover', function () {
+    def(HTMLElement.prototype, 'showPopover', function () {
+      try {
+        this.setAttribute('data-dsh-popover-open', '1');
+        if (this.style && this.style.display === 'none') this.style.display = '';
+      } catch (e) {}
+    });
+    def(HTMLElement.prototype, 'hidePopover', function () {
+      try {
+        this.removeAttribute('data-dsh-popover-open');
+      } catch (e) {}
+    });
+    def(HTMLElement.prototype, 'togglePopover', function (force) {
+      var open = this.hasAttribute('data-dsh-popover-open');
+      var next = force === undefined ? !open : !!force;
+      if (next) this.showPopover(); else this.hidePopover();
+      return next;
+    });
+  });
+
+  // ── DSH 0.3.0 原生能力桥接：Notification / Clipboard / Share / AudioContext ──
+  // 1) Web Notification API -> Android 系统通知
+  // 注意：Android System WebView（Chromium）默认自带一个空壳 window.Notification（permission 恒为 'denied' 且 new Notification 无反应），
+  // 因此不能只判断 typeof g.Notification !== 'undefined'，必须以 __tdshBridge 标记无条件替换为真正的安卓原生通知桥！
+  need(function () { return !!(g.Notification && g.Notification.__tdshBridge); }, 'Notification(AndroidBridge)', function () {
+    if (!g.DshAndroid || typeof g.DshAndroid.showNotification !== 'function') return;
+    var permWaiters = [];
+    g.__tdshOnNotifPermission = function (status) {
+      var st = (status === 'granted' || status === 'denied' || status === 'default') ? status : 'default';
+      var list = permWaiters.splice(0, permWaiters.length);
+      for (var i = 0; i < list.length; i++) {
+        try { list[i](st); } catch (e) {}
+      }
+    };
+    function AndroidNotification(title, options) {
+      options = options || {};
+      this.title = String(title == null ? '' : title);
+      this.body = String(options.body == null ? '' : options.body);
+      this.tag = String(options.tag == null ? '' : options.tag);
+      this.icon = String(options.icon == null ? '' : options.icon);
+      this.data = options.data !== undefined ? options.data : null;
+      this.silent = !!options.silent;
+      this.dir = options.dir || 'auto';
+      this.lang = options.lang || '';
+      this.timestamp = typeof options.timestamp === 'number' ? options.timestamp : Date.now();
+      this.onclick = null;
+      this.onclose = null;
+      this.onerror = null;
+      this.onshow = null;
+      this._listeners = {};
+      this._notifId = '';
+      var self = this;
+      var emit = function (type, detail) {
+        try {
+          var ev = { type: type, target: self, currentTarget: self, detail: detail };
+          var prop = self['on' + type];
+          if (typeof prop === 'function') prop.call(self, ev);
+          var arr = self._listeners[type];
+          if (arr && arr.length) {
+            var copy = arr.slice();
+            for (var i = 0; i < copy.length; i++) {
+              try {
+                if (typeof copy[i] === 'function') copy[i].call(self, ev);
+                else if (copy[i] && typeof copy[i].handleEvent === 'function') copy[i].handleEvent(ev);
+              } catch (e) {}
+            }
+          }
+        } catch (e) {}
+      };
+      try {
+        var res = g.DshAndroid.showNotification(this.title, this.body, this.tag);
+        if (typeof res === 'string' && res.indexOf('OK') === 0) {
+          if (res.indexOf('OK:') === 0) this._notifId = res.slice(3);
+          setTimeout(function () { emit('show'); }, 0);
+        } else {
+          var errMsg = String(res || 'notification failed');
+          setTimeout(function () { emit('error', new Error(errMsg)); }, 0);
+        }
+      } catch (e) {
+        setTimeout(function () { emit('error', e); }, 0);
+      }
+    }
+    AndroidNotification.prototype.addEventListener = function (type, fn) {
+      if (!type || !fn) return;
+      if (!this._listeners[type]) this._listeners[type] = [];
+      if (this._listeners[type].indexOf(fn) < 0) this._listeners[type].push(fn);
+    };
+    AndroidNotification.prototype.removeEventListener = function (type, fn) {
+      var arr = this._listeners[type];
+      if (!arr) return;
+      var i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    };
+    AndroidNotification.prototype.dispatchEvent = function (ev) {
+      if (!ev || !ev.type) return false;
+      var prop = this['on' + ev.type];
+      if (typeof prop === 'function') { try { prop.call(this, ev); } catch (e) {} }
+      var arr = this._listeners[ev.type];
+      if (arr) {
+        for (var i = 0; i < arr.length; i++) {
+          try {
+            if (typeof arr[i] === 'function') arr[i].call(this, ev);
+            else if (arr[i] && typeof arr[i].handleEvent === 'function') arr[i].handleEvent(ev);
+          } catch (e) {}
+        }
+      }
+      return true;
+    };
+    AndroidNotification.prototype.close = function () {
+      try {
+        if (g.DshAndroid && typeof g.DshAndroid.cancelNotification === 'function') {
+          g.DshAndroid.cancelNotification(this._notifId || this.tag || '');
+        }
+      } catch (e) {}
+      try {
+        var ev = { type: 'close', target: this, currentTarget: this };
+        if (typeof this.onclose === 'function') this.onclose(ev);
+      } catch (e) {}
+    };
+    AndroidNotification.__tdshBridge = true;
+    AndroidNotification.maxActions = 0;
+    Object.defineProperty(AndroidNotification, 'permission', {
+      get: function () {
+        try {
+          return (g.DshAndroid && typeof g.DshAndroid.notificationPermission === 'function')
+            ? String(g.DshAndroid.notificationPermission() || 'granted')
+            : 'granted';
+        } catch (e) { return 'granted'; }
+      },
+      configurable: true
+    });
+    AndroidNotification.requestPermission = function (cb) {
+      var p = new Promise(function (resolve) {
+        var cur = AndroidNotification.permission;
+        if (cur === 'granted') { resolve('granted'); return; }
+        var settled = false;
+        var finish = function (st) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(st);
+        };
+        var timer = setTimeout(function () { finish(AndroidNotification.permission); }, 15000);
+        permWaiters.push(finish);
+        try {
+          if (g.DshAndroid && typeof g.DshAndroid.requestNotificationPermission === 'function') {
+            var immediate = String(g.DshAndroid.requestNotificationPermission() || '');
+            if (immediate === 'granted') finish('granted');
+          } else {
+            finish('granted');
+          }
+        } catch (e) {
+          finish(AndroidNotification.permission);
+        }
+      });
+      if (typeof cb === 'function') p.then(cb);
+      return p;
+    };
+    def(g, 'Notification', AndroidNotification);
+  });
+
+  // 2) Clipboard writeText 兜底 -> DshAndroid.copyText（解决 http://127.0.0.1 下远程登录链接/代码复制拒权）
+  try {
+    if (typeof navigator !== 'undefined' && g.DshAndroid && typeof g.DshAndroid.copyText === 'function') {
+      var fallbackCopy = function (text) {
+        var res = g.DshAndroid.copyText(String(text == null ? '' : text));
+        if (typeof res === 'string' && res.indexOf('OK') === 0) return Promise.resolve();
+        return Promise.reject(new Error(res || 'copyText failed'));
+      };
+      if (!navigator.clipboard) {
+        fallbackCopy.__dshFallback = true;
+        def(navigator, 'clipboard', { writeText: fallbackCopy });
+        applied.push('navigator.clipboard(AndroidBridge)');
+      } else if (typeof navigator.clipboard.writeText === 'function' && !navigator.clipboard.writeText.__dshFallback) {
+        var origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+        var wrappedWriteText = function (text) {
+          try {
+            var p = origWriteText(text);
+            if (p && typeof p.catch === 'function') {
+              return p.catch(function () { return fallbackCopy(text); });
+            }
+            return Promise.resolve(p);
+          } catch (e) {
+            return fallbackCopy(text);
+          }
+        };
+        wrappedWriteText.__dshFallback = true;
+        def(navigator.clipboard, 'writeText', wrappedWriteText);
+        applied.push('clipboard.writeText.fallback');
+      }
+    }
+  } catch (e) { /* 忽略 */ }
+
+  // 3) Web Share API -> Android 系统分享面板（含 http://127.0.0.1 下原生 share 拒权兜底）
+  try {
+    if (typeof navigator !== 'undefined' && g.DshAndroid && typeof g.DshAndroid.shareText === 'function') {
+      var bridgeShare = function (data) {
+        data = data || {};
+        var res = g.DshAndroid.shareText(
+          String(data.title || ''),
+          String(data.text || ''),
+          String(data.url || '')
+        );
+        return (typeof res === 'string' && res.indexOf('OK') === 0)
+          ? Promise.resolve()
+          : Promise.reject(new Error(res || 'share failed'));
+      };
+      if (typeof navigator.share !== 'function') {
+        bridgeShare.__dshShareBridge = true;
+        def(navigator, 'canShare', function (data) {
+          return !!(data && (data.text || data.url || data.title));
+        });
+        def(navigator, 'share', bridgeShare);
+        applied.push('navigator.share(AndroidBridge)');
+      } else if (!navigator.share.__dshShareBridge) {
+        var origShare = navigator.share.bind(navigator);
+        var wrappedShare = function (data) {
+          try {
+            var p = origShare(data);
+            if (p && typeof p.catch === 'function') {
+              return p.catch(function (err) {
+                if (err && err.name === 'AbortError') return Promise.reject(err);
+                return bridgeShare(data);
+              });
+            }
+            return Promise.resolve(p);
+          } catch (e) {
+            return bridgeShare(data);
+          }
+        };
+        wrappedShare.__dshShareBridge = true;
+        def(navigator, 'share', wrappedShare);
+        applied.push('navigator.share.fallback');
+      }
+    }
+  } catch (e) { /* 忽略 */ }
+
+  // 4) AudioContext 自动唤醒（保障 0.3.0 官方朗读 / 语音输入在异步 RPC 后立即发声不卡 suspended）
+  try {
+    var NativeAC = g.AudioContext || g.webkitAudioContext;
+    if (typeof NativeAC === 'function' && !NativeAC.__dshAutoResume) {
+      var WrappedAC = function AudioContext(opts) {
+        var ctx = arguments.length ? new NativeAC(opts) : new NativeAC();
+        try {
+          if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+            ctx.resume().catch(function () {});
+          }
+        } catch (e) {}
+        return ctx;
+      };
+      WrappedAC.prototype = NativeAC.prototype;
+      WrappedAC.__dshAutoResume = true;
+      try { Object.setPrototypeOf(WrappedAC, NativeAC); } catch (e) {}
+      def(g, 'AudioContext', WrappedAC);
+      if (g.webkitAudioContext) def(g, 'webkitAudioContext', WrappedAC);
+      applied.push('AudioContext.autoResume');
+    }
+  } catch (e) { /* 忽略 */ }
+
   // 记录一下，方便从 DevTools 侧确认垫片生效、以及到底是哪个 WebView
   try {
     g.__dshWebCompat = { applied: applied, ua: navigator.userAgent };

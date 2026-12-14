@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 前台服务：让容器里的 dsh 进程在 App 退到后台后仍能存活 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Android 13+ 通知权限（供 Web Notification 通知桥、任务完成提醒与 /notify 正常发通知） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 开机/更新后预热容器（0.4.9.19）：让下一次点开 App 是秒开，而不是等一遍冷启动 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!--

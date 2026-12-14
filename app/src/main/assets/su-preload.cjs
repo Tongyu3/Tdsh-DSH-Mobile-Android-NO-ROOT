@@ -602,6 +602,20 @@ if (IS_BARE) {
   let cachedServers = null;
   let cachedServersAt = 0;
 
+  function isUsableDnsServer(ip) {
+    const ver = net.isIP(ip);
+    if (ver === 4) {
+      if (ip === '0.0.0.0' || ip.startsWith('127.') || ip.startsWith('169.254.')) return false;
+      return true;
+    }
+    if (ver === 6) {
+      const low = ip.toLowerCase();
+      if (low === '::' || low === '::1' || /^fe[89ab][0-9a-f]:/.test(low)) return false;
+      return true;
+    }
+    return false;
+  }
+
   function loadDnsServers() {
     const now = Date.now();
     if (cachedServers && now - cachedServersAt < 5000) return cachedServers;
@@ -611,7 +625,7 @@ if (IS_BARE) {
       if (!ip) return;
       const clean = ip.trim().replace(/%.*$/, '');
       if (!clean || seen.has(clean)) return;
-      if (net.isIP(clean) === 4 || net.isIP(clean) === 6) {
+      if (isUsableDnsServer(clean)) {
         seen.add(clean);
         list.push(clean);
       }
@@ -685,7 +699,7 @@ if (IS_BARE) {
     const hit = positiveCache.get(key);
     if (hit && hit.expiresAt > Date.now()) return hit.list;
 
-    const resolver = new dns.promises.Resolver({ timeout: 2500, tries: 2 });
+    const resolver = new dns.promises.Resolver({ timeout: 2000, tries: 1 });
     resolver.setServers(loadDnsServers());
     const out = [];
 
@@ -786,18 +800,31 @@ if (IS_BARE) {
     const negUntil = negativeHost.get(key);
     if (negUntil && negUntil > Date.now()) return Promise.resolve(null);
     if (inflightHost.has(key)) return inflightHost.get(key);
-    if (activeHost >= 4) return Promise.resolve(null);
+    if (activeHost >= 16) return Promise.resolve(null);
     activeHost++;
     const p = askHostResolve(h, family).then((res) => {
       activeHost--;
       inflightHost.delete(key);
-      if (res) negativeHost.delete(key);
-      else negativeHost.set(key, Date.now() + 8000);
+      if (res) {
+        negativeHost.delete(key);
+        if (positiveCache.size > 256) positiveCache.clear();
+        positiveCache.set(key, { list: res, expiresAt: Date.now() + CACHE_TTL_MS });
+      } else {
+        negativeHost.set(key, Date.now() + 5000);
+      }
       return res;
     });
     inflightHost.set(key, p);
     return p;
   }
+
+  // Expose cache invalidation for Module 3 when default network changes (Wi-Fi <-> 5G / VPN switch)
+  globalThis[Symbol.for('tdsh.dns.clearCache')] = function clearDnsCaches() {
+    positiveCache.clear();
+    negativeHost.clear();
+    cachedServers = null;
+    cachedServersAt = 0;
+  };
 
   const isTransientErr = (err) => err && (err.code === 'EAI_AGAIN' || err.code === 'EAI_FAIL' || err.code === 'ENOTFOUND');
 
@@ -811,12 +838,18 @@ if (IS_BARE) {
     const reqFam = familyOf(options);
     const effFam = (mode === 'ipv4' && reqFam === 0) ? 4 : reqFam;
 
-    // On bare Android, glibc getaddrinfo cannot read /etc/resolv.conf -> go c-ares first, then host bridge
+    // On bare Android, glibc getaddrinfo cannot read /etc/resolv.conf.
+    // Prefer positiveCache -> Android host netd (/net/resolve: supports Private DNS / VPN / Clash / DNS64 in ~2-20ms)
+    // -> direct c-ares UDP/TCP -> native getaddrinfo fallback.
     if (IS_BARE) {
-      const cares = await caresResolve(hostname, effFam);
-      if (cares) return shapeResult(cares, options);
+      const key = hostname.toLowerCase().replace(/\.$/, '') + '|' + effFam;
+      const hit = positiveCache.get(key);
+      if (hit && hit.expiresAt > Date.now()) return shapeResult(hit.list, options);
+
       const hostRes = await hostResolve(hostname, effFam);
       if (hostRes) return shapeResult(hostRes, options);
+      const cares = await caresResolve(hostname, effFam);
+      if (cares) return shapeResult(cares, options);
       // Last resort: try native getaddrinfo in case /etc/hosts or NSS has it
       return origLookupPromise(hostname, effFam === 4 ? Object.assign({}, typeof options === 'object' ? options : {}, { family: 4 }) : options);
     }
@@ -923,6 +956,10 @@ if (IS_BARE) {
   }
 
   function onEpochChanged() {
+    try {
+      const clearDns = globalThis[Symbol.for('tdsh.dns.clearCache')];
+      if (typeof clearDns === 'function') clearDns();
+    } catch (_e) {}
     let closedIdle = 0;
     for (const [sock, info] of Array.from(tracked.entries())) {
       if (sock.destroyed) {
@@ -1105,6 +1142,8 @@ if (IS_BARE) {
   function looksLikeLlmStreamReq(urlStr, method, init) {
     if (method !== 'POST') return false;
     if (!urlStr || /^https?:\/\/(127\.0\.0\.1|localhost):(3080|3088|3099|3199)\b/i.test(urlStr)) return false;
+    // DSH 0.3.0 新增官方朗读(TTS)、语音转写(STT)、MCP SSE 与 LiveShare，绝不误判为模型思考流
+    if (/\/(audio|tts|speech|transcrib|read-aloud|liveshare|mcp)(\/|\?|$)/i.test(urlStr)) return false;
     try {
       const h = init && init.headers;
       if (h) {
@@ -1293,7 +1332,7 @@ if (IS_BARE) {
     const res = await origFetch(nextInput, init);
     try {
       const ct = String((res && res.headers && res.headers.get('content-type')) || '').toLowerCase();
-      if (res && res.ok && res.body && typeof res.body.tee === 'function' && ct.includes('text/event-stream')) {
+      if (maybeLlm && res && res.ok && res.body && typeof res.body.tee === 'function' && ct.includes('text/event-stream')) {
         const [forCaller, forTap] = res.body.tee();
         const tid = turnId || ('t' + (++turnSeq) + '-' + Date.now());
         consumeSseTap(forTap, tid).catch(() => {});

@@ -43,6 +43,21 @@ public final class Changelog {
     private static final List<Entry> SU_ALL = new ArrayList<>();
 
     static {
+        SU_ALL.add(new Entry(6, "0.1.2-su-r2",
+                "修复：**DSH `0.3.0-rc.1` 内核 `dsh-system-prompt` 退役段落缺少 `order` 字段导致会话永久损坏** —— 新增纯 Java 幂等内核热修补（`KernelUpgrade.applyKnownKernelHotfixes`），在安装、启动、快照恢复与钩子体检时自动为 `appendRetirement()` 与 `appendSection()` 补齐数字 `order` 兜底，彻底消除 `system/message carries non-JSON-serializable data (UNKNOWN)` 致命报错。",
+                "重做：**容器自动修复与钩子体检系统全面重构（适配 `0.3.x` 与零 proot 架构）** —— 彻底移除硬编码 `0.2.` 版本校验（修复 `0.3.0-rc.1` 被误判失败并反复覆盖 2.2 万个文件的问题）与硬编码 `/sdcard/.dsh-phone` 路径；修复前自动重建精简 glibc/包装脚本、清锁、补可执行位（含 `node-pty` `spawn-helper`）、同步系统 DNS 与 `su-preload.cjs`、并应用内核热修补；深度修复优先启用纯 Java 零 SIGBUS 引擎；钩子体检新增内核热修补与网络预加载自检，重启改用 `requestManualRestart` 确保持久生效。",
+                "修复：**设置内「容器终端」连不上、常用命令报错与无法中止** —— 加固 `SuRuntime.buildDirectShellProcess`（自动确保 `$HOME`/`tmp`、可执行位与 `/system/bin/sh` 兜底）并输出真实退出码与精准失败原因，新增「中止」按钮；将「网络自检」从缺失的 `curl` 改为 Node `fetch` 直测，修正进程与系统信息命令对 Android Toybox 的兼容。",
+                "修复：**启动界面与设置/容器终端顶部超出手机状态栏被遮挡** —— 主屏 `initPanel` 外套可滚动容器并严格避让状态栏与挖孔（不影响全屏壁纸覆盖模式）；原生页面骨架（`Ui.scaffold` / `fixedPage` / `page`）在 Android 11–17 全面启用确定性 `WindowInsets` 避让，彻底解决容器终端及各设置页顶部被通知栏裁切的问题。",
+                "改动：Tdsh—su 版本号 0.1.2-su-r2（第 6 版）"));
+        SU_ALL.add(new Entry(5, "0.1.2-su-r1",
+                "修复：**新版本完全无网络（`NODE_OPTIONS` 覆盖导致 `su-preload.cjs` 预加载失效）** —— 修复 `DshService` 注入 `--max-old-space-size` 时直接覆盖 `NODE_OPTIONS`、抹掉 `--require=.../su-preload.cjs` 与 `--dns-result-order=ipv4first` 的严重回归，改为经 `Env.mergeNodeOptions` 安全合并；同步优化 `su-preload.cjs` 裸机 DNS 链路（优先走宿主 Android `netd` `/net/resolve` 兼容私有 DNS / VPN / Clash / DNS64，切网即时清缓存并过滤无效 `fe80::` 链路本地 DNS），且将 `/net/resolve` 迁入控制桥无阻塞快路径。",
+                "修复：**安卓 Web 通知桥（`window.Notification`）完全无效** —— 修正三个叠加缺陷：① Chromium WebView 默认自带空壳 `window.Notification`，旧垫片误判为已存在而跳过挂载，现改用 `__tdshBridge` 标记无条件接管并补齐 `EventTarget`、`close()` 与异步 `requestPermission()`；② 清单补齐 `POST_NOTIFICATIONS` 声明并改用 `NotificationManager.areNotificationsEnabled()` 判断权限（修复 `targetSdk 28` 在 Android 13+ 上 `checkSelfPermission` 恒拒的误判），未开权限时可直达系统通知设置页；③ 升级至 `IMPORTANCE_HIGH` 通知通道（支持横幅弹窗）并在 `onPageFinished` 兜底重注垫片，同时控制桥新增 `/notify` 快路径供插件脚本调用。",
+                "改动：Tdsh—su 版本号 0.1.2-su-r1（第 5 版）"));
+        SU_ALL.add(new Entry(4, "0.1.2-su",
+                "更新：**全面适配全新 DSH `0.3.0-rc.1` 内核（纯 Java 零 proot 660 包锁表）** —— 重建 `kernel-030-manifest.json` 并补全 `node-addon-require-builtin-linux-arm64-gnu` 与 `rg` 权限自检；极速直跑版按需跳过 240 MB 桌面原生 `libreoffice-kit-linux-arm64-glibc`，大幅压缩安装耗时与存储占用；原生兼容 `node:sqlite` 会话持久化。",
+                "新增：**为 DSH `0.3.0` 重大新特性补齐安卓原生接口** —— 开放 WebView 媒体免手势播放 + `AudioContext` 自动唤醒（保障官方朗读 `dsh-read-aloud-bundle` 与官方语音输入 `dsh-experimental-voice-input-bundle` 顺畅发声与收音）；显式开启 HttpOnly Cookie 支持新认证机制；新增 Web `Notification` 原生安卓通知桥、`navigator.share` 系统分享桥、`navigator.clipboard.writeText` 原生剪贴板兜底（远程连接扫码/复制登录链接零失败）与 `Popover` 老 WebView 垫片。",
+                "修复：**消除 `0.3.0` 原生响应式外壳与移动端补丁的交互冲突** —— 适配 `AppFrame` 展开抽屉时的 `[data-shell-leading]` `inert` 状态与多语言 `data-sidebar-opener`（关闭改点 `[data-sidebar-mask]`、展开直点稳定属性）；统一为 `[data-global-panel]`（连接器 / 插件市场 / 定时任务 / Agent 预设等）让出顶部安全区并挂载「‹ 返回」胶囊；新增悬浮会话面板 `[data-session-panel]` 窄屏防溢出与返回键收起；收紧 `su-preload.cjs` SSE 旁路避免误抓官方朗读/转写/MCP 流。内置插件升至 `dsh-mobile-ui@1.0.12`。",
+                "改动：Tdsh—su 版本号 0.1.2-su（第 4 版）"));
         SU_ALL.add(new Entry(3, "0.1.1-su-r1",
                 "修复：**真全屏壁纸覆盖（消除顶部黑条）与系统状态栏文字偶发消失** —— WebView 改为真边到边铺满（壁纸穿透到状态栏背后，仅对顶栏/抽屉/设置精准让出安全区），并在焦点恢复与切回前台时自动校准状态栏显示与图标明暗。",
                 "修复：**键盘弹出时点发送要按两次、通知栏「悬浮窗」按钮无反应、重启后第三方插件被误删** —— 发送键在触控按下即锁定焦点并加 55ms 补发兜底；修正通知栏广播指向；修复 `fixProfileFileDeps` 误删绝对路径/目录型本地插件；新增 `UV_USE_IO_URING=0`、进程退出黑匣子 `crash-last.log` 与带熔断的自动恢复。",
@@ -81,6 +96,25 @@ public final class Changelog {
          * 开发期反复迭代（开屏动画做了 7 版、抽屉修了十几轮），没有单独发版，
          * 所以不强行凑条目 —— 那些用户没见过的中间态写进来只会造成困惑。
          */
+        ALL.add(new Entry(116, "0.4.10.5-r2",
+                "修复：**DSH `0.3.0-rc.1` 内核 `dsh-system-prompt` 退役段落缺少 `order` 字段导致会话永久损坏** —— 新增纯 Java 幂等内核热修补（`KernelUpgrade.applyKnownKernelHotfixes`），在安装、每次启动、快照恢复与钩子巡检时自动为 `appendRetirement()` 与 `appendSection()` 补齐数字 `order` 兜底，彻底消除 `system/message carries non-JSON-serializable data (UNKNOWN)` 致命报错。",
+                "重做：**容器自动修复与钩子体检系统全面重构（适配 `0.3.x` 与未来内核版本）** —— 移除写死的 `0.2.` 版本判断（解决 `0.3.0-rc.1` 被误判跑不通并反复回滚的问题），改为语义化版本与完整子包校验；修复前自动刷新 proot、清陈旧锁、补可执行位（含 `node-pty` `spawn-helper`）、同步系统 DNS 与 `su-preload.cjs` 并应用内核热修补；深度修复优先走纯 Java 零 SIGBUS 重装通道，修复后自动唤醒服务并等待就绪。",
+                "修复：**设置内「容器终端」连不上、命令报错与无报错详情** —— `Env.execInContainer` 执行前自动准备 proot 与实时 DNS/预加载，补齐 `UV_USE_IO_URING=0` 与 `NODE_OPTIONS`（避免 Android 16 下 Node/DSH 命令被 seccomp 杀掉或断网），工作目录不再因未授权 `/sdcard/dsh` 失败；终端显示真实退出码并新增「中止」按钮，「网络自检」改用 Node `fetch` 替代缺失的 `curl`。",
+                "修复：**启动界面与设置/容器终端顶部超出手机状态栏** —— 启动页外套可滚动容器并自动避让状态栏与挖孔（同时保持 WebView 默认真全屏壁纸零黑条）；所有原生设置页与容器终端在 Android 11–17 统一启用精确 `WindowInsets` 避让，彻底消除顶部文字被状态栏裁切的问题。",
+                "优化：**正式版开屏动画恢复最高 120 帧并升级精密科技视觉** —— 解除普通模式 30fps 节流，改为纳秒高精度时间轴驱动原生最高 120Hz VSync（省电模式自动回落 30fps）且全链路零每帧内存分配；在保留点→线→面与四角括号经典基因的基础上，升级精密微点阵坐标系、扫描光带、双层反向轨道校准环、景深分层的 4D 超立方体与径向光晕、游标扫描刻度尺与脉冲进度端点。",
+                "改动：版本号 0.4.10.5-r2（第 116 版）"));
+
+        ALL.add(new Entry(115, "0.4.10.5-r1",
+                "修复：**新版本网络异常与 DNS 兼容链路修复** —— 修复 `DshService` 注入 V8 堆上限时覆盖 `NODE_OPTIONS` 导致丢失 `--dns-result-order=ipv4first` 的回归，改由 `Env.mergeNodeOptions` 安全合并；正式版同步启用 `su-preload.cjs` 双栈 DNS 兜底（宿主 `/net/resolve`，覆盖私有 DNS / VPN / DNS64）与切网僵尸连接回收，过滤 `resolv.conf` 中的无效链路本地 `fe80::` 地址并保证前 3 槽必含可靠公共 DNS，且将 `/net/resolve` 迁入控制桥无阻塞快路径。",
+                "修复：**安卓 Web 通知桥（`window.Notification`）完全无效** —— 修正三个叠加缺陷：① Chromium WebView 默认自带空壳 `window.Notification`，旧垫片误判为已存在而跳过挂载，现改用 `__tdshBridge` 标记无条件接管并补齐 `EventTarget`、`close()` 与异步 `requestPermission()`；② 清单补齐 `POST_NOTIFICATIONS` 声明并改用 `NotificationManager.areNotificationsEnabled()` 判断权限（修复 `targetSdk 28` 在 Android 13+ 上 `checkSelfPermission` 恒拒的误判），未开权限时可直达系统通知设置页；③ 升级至 `IMPORTANCE_HIGH` 通知通道（支持横幅弹窗）并在 `onPageFinished` 兜底重注垫片（防 0.3.0 认证 303 重定向遗漏），同时控制桥新增 `/notify` 快路径供插件脚本调用。",
+                "改动：版本号 0.4.10.5-r1（第 115 版）"));
+
+        ALL.add(new Entry(114, "0.4.10.5",
+                "更新：**全面适配全新 DSH `0.3.0-rc.1` 内核（纯 Java 零 SIGBUS 660 包锁表）** —— 随包内核清单升级至 `0.3.0-rc.1`（`kernel-030-manifest.json`），自检新增 `node-addon-require-builtin-linux-arm64-gnu` 与 `rg` 可执行位修复；为超大可选组件（如 240 MB 的 `libreoffice-kit-linux-arm64-glibc`）增加低存储自动跳过与容错机制，确保老用户无损平滑升级且不丢容器数据。",
+                "新增：**为 DSH `0.3.0` 重大新能力补齐安卓原生接口** —— 关闭 WebView 媒体手势限制并加入 `AudioContext` 自动唤醒，原生支持官方朗读（`dsh-read-aloud-bundle`）流式 PCM 播放与官方语音输入（`dsh-experimental-voice-input-bundle`）麦克风收音；显式启用 Cookie 支持新 `dsh-host-authentication-token` 认证；新增 `window.Notification` 安卓系统通知桥（任务完成/审批提醒直达通知栏）、`navigator.share` 系统分享桥、`navigator.clipboard.writeText` 原生剪贴板兜底（远程连接复制登录链接不失败）以及 `Popover` 兼容垫片。",
+                "修复：**解决 `0.3.0` 原生响应式外壳与手机端补丁的潜在冲突，保证核心 UI 体验稳定** —— 适配 `0.3.0` 抽屉展开时 `[data-shell-leading]` 进入 `inert` 与多语言 `[data-sidebar-opener]`（打开直点稳定属性、关闭优先点 `[data-sidebar-mask]` 并隐藏重复按钮）；自动识别 `0.3.0` 全新 `[data-global-panel]`（连接器 / 插件市场 / 定时任务 / Agent 预设等）精确让出顶部安全区并挂载「‹ 返回」胶囊；适配新增悬浮会话面板 `[data-session-panel]` 窄屏防溢出与返回键分层关闭；原生兼容 `node:sqlite` 会话持久化与现有历史备份。内置插件升至 `dsh-mobile-ui@1.0.12`。",
+                "改动：版本号 0.4.10.5（第 114 版）"));
+
         ALL.add(new Entry(113, "0.4.10.4-r2",
                 "修复：**arm64 容器 apt 源错误导致 `apt-get install` 全部 404** —— 按 CPU 架构区分 `ubuntu-ports` 与 `ubuntu`，并在老容器启动前纯 Java 无损热修 `/etc/apt/sources.list.d/ubuntu.sources`，升级后无需重装容器即可正常安装 ffmpeg 等软件包。",
                 "修复：**真全屏壁纸覆盖（消除顶部黑条）、新增「顶部显示安全区」即时开关与第三方浮层自动避让/返回键逃生** —— 默认全屏壁纸穿透状态栏零黑条，同时前端自动将与状态栏重叠的第三方全屏浮层顶部按钮下移并支持手机返回键一键退出；在「设置 / 手机权限 → 外观」新增「顶部显示安全区」硬避让开关（即时生效、无需重启），彻底解决插件按钮与通知栏重叠；切回前台与焦点恢复时自动重刷状态栏图标明暗。",

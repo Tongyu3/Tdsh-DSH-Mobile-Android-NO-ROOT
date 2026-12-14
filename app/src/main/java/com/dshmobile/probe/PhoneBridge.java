@@ -262,6 +262,12 @@ public final class PhoneBridge {
         } else if ("/thinking".equals(path)) {
             // 思考流推送是高频纯内存更新：不占用 sInFlight 槽位、不计慢请求
             body = handleThinkingPush(p);
+        } else if ("/net/resolve".equals(path)) {
+            // 宿主 Android 系统 DNS 解析：快路径放行，绝不被 /watch /mic 等长操作占满 sInFlight 拖垮网络
+            body = handleNetResolve(ctx, p.get("host"), p.get("family"));
+        } else if ("/notify".equals(path)) {
+            // 宿主原生安卓通知快路径（供容器脚本/插件/通知桥直接向通知栏发可点击提醒）
+            body = handleNotifyBridge(ctx, p);
         } else {
             /*
              * 关键：dispatch 放到工作线程里跑，本线程最多等 timeoutMs。
@@ -1870,6 +1876,128 @@ public final class PhoneBridge {
                      + "提示: 连续截图请勿快于约 1~2fps（无障碍截图有系统节流，"
                      + "间隔小于 ~300ms 会静默丢帧）；要看一段就直接用 /watch。\n";
         }
+    }
+
+    /**
+     * 统一发一条原生安卓系统通知（供 WebView 通知桥与控制桥 /notify 共用）。
+     * 返回 {@code "OK:<id>"} 或 {@code "ERROR ..."}。
+     */
+    public static String postAppNotification(Context ctx, String title, String body, String tag) {
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager)
+                    ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return "ERROR NO_NM";
+            if (!nm.areNotificationsEnabled()) {
+                return "ERROR NOTIF_DISABLED";
+            }
+            final String chId = "dsh_web_notify_v2";
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                android.app.NotificationChannel ch = nm.getNotificationChannel(chId);
+                if (ch == null) {
+                    ch = new android.app.NotificationChannel(
+                            chId, "DSH 会话提醒",
+                            android.app.NotificationManager.IMPORTANCE_HIGH);
+                    ch.setDescription("DSH 任务完成、审批请求与新消息提醒");
+                    ch.enableVibration(true);
+                    nm.createNotificationChannel(ch);
+                }
+            }
+            android.content.Intent tap = new android.content.Intent(ctx, MainActivity.class);
+            tap.setFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int id = computeNotificationId(tag);
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                    ctx, 2001 + (id & 0xFF), tap,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+            @SuppressWarnings("deprecation")
+            android.app.Notification.Builder nb = android.os.Build.VERSION.SDK_INT >= 26
+                    ? new android.app.Notification.Builder(ctx, chId)
+                    : new android.app.Notification.Builder(ctx);
+            String safeTitle = (title == null || title.trim().isEmpty())
+                    ? (BuildConfig.IS_SU_EDITION ? "Tdsh—su" : "Tdsh") : title.trim();
+            String safeBody = body == null ? "" : body.trim();
+            nb.setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setColor(IconSwitcher.accentColor(ctx))
+                    .setContentTitle(safeTitle)
+                    .setContentText(safeBody)
+                    .setAutoCancel(true)
+                    .setWhen(System.currentTimeMillis())
+                    .setShowWhen(true)
+                    .setContentIntent(pi);
+            if (android.os.Build.VERSION.SDK_INT < 26) {
+                //noinspection deprecation
+                nb.setPriority(android.app.Notification.PRIORITY_HIGH);
+                //noinspection deprecation
+                nb.setDefaults(android.app.Notification.DEFAULT_ALL);
+            }
+            try {
+                int iconRes = IconSwitcher.iconRes(ctx);
+                if (iconRes != 0) {
+                    nb.setLargeIcon(android.graphics.drawable.Icon.createWithResource(ctx, iconRes));
+                }
+            } catch (Throwable ignore) { }
+            if (safeBody.length() > 36) {
+                nb.setStyle(new android.app.Notification.BigTextStyle().bigText(safeBody));
+            }
+            nm.notify(id, nb.build());
+            return "OK:" + id;
+        } catch (Throwable t) {
+            Log.w(TAG, "postAppNotification 失败", t);
+            return "ERROR " + t;
+        }
+    }
+
+    /** 取消指定 tag 或数字 id 的通知。 */
+    public static String cancelAppNotification(Context ctx, String tagOrId) {
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager)
+                    ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return "ERROR NO_NM";
+            if (tagOrId == null || tagOrId.trim().isEmpty()) return "OK";
+            String s = tagOrId.trim();
+            int id;
+            try {
+                id = Integer.parseInt(s);
+            } catch (NumberFormatException nfe) {
+                id = computeNotificationId(s);
+            }
+            nm.cancel(id);
+            return "OK";
+        } catch (Throwable t) {
+            return "ERROR " + t;
+        }
+    }
+
+    private static int computeNotificationId(String tag) {
+        if (tag != null && !tag.trim().isEmpty()) {
+            return 0x44530000 | (tag.trim().hashCode() & 0xFFFF);
+        }
+        return 0x44540000 | (int) (System.currentTimeMillis() & 0xFFFF);
+    }
+
+    private static String handleNotifyBridge(Context ctx, java.util.Map<String, String> p) {
+        String cancel = p.get("cancel");
+        if (cancel != null && !cancel.trim().isEmpty()) {
+            return cancelAppNotification(ctx, cancel) + "\n";
+        }
+        String title = p.get("title");
+        String body = p.get("body");
+        String tag = p.get("tag");
+        if ((title == null || title.isEmpty()) && (body == null || body.isEmpty())) {
+            String raw = p.get("__body");
+            if (raw != null && !raw.trim().isEmpty()) {
+                try {
+                    org.json.JSONObject o = new org.json.JSONObject(raw);
+                    title = o.optString("title", "");
+                    body = o.optString("body", "");
+                    tag = o.optString("tag", "");
+                } catch (Throwable ignore) {
+                    body = raw.trim();
+                }
+            }
+        }
+        return postAppNotification(ctx, title, body, tag) + "\n";
     }
 
     /**

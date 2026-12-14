@@ -46,9 +46,11 @@ import java.util.zip.GZIPInputStream;
 public final class PureKernelInstall {
 
     private static final String TAG = "DSH_PURE_KERNEL";
-    private static final String MANIFEST_ASSET = "kernel-rc5-manifest.json";
+    private static final String MANIFEST_ASSET = "kernel-030-manifest.json";
     private static final int WORKERS = 8;
     private static final int MAX_RETRIES = 4;
+    /** 超大可选组件（如 239 MB 的 LibreOfficeKit）低于该剩余空间时跳过，防止低存储机型升级失败。 */
+    private static final long OPTIONAL_MIN_FREE_BYTES = 600L * 1024L * 1024L;
 
     public interface ProgressListener {
         void onLine(String line);
@@ -70,9 +72,11 @@ public final class PureKernelInstall {
     private static final class PkgItem {
         final String dir;
         final String path;
-        PkgItem(String dir, String path) {
+        final boolean optional;
+        PkgItem(String dir, String path, boolean optional) {
             this.dir = dir;
             this.path = path;
+            this.optional = optional;
         }
     }
 
@@ -107,7 +111,8 @@ public final class PureKernelInstall {
                 JSONObject o = arr.getJSONObject(i);
                 String dir = o.getString("dir");
                 String path = o.getString("path");
-                items.add(new PkgItem(dir, path));
+                boolean opt = o.optBoolean("optional", false);
+                items.add(new PkgItem(dir, path, opt));
             }
         } catch (Throwable t) {
             return "读取内核清单失败：" + t;
@@ -118,15 +123,16 @@ public final class PureKernelInstall {
         frac(cb, 0.05f);
 
         // 2. 准备干净暂存目录（完全不碰正在使用的 liveNm）
-        File staging = new File(nodeLib, "node_modules.rc5-staging");
+        File staging = new File(nodeLib, "node_modules.k-staging");
         if (staging.exists()) KernelUpgrade.deleteDirAsync(staging);
-        staging = new File(nodeLib, "node_modules.rc5-staging-" + System.currentTimeMillis());
+        staging = new File(nodeLib, "node_modules.k-staging-" + System.currentTimeMillis());
         if (!staging.mkdirs()) return "无法创建暂存目录：" + staging.getAbsolutePath();
 
         final String[] registries = Region.npmRegistries(c);
         say(cb, "使用镜像源：" + registries[0] + "（失败自动切备用源）");
 
         final File stagingFinal = staging;
+        final long usableSpace = nodeLib.getUsableSpace();
         final int total = items.size();
         final AtomicInteger done = new AtomicInteger(0);
         final AtomicInteger lastReported = new AtomicInteger(0);
@@ -135,8 +141,26 @@ public final class PureKernelInstall {
         List<Future<String>> futures = new ArrayList<>(total);
         for (final PkgItem item : items) {
             futures.add(pool.submit((Callable<String>) () -> {
+                if (item.optional) {
+                    boolean skipForSu = BuildConfig.IS_SU_EDITION
+                            && item.dir.contains("libreoffice-kit-linux-arm64");
+                    boolean skipForSpace = usableSpace > 0 && usableSpace < OPTIONAL_MIN_FREE_BYTES;
+                    if (skipForSu || skipForSpace) {
+                        say(cb, "↷ 跳过可选大型组件：" + item.dir
+                                + (skipForSu ? "（极速直跑版按需省略以节省 240 MB 空间）" : "（剩余存储不足 600 MB）"));
+                        done.incrementAndGet();
+                        return null;
+                    }
+                }
                 String err = downloadAndExtract(item, stagingFinal, registries);
-                if (err != null) return item.dir + " -> " + err;
+                if (err != null) {
+                    if (item.optional) {
+                        say(cb, "⚠ 可选组件下载跳过（不影响核心运行）：" + item.dir + " -> " + err);
+                        done.incrementAndGet();
+                        return null;
+                    }
+                    return item.dir + " -> " + err;
+                }
                 int d = done.incrementAndGet();
                 int prev = lastReported.get();
                 if (d == total || (d - prev >= 25 && lastReported.compareAndSet(prev, d))) {
@@ -191,9 +215,11 @@ public final class PureKernelInstall {
             return "暂存目录切换失败（已回滚旧内核）";
         }
 
-        // 5. 补齐启动器与可执行位，然后做完整自检
+        // 5. 补齐启动器、可执行位与已知内核热修补，然后做完整自检
         KernelUpgrade.ensureDshLauncher(c);
         KernelUpgrade.repairExecBits(c);
+        int hotfixed = KernelUpgrade.applyKnownKernelHotfixes(c);
+        if (hotfixed > 0) say(cb, "已自动应用内核热修补（dsh-system-prompt order 补丁）");
         frac(cb, 0.90f);
 
         String nowVer = KernelUpgrade.installedVersion(c);
@@ -264,8 +290,9 @@ public final class PureKernelInstall {
                 URL u = new URL(urlStr);
                 conn = (HttpURLConnection) u.openConnection();
                 conn.setInstanceFollowRedirects(true);
+                int readMs = item.optional ? 180_000 : 60_000;
                 conn.setConnectTimeout(15_000);
-                conn.setReadTimeout(45_000);
+                conn.setReadTimeout(readMs);
                 conn.setRequestProperty("User-Agent", "Tdsh-PureKernel/1.0");
                 int code = conn.getResponseCode();
                 if (code >= 300 && code < 400) {
@@ -274,7 +301,7 @@ public final class PureKernelInstall {
                     if (loc == null || loc.isEmpty()) throw new IOException("重定向无 Location");
                     conn = (HttpURLConnection) new URL(loc).openConnection();
                     conn.setConnectTimeout(15_000);
-                    conn.setReadTimeout(45_000);
+                    conn.setReadTimeout(readMs);
                     code = conn.getResponseCode();
                 }
                 if (code != 200) throw new IOException("HTTP " + code + " (" + urlStr + ")");
@@ -316,6 +343,7 @@ public final class PureKernelInstall {
                         int mode = entry.getMode() & 0777;
                         boolean needExec = (mode & 0111) != 0
                                 || out.getName().equals("spawn-helper")
+                                || out.getName().equals("rg")
                                 || out.getName().endsWith(".node");
                         if (needExec) {
                             try { android.system.Os.chmod(out.getAbsolutePath(), mode != 0 ? (mode | 0111) : 0755); } catch (Throwable ignore) { }

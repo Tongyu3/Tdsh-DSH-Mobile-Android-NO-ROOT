@@ -529,6 +529,60 @@ public final class Ui {
     }
 
     /**
+     * 为独立原生页面（scaffold / fixedPage / page）启用边到边并按真实 WindowInsets 避让
+     * 状态栏、刘海/挖孔、导航栏与软键盘。
+     *
+     * <p>API 30+ 显式设 {@code setDecorFitsSystemWindows(false)} + 透明系统栏 + Decor 底色 BG，
+     * 再用 {@code Type.statusBars() | displayCutout() | navigationBars() | ime()} 精确补齐内边距，
+     * 彻底杜绝 Android 15/16 及各 OEM ROM 顶部超状态栏被裁切，且绝不出现双倍留白或顶部黑带。
+     */
+    private static void applyEdgeToEdgePage(android.app.Activity a, View target,
+                                            int baseL, int baseT, int baseR, int baseB) {
+        if (a == null || target == null) return;
+        target.setPadding(baseL, baseT, baseR, baseB);
+        if (android.os.Build.VERSION.SDK_INT < 30) return;
+        try {
+            android.view.Window w = a.getWindow();
+            if (w != null) {
+                w.setDecorFitsSystemWindows(false);
+                w.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+                w.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+                android.view.View dv = w.getDecorView();
+                if (dv != null) {
+                    dv.setBackgroundColor(BG);
+                    android.view.WindowInsetsController ctrl = dv.getWindowInsetsController();
+                    if (ctrl != null) {
+                        int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                        ctrl.setSystemBarsAppearance(light ? mask : 0, mask);
+                    }
+                }
+            }
+            if (target instanceof ViewGroup) {
+                ((ViewGroup) target).setClipToPadding(false);
+            }
+            int fallbackTop = 0;
+            try {
+                int id = a.getResources().getIdentifier("status_bar_height", "dimen", "android");
+                if (id > 0) fallbackTop = a.getResources().getDimensionPixelSize(id);
+            } catch (Throwable ignore) { }
+            if (fallbackTop > 0) {
+                target.setPadding(baseL, baseT + fallbackTop, baseR, baseB);
+            }
+            target.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets sys = insets.getInsets(
+                        android.view.WindowInsets.Type.statusBars()
+                                | android.view.WindowInsets.Type.displayCutout()
+                                | android.view.WindowInsets.Type.navigationBars()
+                                | android.view.WindowInsets.Type.ime());
+                v.setPadding(baseL + sys.left, baseT + sys.top, baseR + sys.right, baseB + sys.bottom);
+                return insets;
+            });
+            target.requestApplyInsets();
+        } catch (Throwable ignore) { }
+    }
+
+    /**
      * 新版页面骨架：可滚动 + 返回胶囊 + 22sp 大标题 + 一行副标题，左右 16dp。
      * 和旧的 {@link #page} 并存；往返回的容器里 addView 即可。
      */
@@ -544,6 +598,7 @@ public final class Ui {
         if (back != null) root.addView(backChip(a, back));
         if (title != null) root.addView(pageHeader(a, title, subtitle));
         a.setContentView(scroll);
+        applyEdgeToEdgePage(a, scroll, 0, 0, 0, 0);
         return root;
     }
 
@@ -556,10 +611,12 @@ public final class Ui {
         LinearLayout root = new LinearLayout(a);
         root.setBackgroundColor(BG);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(a, 16), dp(a, 12), dp(a, 16), dp(a, 12));
+        int h = dp(a, 16), v = dp(a, 12);
+        root.setPadding(h, v, h, v);
         if (back != null) root.addView(backChip(a, back));
         if (title != null) root.addView(pageHeader(a, title, subtitle));
         a.setContentView(root);
+        applyEdgeToEdgePage(a, root, h, v, h, v);
         return root;
     }
 
@@ -660,6 +717,7 @@ public final class Ui {
         }
 
         a.setContentView(scroll);
+        applyEdgeToEdgePage(a, scroll, 0, 0, 0, 0);
         return root;
     }
 

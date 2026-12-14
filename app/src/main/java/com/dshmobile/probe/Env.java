@@ -421,23 +421,128 @@ public final class Env {
         }
     }
 
+    /**
+     * 安全合并两段 {@code NODE_OPTIONS}，避免后写入的参数（如 {@code --max-old-space-size}）
+     * 覆盖掉先前注入的 {@code --require=.../su-preload.cjs} 或 {@code --dns-result-order=ipv4first}。
+     *
+     * <p>规则：
+     * <ul>
+     *   <li>保留原有所有 token 顺序；</li>
+     *   <li>若两段都带 {@code --max-old-space-size=...} 或 {@code --dns-result-order=...}，以 {@code extraOpts} 覆盖旧值；</li>
+     *   <li>完全相同的 token 去重，绝不丢弃任何 {@code --require=} 预加载脚本。</li>
+     * </ul>
+     */
+    public static String mergeNodeOptions(String baseOpts, String extraOpts) {
+        java.util.ArrayList<String> tokens = new java.util.ArrayList<>();
+        appendNodeOptionTokens(tokens, baseOpts, false);
+        appendNodeOptionTokens(tokens, extraOpts, true);
+        StringBuilder sb = new StringBuilder();
+        for (String t : tokens) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(t);
+        }
+        return sb.toString();
+    }
+
+    private static void appendNodeOptionTokens(java.util.List<String> out, String raw, boolean replaceKeyed) {
+        if (raw == null || raw.trim().isEmpty()) return;
+        for (String tok : raw.trim().split("\\s+")) {
+            if (tok.isEmpty()) continue;
+            if (replaceKeyed) {
+                String prefix = null;
+                if (tok.startsWith("--max-old-space-size=")) prefix = "--max-old-space-size=";
+                else if (tok.startsWith("--dns-result-order=")) prefix = "--dns-result-order=";
+                if (prefix != null) {
+                    for (int i = out.size() - 1; i >= 0; i--) {
+                        if (out.get(i).startsWith(prefix)) out.remove(i);
+                    }
+                }
+            }
+            if (!out.contains(tok)) out.add(tok);
+        }
+    }
+
+    /**
+     * 为正式版（proot）同步预加载脚本 {@code assets/su-preload.cjs} 到 {@code rootfs/etc/su-preload.cjs}。
+     * 仅在缺失或字节长度变化时写入（~1 ms），供容器内 Node 启用双栈 DNS 兜底（宿主 /net/resolve）
+     * 与切网僵尸连接回收（模块 1/4 在非裸机模式下自动跳过，不影响 proot 文件系统）。
+     */
+    public static boolean ensurePreload(Context c, File base) {
+        try {
+            File dst = new File(base, "rootfs/etc/su-preload.cjs");
+            byte[] data;
+            try (InputStream in = c.getAssets().open("su-preload.cjs");
+                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(32768)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                data = bos.toByteArray();
+            }
+            if (dst.isFile() && dst.length() == data.length) {
+                boolean same = true;
+                try (FileInputStream fis = new FileInputStream(dst)) {
+                    byte[] cur = new byte[data.length];
+                    int off = 0, r;
+                    while (off < cur.length && (r = fis.read(cur, off, cur.length - off)) > 0) off += r;
+                    if (off != data.length) same = false;
+                    else {
+                        for (int i = 0; i < data.length; i++) {
+                            if (cur[i] != data[i]) { same = false; break; }
+                        }
+                    }
+                }
+                if (same) return true;
+            }
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.isDirectory()) //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            File tmp = new File(dst.getAbsolutePath() + ".tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(data);
+                fos.flush();
+            }
+            if (!tmp.renameTo(dst)) {
+                try (FileOutputStream fos = new FileOutputStream(dst)) {
+                    fos.write(data);
+                    fos.flush();
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            try { Os.chmod(dst.getAbsolutePath(), 0644); } catch (Throwable ignore) { }
+            return true;
+        } catch (Throwable t) {
+            android.util.Log.w("DSH_ENV", "同步 su-preload.cjs 失败", t);
+            return false;
+        }
+    }
+
     public static String[] dshWebCommand(File base, String apiKey, String phoneTokenDir,
                                         java.util.List<String> extraEnv) {
+        return dshWebCommand(null, base, apiKey, phoneTokenDir, extraEnv, recommendedNodeHeapMb());
+    }
+
+    public static String[] dshWebCommand(Context ctx, File base, String apiKey, String phoneTokenDir,
+                                        java.util.List<String> extraEnv, int heapMb) {
         java.util.List<String> extra = new java.util.ArrayList<>();
         extra.add("--no-open");
         extra.add("--port"); extra.add(String.valueOf(sPort));
-        /*
-         * 非密钥运行时优化参数直接进 env -i（不走 .env-launch + /usr/bin/bash -c 包装），
-         * 同时跳过 --max-semi-space-size=32（实测该参数会拖慢 V8 冷启动约 10 秒）：
-         *   · --max-old-space-size 按内存动态封顶，防止 Node 堆无限膨胀顶满 ZRAM swap；
-         *   · --dns-result-order=ipv4first 消除国内网络 IPv6 DNS 回退等待；
-         *   · UV_THREADPOOL_SIZE=4 降低 proot ptrace 多线程竞争与发热。
-         */
+        int safeHeap = heapMb >= 512 ? heapMb : recommendedNodeHeapMb();
+        String nodeOpts = "--max-old-space-size=" + safeHeap + " --dns-result-order=ipv4first";
+        File preloadHost = new File(base, "rootfs/etc/su-preload.cjs");
+        if (preloadHost.isFile() && preloadHost.length() > 0) {
+            nodeOpts = mergeNodeOptions(nodeOpts, "--require=/etc/su-preload.cjs");
+        }
         java.util.List<String> runtimeEnv = new java.util.ArrayList<>();
-        runtimeEnv.add("NODE_OPTIONS=--max-old-space-size=" + recommendedNodeHeapMb()
-                + " --dns-result-order=ipv4first");
+        runtimeEnv.add("NODE_OPTIONS=" + nodeOpts);
+        runtimeEnv.add("UV_USE_IO_URING=0");
         runtimeEnv.add("UV_THREADPOOL_SIZE=4");
         runtimeEnv.add("NO_UPDATE_NOTIFIER=1");
+        runtimeEnv.add("TDSH_DNS_MODE=" + (ctx != null ? NetworkEpochMonitor.dnsMode(ctx) : NetworkEpochMonitor.DNS_AUTO));
+        runtimeEnv.add("TDSH_NET_EPOCH=" + ((ctx == null || NetworkEpochMonitor.isNetEpochEnabled(ctx)) ? "1" : "0"));
+        runtimeEnv.add("TDSH_NET_EPOCH_FILE=/run/dsh-network/epoch");
+        runtimeEnv.add("DSH_PHONE_PORT=" + PhoneBridge.PORT);
+        runtimeEnv.add("DSH_PHONE_TOKEN_FILE=/run/dsh-phone/token");
         return dshCommand(base, apiKey, phoneTokenDir, extra, extraEnv, runtimeEnv);
     }
 
@@ -543,7 +648,8 @@ public final class Env {
         a.add(new File(base, "proot").getAbsolutePath());
         a.add("-r"); a.add(new File(base, "rootfs").getAbsolutePath());
         a.add("-0");                       // 伪装成 root
-        a.add("-w"); a.add(WORKSPACE);     // 工作目录 = 手机共享存储里的 dsh 文件夹
+        String workDir = (new File(WORKSPACE).isDirectory()) ? WORKSPACE : "/root";
+        a.add("-w"); a.add(workDir);       // 工作目录 = 手机共享存储里的 dsh 文件夹（不可达时兜底 /root）
         /*
          * ★ 必须加 --link2symlink：
          *   Android 自 6.0 起通过 SELinux 禁止普通 App 创建硬链接
@@ -599,10 +705,16 @@ public final class Env {
             }
         } catch (Throwable ignore) { }
         a.add("NODE_COMPILE_CACHE=/root/.dsh/.node-compile-cache");
+        String mergedNodeOpts = null;
         if (publicEnv != null) {
             for (String kv : publicEnv) {
                 if (kv == null || kv.trim().isEmpty()) continue;
-                a.add(kv.trim());
+                String trimmed = kv.trim();
+                if (trimmed.startsWith("NODE_OPTIONS=")) {
+                    mergedNodeOpts = mergeNodeOptions(mergedNodeOpts, trimmed.substring("NODE_OPTIONS=".length()));
+                } else {
+                    a.add(trimmed);
+                }
             }
         }
         /*
@@ -639,12 +751,20 @@ public final class Env {
         if (apiKey != null && !apiKey.trim().isEmpty()) {
             envPairs.add("DEEPSEEK_API_KEY=" + apiKey.trim());
         }
-        // 中转站的密钥（见上面那段说明）：同样走这个文件
+        // 中转站的密钥（见上面那段说明）：同样走这个文件；若混入 NODE_OPTIONS 则合并而不覆盖
         if (extraEnv != null) {
             for (String kv : extraEnv) {
                 if (kv == null || kv.trim().isEmpty()) continue;
-                envPairs.add(kv.trim());
+                String trimmed = kv.trim();
+                if (trimmed.startsWith("NODE_OPTIONS=")) {
+                    mergedNodeOpts = mergeNodeOptions(mergedNodeOpts, trimmed.substring("NODE_OPTIONS=".length()));
+                } else {
+                    envPairs.add(trimmed);
+                }
             }
+        }
+        if (mergedNodeOpts != null && !mergedNodeOpts.isEmpty()) {
+            a.add("NODE_OPTIONS=" + mergedNodeOpts);
         }
         boolean wrapped = !envPairs.isEmpty() && writeLaunchEnv(base, envPairs);
         if (wrapped) {
@@ -729,28 +849,51 @@ public final class Env {
      */
     public static String[] containerCommandDetached(File base, String apiKey, String tokenDir,
                                                     String exe, java.util.List<String> args) {
-        String[] full = containerCommand(base, apiKey, tokenDir, exe, args);
+        return containerCommandDetached(base, apiKey, tokenDir, exe, args, null);
+    }
+
+    public static String[] containerCommandDetached(File base, String apiKey, String tokenDir,
+                                                    String exe, java.util.List<String> args,
+                                                    java.util.List<String> publicEnv) {
+        String[] full = containerCommand(base, apiKey, tokenDir, exe, args, null, publicEnv);
         java.util.ArrayList<String> out = new java.util.ArrayList<>();
-        for (String s : full) {
-            if (!"--kill-on-exit".equals(s)) out.add(s);
+        for (int i = 0; i < full.length; i++) {
+            String s = full[i];
+            if ("--kill-on-exit".equals(s)) continue;
+            if ("-w".equals(s) && i + 1 < full.length) {
+                out.add("-w");
+                out.add("/root");
+                i++;
+                continue;
+            }
+            out.add(s);
         }
         return out.toArray(new String[0]);
     }
 
+    /** 容器命令执行详细结果（供容器终端显示退出码与精准失败原因）。 */
+    public static final class ExecResult {
+        public final String output;
+        public final int exitCode;
+        public final boolean timedOut;
+        public final String error;
+
+        public ExecResult(String output, int exitCode, boolean timedOut, String error) {
+            this.output = output;
+            this.exitCode = exitCode;
+            this.timedOut = timedOut;
+            this.error = error;
+        }
+    }
+
     /**
-     * 在容器里跑一段 shell，把输出取回来（**有界超时**）。
-     *
-     * <p>抽出来是因为现在有两处需要它：常驻服务的启停检查，和内核升级
-     * （{@code npm install -g}）。以前这段逻辑散在 Services 里，
-     * 升级那块再抄一份就会出现"两处 proot 参数不一致"的问题。
-     *
-     * @param timeoutMs 超时上限；到点就 destroy，绝不无限等
-     * @param onLine    每读到一行回调一次（可为 null），用来做进度显示
-     * @return 输出文本；起不来或超时返回 null
+     * 在容器里跑一段 shell，返回完整输出、退出码与失败原因（支持外部取消）。
      */
-    public static String execInContainer(android.content.Context c, String script,
-                                         long timeoutMs,
-                                         java.util.function.Consumer<String> onLine) {
+    public static ExecResult execInContainerDetailed(
+            android.content.Context c, String script,
+            long timeoutMs,
+            java.util.function.Consumer<String> onLine,
+            java.util.concurrent.atomic.AtomicReference<Process> activeProc) {
         try {
             File base = base(c);
             String tokenDir = PhoneBridge.tokenDir(c);
@@ -759,13 +902,40 @@ public final class Env {
             if (IS_SU) {
                 pb = SuRuntime.buildDirectShellProcess(c, base, script, tokenDir, apiKey);
             } else {
+                File rfTmp = new File(base, "rootfs/tmp");
+                if (!rfTmp.isDirectory()) //noinspection ResultOfMethodCallIgnored
+                    rfTmp.mkdirs();
+                File rfRoot = new File(base, "rootfs/root");
+                if (!rfRoot.isDirectory()) //noinspection ResultOfMethodCallIgnored
+                    rfRoot.mkdirs();
+                String libDir = prepareProot(c, base);
+                ensurePreload(c, base);
+                NetworkEpochMonitor.syncDnsFromSystem(c, base);
+
+                java.util.List<String> runtimeEnv = new java.util.ArrayList<>();
+                String nodeOpts = "--dns-result-order=ipv4first";
+                File preloadHost = new File(base, "rootfs/etc/su-preload.cjs");
+                if (preloadHost.isFile() && preloadHost.length() > 0) {
+                    nodeOpts = mergeNodeOptions(nodeOpts, "--require=/etc/su-preload.cjs");
+                }
+                runtimeEnv.add("NODE_OPTIONS=" + nodeOpts);
+                runtimeEnv.add("UV_USE_IO_URING=0");
+                runtimeEnv.add("UV_THREADPOOL_SIZE=4");
+                runtimeEnv.add("NO_UPDATE_NOTIFIER=1");
+                runtimeEnv.add("TDSH_DNS_MODE=" + NetworkEpochMonitor.dnsMode(c));
+                runtimeEnv.add("TDSH_NET_EPOCH=" + (NetworkEpochMonitor.isNetEpochEnabled(c) ? "1" : "0"));
+                runtimeEnv.add("TDSH_NET_EPOCH_FILE=/run/dsh-network/epoch");
+                runtimeEnv.add("DSH_PHONE_PORT=" + PhoneBridge.PORT);
+                runtimeEnv.add("DSH_PHONE_TOKEN_FILE=/run/dsh-phone/token");
+
                 java.util.List<String> args = new java.util.ArrayList<>();
-                args.add("-lc");
+                args.add("-c");
                 args.add(script);
-                String[] cmd = containerCommandDetached(base, apiKey, tokenDir, "/usr/bin/bash", args);
-                pb = buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
+                String[] cmd = containerCommandDetached(base, apiKey, tokenDir, "/usr/bin/bash", args, runtimeEnv);
+                pb = buildProcess(base, cmd, libDir);
             }
             final Process p = pb.start();
+            if (activeProc != null) activeProc.set(p);
             final StringBuilder sb = new StringBuilder();
             Thread reader = new Thread(() -> {
                 try {
@@ -784,17 +954,43 @@ public final class Env {
             }, "dsh-exec-out");
             reader.setDaemon(true);
             reader.start();
-            if (!Proc.waitFor(p, timeoutMs)) {
-                p.destroy();
-                android.util.Log.w("DSH_ENV", "容器命令超时（" + timeoutMs + "ms）");
-                return null;
+            try {
+                if (!Proc.waitFor(p, timeoutMs)) {
+                    p.destroy();
+                    android.util.Log.w("DSH_ENV", "容器命令超时（" + timeoutMs + "ms）");
+                    reader.join(1000L);
+                    synchronized (sb) {
+                        return new ExecResult(sb.toString(), -1, true, "命令超时（" + (timeoutMs / 1000) + " 秒）");
+                    }
+                }
+                reader.join(2000L);
+                int code = 0;
+                try { code = p.exitValue(); } catch (Throwable ignore) { }
+                synchronized (sb) {
+                    return new ExecResult(sb.toString(), code, false, null);
+                }
+            } finally {
+                if (activeProc != null) activeProc.compareAndSet(p, null);
             }
-            reader.join(2000L);
-            synchronized (sb) { return sb.toString(); }
         } catch (Throwable t) {
             android.util.Log.w("DSH_ENV", "容器命令失败", t);
-            return null;
+            return new ExecResult(null, -1, false, t.getClass().getSimpleName() + ": " + t.getMessage());
         }
+    }
+
+    /**
+     * 在容器里跑一段 shell，把输出取回来（**有界超时**）。
+     *
+     * @param timeoutMs 超时上限；到点就 destroy，绝不无限等
+     * @param onLine    每读到一行回调一次（可为 null），用来做进度显示
+     * @return 输出文本；起不来或超时返回 null
+     */
+    public static String execInContainer(android.content.Context c, String script,
+                                         long timeoutMs,
+                                         java.util.function.Consumer<String> onLine) {
+        ExecResult r = execInContainerDetailed(c, script, timeoutMs, onLine, null);
+        if (r == null || r.timedOut || r.error != null) return null;
+        return r.output;
     }
 
     /**
@@ -1007,7 +1203,7 @@ public final class Env {
      * <p>兜底：插件没装/没加载时，App 仍会在 onPageFinished 里注入同一份补丁；
      * 两条路以 {@code window.__dshMobileUiActive} 互斥，不会重复注册监听器。
      */
-    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.11.tgz";
+    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.12.tgz";
     public static final String MOBILE_UI_NAME = "dsh-mobile-ui";
     /** Tdsh—su 专属：跨网端到端加密双向远程遥控插件（仅打包在 app/src/su/assets/，主版 tdsh 不包含）。 */
     public static final String ANYWHERE_TGZ = "dsh-anywhere-1.2.3.tgz";

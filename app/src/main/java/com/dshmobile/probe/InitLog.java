@@ -32,8 +32,9 @@ final class InitLog {
 
     /**
      * 均衡现代感初始化主屏（顶部品牌徽章 + 三阶段步骤条与进度条 + 迷你终端日志窗 + 等宽操作栏 + 底部说明）。
+     * 外层套可滚动容器，确保小屏或报错卡片展开时顶部绝不向上越过状态栏。
      */
-    static LinearLayout buildCompactPanel(
+    static View buildCompactPanel(
             Context c, android.widget.ScrollView outputScroll, TextView out,
             TextView statusBar, final View retry,
             Runnable onRestart, Runnable onTerminal, Runnable onSettings,
@@ -341,7 +342,16 @@ final class InitLog {
             InitUi.progress(statusBar, 0.14f, light);
         }
 
-        return backdrop;
+        // 外层包一层 fillViewport ScrollView，防止内容偏高时顶部越出状态栏区域
+        android.widget.ScrollView host = new android.widget.ScrollView(c);
+        host.setBackgroundColor(base);
+        host.setFillViewport(true);
+        host.setClipToPadding(false);
+        host.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        host.setVerticalScrollBarEnabled(false);
+        host.addView(backdrop, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return host;
     }
 
     private static TextView metaChip(Context c, String text, int base, int color,

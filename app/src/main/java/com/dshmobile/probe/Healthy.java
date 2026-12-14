@@ -281,6 +281,7 @@ public final class Healthy {
         java.util.List<String> miss = KernelUpgrade.missingNestedPackages(c);
         if (!miss.isEmpty()) return "内核子包不全（缺 " + miss.size() + " 个），不拿它当底";
         if (!new File(src, "dsh/lib/bin.js").isFile()) return "内核入口 dsh/lib/bin.js 缺失，不拿它当底";
+        try { KernelUpgrade.applyKnownKernelHotfixes(c); } catch (Throwable ignore) { }
         try {
             if (ver.equals(prefs(c).getString(KEY_SNAP_KERNEL, ""))) {
                 File stamp = kernelStamp(c);
@@ -343,7 +344,10 @@ public final class Healthy {
             if (parent != null) //noinspection ResultOfMethodCallIgnored
                 parent.mkdirs();
             int files = copyTree(bak, dst);
-            say(log, "     · 已恢复 " + files + " 个文件");
+            KernelUpgrade.ensureDshLauncher(c);
+            KernelUpgrade.repairExecBits(c);
+            KernelUpgrade.applyKnownKernelHotfixes(c);
+            say(log, "     · 已恢复 " + files + " 个文件（已同步可执行位与内核热修补）");
             return null;
         } catch (Throwable t) {
             android.util.Log.w(TAG, "内核快照恢复失败", t);

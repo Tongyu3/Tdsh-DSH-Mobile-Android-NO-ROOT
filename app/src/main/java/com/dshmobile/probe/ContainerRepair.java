@@ -98,30 +98,88 @@ public final class ContainerRepair {
             s.warn++;
         }
 
-        // ② rootfs 还在不在（纯本地文件检查，不需要容器能跑）
+        // ② 运行时与 rootfs 自愈（纯 Java 本地检查与修复，不依赖容器已能跑）
         File base = Env.base(app);
         File rootfs = new File(base, "rootfs");
-        boolean hasShell = new File(rootfs, "usr/bin/bash").exists()
-                || new File(rootfs, "bin/bash").exists();
-        if (!hasShell) {
-            say(log, "② rootfs：❌ 找不到 /bin/bash —— 容器文件系统本身不在了，这里修不了");
-            say(log, "   → 回 App 初始化页点「重试」会重新下载安装（历史对话会先备份一次，见 ①）");
-            s.failed++;
-            s.containerOk = false;
-            return s;
+        if (Env.IS_SU) {
+            try {
+                if (!SuRuntime.isGlibcReady(base) || !new File(rootfs, "bin/bash").isFile()) {
+                    say(log, "② 运行时：🔧 精简 glibc 或包装脚本缺失，正在原地重建…");
+                    SuRuntime.ensureRuntime(app, base);
+                    s.fixed++;
+                } else {
+                    SuRuntime.ensureRuntime(app, base);
+                }
+            } catch (Throwable t) {
+                say(log, "② 运行时：❌ 重建精简 glibc 失败：" + t);
+                s.failed++;
+                s.containerOk = false;
+                return s;
+            }
+            if (!SuRuntime.isGlibcReady(base)) {
+                say(log, "② 运行时：❌ 精简 glibc 仍未就绪，请回初始化页点「重试」");
+                s.failed++;
+                s.containerOk = false;
+                return s;
+            }
+            say(log, "② 运行时：✅ 零 proot 精简 glibc + 包装脚本就绪（" + rootfs.getAbsolutePath() + "）");
+        } else {
+            boolean hasShell = new File(rootfs, "usr/bin/bash").exists()
+                    || new File(rootfs, "bin/bash").exists();
+            if (!hasShell) {
+                say(log, "② rootfs：❌ 找不到 /bin/bash —— 容器文件系统本身不在了，这里修不了");
+                say(log, "   → 回 App 初始化页点「重试」会重新下载安装（历史对话会先备份一次，见 ①）");
+                s.failed++;
+                s.containerOk = false;
+                return s;
+            }
+            try {
+                Env.prepareProot(app, base);
+                Env.ensurePreload(app, base);
+            } catch (Throwable t) {
+                say(log, "② proot：⚠️ 刷新 proot/预加载失败：" + t);
+                s.warn++;
+            }
+            say(log, "② rootfs：✅ 存在且 proot 已就绪（" + rootfs.getAbsolutePath() + "）");
         }
-        say(log, "② rootfs：✅ 存在（" + rootfs.getAbsolutePath() + "）");
 
-        // ③ 容器能不能真的执行命令
+        // 执行前先做纯 Java 预修：清陈旧锁、补可执行位、应用已知内核热修补、同步系统 DNS
+        try {
+            int locks = Env.cleanStaleLocks(base);
+            if (locks > 0) {
+                s.fixed++;
+                say(log, "   · 🔧 已清理陈旧锁文件 " + locks + " 个");
+            }
+        } catch (Throwable ignore) { }
+        try {
+            KernelUpgrade.ensureDshLauncher(app);
+            int bits = KernelUpgrade.repairExecBits(app);
+            if (bits > 0) {
+                s.fixed++;
+                say(log, "   · 🔧 已修复可执行权限位 " + bits + " 个");
+            }
+            int hotfixed = KernelUpgrade.applyKnownKernelHotfixes(app);
+            if (hotfixed > 0) {
+                s.fixed++;
+                say(log, "   · 🔧 已应用内核热修补（dsh-system-prompt order 兼容补丁）");
+            }
+            NetworkEpochMonitor.syncDnsFromSystem(app, base);
+        } catch (Throwable ignore) { }
+
+        // ③ 容器能不能真的执行命令（首次失败自动做一次运行时自愈并重试）
         String probe = sh(app, "echo __REPAIR_OK__", T);
         if (probe == null || !probe.contains("__REPAIR_OK__")) {
-            say(log, "③ 执行探测：❌ 起不来（proot/bash 没跑通）");
+            say(log, "③ 执行探测：⚠️ 首次探测未通过（" + safe(probe) + "），尝试原地重建运行时后重试…");
+            try {
+                if (Env.IS_SU) SuRuntime.ensureRuntime(app, base);
+                else Env.prepareProot(app, base);
+                KernelUpgrade.repairExecBits(app);
+                probe = sh(app, "echo __REPAIR_OK__", T);
+            } catch (Throwable ignore) { }
+        }
+        if (probe == null || !probe.contains("__REPAIR_OK__")) {
+            say(log, "③ 执行探测：❌ 仍起不来（" + (Env.IS_SU ? "glibc/bash" : "proot/bash") + " 没跑通：" + safe(probe) + "）");
             say(log, "   → 先确定 App 有「存储/所有文件」权限；还不行就回初始化页重试");
-            /*
-             * 仍然把钩子体检跑一遍：它不依赖 proot。
-             * "容器起不来"和"钩子断了"经常同时发生，而且往往是钩子断了才起不来
-             * （profile 的 package.json 坏掉时 dsh 直接退出）。
-             */
             say(log, "   → 顺带做一次钩子体检（不需要容器能跑）：");
             Hooks.Report hr = Hooks.ensure(app, line -> say(log, line));
             s.hooksOk = hr.failed == 0;
@@ -136,7 +194,7 @@ public final class ContainerRepair {
             return s;
         }
         s.containerOk = true;
-        say(log, "③ 执行探测：✅ 容器能跑命令");
+        say(log, "③ 执行探测：✅ 容器能正常执行命令");
 
         // ④ 目录与权限（只改属性，不碰内容）
         String permCmd = Env.IS_SU
@@ -163,19 +221,23 @@ public final class ContainerRepair {
             say(log, "④ 目录权限：❌ 校正后仍不可写 —— 可能是存储权限没给，或 rootfs 权限位彻底乱了");
         }
 
-        // ⑤ DNS（只在 resolv.conf 为空时补；有自己的配置就不动）
-        String resolvTarget = Env.IS_SU ? "\"$TDSH_RESOLV_FILE\"" : "/etc/resolv.conf";
-        String dns = sh(app, "if [ -s " + resolvTarget + " ]; then echo \"DNS_KEEP:$(head -n1 " + resolvTarget + ")\";"
-                + " else printf 'nameserver 223.5.5.5\\nnameserver 1.1.1.1\\n' > " + resolvTarget + " 2>/dev/null"
-                + " && echo DNS_FIXED || echo DNS_FAIL; fi", T);
-        if (dns != null && dns.contains("DNS_KEEP")) {
-            say(log, "⑤ DNS：✅ 已有配置，未改动（" + trim(dns) + "）");
-        } else if (dns != null && dns.contains("DNS_FIXED")) {
-            s.fixed++;
-            say(log, "⑤ DNS：🔧 /etc/resolv.conf 原本是空的，已补上公共 DNS");
+        // ⑤ DNS 与网络预加载（自动同步 Android 实时 DNS + 刷新 su-preload.cjs）
+        Env.ensurePreload(app, base);
+        NetworkEpochMonitor.syncDnsFromSystem(app, base);
+        File resolvFile = NetworkEpochMonitor.resolvFile(base);
+        if (resolvFile.isFile() && resolvFile.length() > 0) {
+            say(log, "⑤ DNS 与网络：✅ 已同步系统 DNS 与预加载（" + firstLine(Env.readFileText(resolvFile)) + "）");
         } else {
-            s.warn++;
-            say(log, "⑤ DNS：⚠️ 补不上（离线时连不上网属正常，先看 App 有没有网络权限）");
+            String resolvTarget = Env.IS_SU ? "\"$TDSH_RESOLV_FILE\"" : "/etc/resolv.conf";
+            String dns = sh(app, "printf 'nameserver 223.5.5.5\\nnameserver 1.1.1.1\\n' > " + resolvTarget
+                    + " 2>/dev/null && echo DNS_FIXED || echo DNS_FAIL", T);
+            if (dns != null && dns.contains("DNS_FIXED")) {
+                s.fixed++;
+                say(log, "⑤ DNS 与网络：🔧 resolv.conf 原本为空，已补上公共 DNS");
+            } else {
+                s.warn++;
+                say(log, "⑤ DNS 与网络：⚠️ 补不上（离线时属正常，先确认 App 网络权限）");
+            }
         }
 
         // ⑥ Node
@@ -196,120 +258,137 @@ public final class ContainerRepair {
         if (hr.failed > 0) s.failed++;
         Surface.emitAndFlush(app, "repair", "钩子体检：" + hr.oneLine());
 
-        // ⑧ 内核
-        String dshVerCmd = Env.IS_SU ? "dsh --version 2>&1 | head -n3" : ("/opt/" + Env.NODE_DIR + "/bin/dsh --version 2>&1 | head -n3");
+        // ⑧ 内核（兼容 0.2.x / 0.3.x 及未来任意语义化版本，不再硬编码 0.2.）
+        String dshVerCmd = Env.IS_SU
+                ? "dsh --version 2>&1 | head -n5"
+                : ("/opt/" + Env.NODE_DIR + "/bin/dsh --version 2>&1 | head -n5");
         String kver = KernelUpgrade.installedVersion(app);
+        java.util.List<String> missPkgs = KernelUpgrade.missingNestedPackages(app);
         String kout = trim(sh(app, dshVerCmd, 3 * 60 * 1000L));
-        boolean kRuns = kout != null && kout.contains("0.2.");
+        String parsedVer = KernelUpgrade.extractVersionFromOutput(kout);
+        boolean kRuns = parsedVer != null && missPkgs.isEmpty();
         s.kernelOk = kRuns;
-        say(log, "⑧ 内核：" + (kRuns ? "✅ " + firstLine(kout) : "❌ 跑不通（" + safe(kout) + "）")
-                + "；已装版本 " + (kver == null ? "读不到" : kver));
+        if (kRuns) {
+            say(log, "⑧ 内核：✅ " + parsedVer + "（子包齐全，已应用热修补）；已装版本 " + (kver == null ? parsedVer : kver));
+        } else {
+            String why = parsedVer == null
+                    ? ("跑不通（" + safe(kout) + "）")
+                    : ("版本 " + parsedVer + " 但缺 " + missPkgs.size() + " 个子包：" + missPkgs.get(0));
+            say(log, "⑧ 内核：❌ " + why + "；已装版本 " + (kver == null ? "读不到" : kver));
+        }
 
         if (!kRuns) {
-            /*
-             * 内核坏的修法有三档，从"最确定"到"最冒险"：
-             *   ① 离线内核包（/sdcard/.dsh-phone/kernel.tgz）—— 纯 Java 解压，不联网不跑 npm
-             *   ② 健康快照回滚 —— 纯 Java 复制，同样是本机数据
-             *   ③ npm 重装 —— 联网；这台机器上会 SIGBUS/把树删一半，只在深度修复里兜底
-             *
-             * 0.4.9.20 之前只有 ③，于是"内核坏了"实际等于"重装 App"。
-             */
-            /*
-             * ⚠️ 只用**与随包基线同版本**的离线包（2026-11-25）。
-             *
-             * 真机上见过 304 MB 的 kernel.tgz 是 rc.1 时期打的：拿它修内核等于
-             * 把用户降回那个"设置保存坏掉"的版本，还会盖掉刚装好的 rc.5。
-             * 版本读不出来/对不上时直接跳过，走后面的快照与 npm。
-             */
-            if (KernelUpgrade.hasOfflinePkg() && KernelUpgrade.offlinePkgFresh()) {
+            // 优先收尾可能被打断的上一次升级（毫秒级 rename，不联网）
+            String rec = KernelUpgrade.recoverInterrupted(app, line -> say(log, "     " + line));
+            if (rec == null) {
+                KernelUpgrade.applyKnownKernelHotfixes(app);
+                String again = trim(sh(app, dshVerCmd, 3 * 60 * 1000L));
+                String vNow = KernelUpgrade.extractVersionFromOutput(again);
+                if (vNow != null && KernelUpgrade.missingNestedPackages(app).isEmpty()) {
+                    s.kernelOk = true;
+                    s.fixed++;
+                    say(log, "   → ✅ 已用中断备份恢复内核：" + vNow);
+                }
+            }
+            if (!s.kernelOk && KernelUpgrade.hasOfflinePkg() && KernelUpgrade.offlinePkgFresh()) {
                 say(log, "   → 找到离线内核包：" + KernelUpgrade.offlinePkg().getAbsolutePath()
                         + "（" + (KernelUpgrade.offlinePkg().length() / 1024 / 1024) + " MB）");
                 String err = KernelUpgrade.installFromTgz(app, KernelUpgrade.offlinePkg(),
                         line -> say(log, "     " + line));
                 if (err == null) {
                     say(log, "   → 解压完成，验证内核…");
-                    String again = trim(sh(app, dshVerCmd,
-                            3 * 60 * 1000L));
-                    boolean okNow = again != null && again.contains("0.2.");
+                    String again = trim(sh(app, dshVerCmd, 3 * 60 * 1000L));
+                    String vNow = KernelUpgrade.extractVersionFromOutput(again);
+                    boolean okNow = vNow != null && KernelUpgrade.missingNestedPackages(app).isEmpty();
                     s.kernelOk = okNow;
                     if (okNow) {
                         s.fixed++;
                         KernelUpgrade.dropBrokenTree(app);
-                        say(log, "   → ✅ 内核已用离线包修好：" + firstLine(again));
+                        say(log, "   → ✅ 内核已用离线包修好：" + vNow);
                     } else {
-                        s.failed++;
-                        say(log, "   → ❌ 解压成功但内核仍跑不通（" + safe(again) + "）");
+                        say(log, "   → ❌ 解压成功但内核仍异常（" + safe(again) + "）");
                     }
                 } else {
                     say(log, "   → 离线包不可用：" + err);
                 }
-            } else {
-                say(log, "   → 没有离线内核包（/sdcard/.dsh-phone/kernel.tgz）");
+            } else if (!s.kernelOk) {
+                say(log, "   → 没有可用离线内核包（" + KernelUpgrade.offlinePkg().getAbsolutePath() + "）");
             }
             if (!s.kernelOk && Healthy.hasKernelBackup(app)) {
                 say(log, "   → 用内核快照回滚（不联网、不跑 npm）…");
                 String err = Healthy.restoreKernel(app, sink(log));
                 if (err == null) {
-                    String again = trim(sh(app, dshVerCmd,
-                            3 * 60 * 1000L));
-                    boolean okNow = again != null && again.contains("0.2.");
+                    String again = trim(sh(app, dshVerCmd, 3 * 60 * 1000L));
+                    String vNow = KernelUpgrade.extractVersionFromOutput(again);
+                    boolean okNow = vNow != null && KernelUpgrade.missingNestedPackages(app).isEmpty();
                     s.kernelOk = okNow;
                     if (okNow) {
                         s.fixed++;
-                        say(log, "   → ✅ 快照回滚成功：" + firstLine(again));
+                        say(log, "   → ✅ 快照回滚成功：" + vNow);
                     } else {
-                        s.failed++;
-                        say(log, "   → ❌ 快照回滚后仍跑不通（" + safe(again) + "）");
+                        say(log, "   → ❌ 快照回滚后仍异常（" + safe(again) + "）");
                     }
                 } else {
                     say(log, "   → 快照回滚不可用：" + err);
                 }
             }
-            if (!s.kernelOk) {
-                say(log, "   → 两条离线路都没修好；点「深度修复」才会联网重装内核（这台机器上可能失败）");
+            if (!s.kernelOk && !deep) {
+                s.failed++;
+                say(log, "   → 离线路未修好；点「深度修复」将启用纯 Java 零 SIGBUS 引擎原地重装内核（会话不动）");
             }
         }
 
         if (deep && !s.kernelOk) {
-            /*
-             * 深度修复才联网。2026-11-05：**不再"对齐到某个锁定版本"** ——
-             * 版本锁已删，这里直接装 npm 上的最新；离线包/快照都救不回来才走到这一步。
-             * 判据也从"版本号等不等于常量"改成"真的能不能跑"。
-             */
-            say(log, "→ 深度修复：联网重装内核（装 npm 最新，不锁版本；可能几分钟）");
+            say(log, "→ 深度修复：使用纯 Java 零 SIGBUS 引擎重建内核（会话与插件不动）");
             KernelUpgrade.Progress cb = line -> say(log, "     " + line);
-            String p = KernelUpgrade.probeKernel(app, cb);
-            if (p != null) {
-                say(log, "     自检没过，整棵重装内核（只动 @deepseek-ai，会话不动）");
-                String err = KernelUpgrade.repairKernel(app, null, cb);
-                if (err == null) {
-                    s.kernelOk = true;
-                    s.fixed++;
-                    say(log, "     内核：✅ 已重装并跑通");
-                } else {
-                    s.failed++;
-                    s.kernelOk = false;
-                    say(log, "     内核：❌ 重装也失败：" + err);
-                }
+            String err = null;
+            if (PureKernelInstall.supportsVersion(app, KernelUpgrade.BUNDLED_VERSION)) {
+                err = PureKernelInstall.install(app, new PureKernelInstall.ProgressListener() {
+                    @Override public void onLine(String line) { say(log, "     " + line); }
+                    @Override public void onFraction(float fraction) { }
+                });
             } else {
+                err = "无内置纯 Java 清单";
+            }
+            if (err != null) {
+                say(log, "     纯 Java 引擎未完成（" + err + "），回退到内核修复通道…");
+                err = KernelUpgrade.repairKernel(app, null, cb);
+            }
+            if (err == null) {
+                KernelUpgrade.applyKnownKernelHotfixes(app);
                 s.kernelOk = true;
-                say(log, "     内核：✅ 自检通过");
-            }
-            // 残留的半截目录（npm 换版本被打断会留下 .dsh-XXXX）
-            String dshScoped = Env.IS_SU
-                    ? ("\"$TDSH_ROOTFS/opt/" + Env.NODE_DIR + "/lib/node_modules/@deepseek-ai\"/.dsh-*")
-                    : ("/opt/" + Env.NODE_DIR + "/lib/node_modules/@deepseek-ai/.dsh-*");
-            String leftover = sh(app, "ls -d " + dshScoped + " 2>/dev/null | head -n5", T);
-            if (leftover != null && !leftover.trim().isEmpty()) {
-                sh(app, "rm -rf " + dshScoped + " 2>/dev/null; echo CLEARED", T);
                 s.fixed++;
-                say(log, "     npm 残留：🔧 已清掉 " + leftover.trim().replace('\n', ' '));
+                say(log, "     内核：✅ 已重建并验证通过（" + KernelUpgrade.installedVersion(app) + "）");
             } else {
-                say(log, "     npm 残留：✅ 没有半截目录");
+                s.failed++;
+                s.kernelOk = false;
+                say(log, "     内核：❌ 重建失败：" + err);
             }
-            // 内核弄好之后，立刻把新的这棵树留个底，下次就不用再冒险联网了
-            String snap = Healthy.snapshotKernel(app, sink(log));
-            say(log, "     留底：" + snap);
+            // 用纯 Java 清理 npm 半截目录（避免 proot rm -rf 报 ENOSYS）
+            try {
+                File scopeDir = new File(base, "rootfs/opt/" + Env.NODE_DIR + "/lib/node_modules/@deepseek-ai");
+                File[] kids = scopeDir.listFiles();
+                int cleanedLeft = 0;
+                if (kids != null) {
+                    for (File k : kids) {
+                        if (k.getName().startsWith(".dsh-")) {
+                            KernelUpgrade.deleteDirAsync(k);
+                            cleanedLeft++;
+                        }
+                    }
+                }
+                if (cleanedLeft > 0) {
+                    s.fixed++;
+                    say(log, "     残留清理：🔧 已回收 " + cleanedLeft + " 个半截目录");
+                } else {
+                    say(log, "     残留清理：✅ 没有半截目录");
+                }
+            } catch (Throwable ignore) { }
+            // 内核弄好之后，立刻把新的这棵树留个底，下次离线就能直接恢复
+            if (s.kernelOk) {
+                String snap = Healthy.snapshotKernel(app, sink(log));
+                say(log, "     留底：" + snap);
+            }
         }
 
         // ⑨ 工作区（宿主机路径，不需要进容器）
@@ -370,40 +449,29 @@ public final class ContainerRepair {
         try {
             String old = DshService.getUrl();
             say(log, "⑫ 重启 dsh（原地址 " + (old == null ? "无" : old) + "）…");
-            DshService.requestRestart();
-            /*
-             * 服务没在跑的时候（用户可能手动停过），requestRestart 只是立了个标记，
-             * 没有任何人会来拉起它 —— 那样这一步就会白等 120 秒。
-             * 所以这里顺手把前台服务叫起来（和 App 启动时走的是同一条意图）。
-             */
-            if (!DshService.isCreated()) {
-                try {
-                    android.content.Intent i = new android.content.Intent(c, DshService.class);
-                    if (android.os.Build.VERSION.SDK_INT >= 26) c.startForegroundService(i);
-                    else c.startService(i);
-                    say(log, "   前台服务没在跑，已请求启动");
-                } catch (Throwable t) {
-                    say(log, "   启动前台服务失败：" + t);
-                }
-            }
+            // 使用 requestManualRestart：清除 userStopped 标志、若服务未起则拉起前台服务并触发重启
+            DshService.requestManualRestart(c);
         } catch (Throwable t) {
             say(log, "⑫ 重启请求失败：" + t);
             return false;
         }
-        long deadline = System.currentTimeMillis() + 120_000L;
+        long startAt = System.currentTimeMillis();
+        long deadline = startAt + 120_000L;
         while (System.currentTimeMillis() < deadline) {
             try {
                 Thread.sleep(1500);
             } catch (InterruptedException ie) {
                 return false;
             }
+            // 等前 2 秒让重启真正生效，避免立刻命中重启前的旧 URL
+            if (System.currentTimeMillis() - startAt < 2500L) continue;
             String u = DshService.getUrl();
             if (u != null && reachable(u)) {
                 say(log, "⑫ ✅ dsh 已重新就绪：" + u);
                 return true;
             }
         }
-        say(log, "⑫ ⚠️ 等了 120 秒还没就绪 —— dsh 可能起不来，看「复制报告」里的 dsh 输出");
+        say(log, "⑫ ⚠️ 等了 120 秒还没就绪 —— dsh 可能起不来，看「复制运行日志」里的 dsh 输出");
         return false;
     }
 

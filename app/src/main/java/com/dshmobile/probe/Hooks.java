@@ -328,7 +328,7 @@ public final class Hooks {
         if (!td.ok) r.failed++;
 
         // ⑦ Surface 投影（App → AI 的那条只读探针）
-        Check sf = new Check("Surface 投影 /sdcard/.dsh-phone");
+        Check sf = new Check("Surface 投影 " + Env.SHARED_DIR);
         sf.ok = Surface.file().isFile() && Surface.file().length() > 0
                 && Surface.mdFile().isFile();
         sf.detail = sf.ok ? "在（surface.json + surface.md）" : "少了（AI 看不到 App 侧状态）";
@@ -392,41 +392,54 @@ public final class Hooks {
         if (cfg.fixed) r.fixed++;
         if (!cfg.ok) r.failed++;
 
-        // ⑩ 内核入口（文件层；真修要深度修复）
+        // ⑩ 内核入口（文件层；缺入口但主包在时可本地重建，真坏再走深度修复）
         Check ke = new Check("内核入口");
         File kPkg = new File(Healthy.kernelTree(c), "dsh/package.json");
-        File kBin = new File(rootfs, "opt/" + Env.NODE_DIR + "/bin/dsh");
+        File kBinJs = new File(Healthy.kernelTree(c), "dsh/lib/bin.js");
+        File kBin = Env.IS_SU
+                ? new File(rootfs, "bin/dsh")
+                : new File(rootfs, "opt/" + Env.NODE_DIR + "/bin/dsh");
         String kWhy = null;
-        /*
-         * 正在装内核时**不算坏**（2026-11-10 用户报告）：
-         * npm 只有最后一步才建 bin/dsh，中间几十分钟里巡检每跑一次就报
-         * "bin/dsh 不在了；有内核快照，深度修复可原地换回" —— 用户以为坏了，
-         * 一修就删树，把还在跑的 npm 成果全毁掉。
-         */
         if (KernelUpgrade.installInProgress(c)) {
             ke.ok = true;
-            ke.detail = "正在安装内核（npm 进行中，先不判）";
-        } else if (!kBin.isFile()) kWhy = "bin/dsh 不在了";
-        else if (!kPkg.isFile()) kWhy = "@deepseek-ai/dsh/package.json 不在了";
-        else {
-            try {
-                new JSONObject(Env.readFileText(kPkg));
-            } catch (Throwable t) {
-                kWhy = "@deepseek-ai/dsh/package.json 解析失败";
+            ke.detail = "正在安装内核（进行中，先不判）";
+        } else {
+            if (!kBin.isFile() && kBinJs.isFile() && repair) {
+                try {
+                    if (Env.IS_SU) SuRuntime.ensureRuntime(c, base);
+                    else KernelUpgrade.ensureDshLauncher(c);
+                    KernelUpgrade.repairExecBits(c);
+                    ke.fixed = kBin.isFile();
+                } catch (Throwable ignore) { }
+            }
+            if (!kBin.isFile()) kWhy = (Env.IS_SU ? "bin/dsh 包装脚本不在了" : "bin/dsh 不在了");
+            else if (!kBinJs.isFile()) kWhy = "@deepseek-ai/dsh/lib/bin.js 不在了";
+            else if (!kPkg.isFile()) kWhy = "@deepseek-ai/dsh/package.json 不在了";
+            else {
+                try {
+                    new JSONObject(Env.readFileText(kPkg));
+                    List<String> missPkgs = KernelUpgrade.missingNestedPackages(c);
+                    if (!missPkgs.isEmpty()) {
+                        kWhy = "缺 " + missPkgs.size() + " 个子包（" + missPkgs.get(0) + " 等）";
+                    }
+                } catch (Throwable t) {
+                    kWhy = "@deepseek-ai/dsh/package.json 解析失败";
+                }
+            }
+            ke.ok = kWhy == null;
+            ke.detail = ke.ok
+                    ? (ke.fixed ? "已重建入口脚本并校正权限" : "包、入口与原生子包都齐全")
+                    : kWhy;
+            ke.deepOnly = !ke.ok;
+            if (!ke.ok) {
+                ke.detail += Healthy.hasKernelBackup(c)
+                        ? "；有内核快照，深度修复可原地换回（不联网）"
+                        : "；点「深度修复」可用纯 Java 引擎原地重装";
+                r.deepPending++;
             }
         }
-        ke.ok = kWhy == null;
-        if (!KernelUpgrade.installInProgress(c)) {
-            ke.detail = ke.ok ? "包和入口都在" : kWhy;
-        }
-        ke.deepOnly = !ke.ok;
-        if (!ke.ok) {
-            ke.detail += Healthy.hasKernelBackup(c)
-                    ? "；有内核快照，深度修复可原地换回（不联网）"
-                    : "；没有内核快照，只能联网重装";
-            r.deepPending++;
-        }
         r.checks.add(ke);
+        if (ke.fixed) r.fixed++;
         if (!ke.ok) r.failed++;
 
         // ⑪ 会话目录（只保证结构在，不碰内容）
@@ -445,6 +458,39 @@ public final class Hooks {
         r.checks.add(ses);
         if (ses.fixed) r.fixed++;
         if (!ses.ok) r.failed++;
+
+        // ⑫ 内核热修补（0.3.0-rc.1 dsh-system-prompt order 缺陷）
+        Check hf = new Check("内核热修补（dsh-system-prompt）");
+        boolean pendingHotfix = KernelUpgrade.hasPendingKernelHotfixes(c);
+        hf.ok = !pendingHotfix;
+        hf.detail = hf.ok ? "已应用（无已知会话损坏缺陷）" : "存在 0.3.0-rc.1 缺失 order 字段缺陷（会触发 system/message UNKNOWN）";
+        if (!hf.ok && repair) {
+            int patched = KernelUpgrade.applyKnownKernelHotfixes(c);
+            hf.ok = !KernelUpgrade.hasPendingKernelHotfixes(c);
+            hf.fixed = hf.ok && patched > 0;
+            if (hf.ok) hf.detail = "已自动热修补 " + patched + " 个文件（appendRetirement/appendSection order 兜底）";
+            else hf.detail = "热修补写入失败，请检查文件权限";
+        }
+        r.checks.add(hf);
+        if (hf.fixed) r.fixed++;
+        if (!hf.ok) r.failed++;
+
+        // ⑬ 网络预加载与实时 DNS
+        Check net = new Check("网络预加载与 DNS");
+        File preload = new File(rootfs, "etc/su-preload.cjs");
+        File resolv = NetworkEpochMonitor.resolvFile(base);
+        net.ok = preload.isFile() && preload.length() > 0 && resolv.isFile() && resolv.length() > 0;
+        net.detail = net.ok ? "su-preload.cjs 与 resolv.conf 就绪" : "预加载脚本或 DNS 配置缺失";
+        if (!net.ok && repair) {
+            Env.ensurePreload(c, base);
+            NetworkEpochMonitor.syncDnsFromSystem(c, base);
+            net.ok = preload.isFile() && preload.length() > 0 && resolv.isFile() && resolv.length() > 0;
+            net.fixed = net.ok;
+            if (net.ok) net.detail = "已同步最新 su-preload.cjs 与系统 DNS";
+        }
+        r.checks.add(net);
+        if (net.fixed) r.fixed++;
+        if (!net.ok) r.failed++;
 
         if (log != null) {
             for (String l : r.lines()) say(log, "  " + l);

@@ -1475,18 +1475,13 @@ public class DshService extends Service {
                 appendReport("  中转站密钥注入 " + relayEnv.size() + " 个（"
                         + Providers.load(this).size() + " 个自定义提供方）\n");
             }
-            // Node 24 在 proot/Android 上禁用 io_uring 并给 V8 堆设合理上限，防夜间任务触发 syscall 崩溃或 LMKD 强杀
-            boolean hasIoUring = false, hasNodeOpts = false;
-            for (String kv : relayEnv) {
-                if (kv.startsWith("UV_USE_IO_URING=")) hasIoUring = true;
-                if (kv.startsWith("NODE_OPTIONS=")) hasNodeOpts = true;
+            // Node 24 在 proot/Android 上禁用 io_uring 并给 V8 堆设合理上限（合并进 NODE_OPTIONS，绝不覆盖 --require 预加载脚本）
+            int heapMb = Math.max(1024, Math.min(3072, defaultMemLimitMb()));
+            if (!Env.IS_SU) {
+                Env.ensurePreload(this, base);
+                NetworkEpochMonitor.syncDnsFromSystem(this, base);
             }
-            if (!hasIoUring) relayEnv.add("UV_USE_IO_URING=0");
-            if (!hasNodeOpts) {
-                int heapMb = Math.max(1024, Math.min(3072, defaultMemLimitMb()));
-                relayEnv.add("NODE_OPTIONS=--max-old-space-size=" + heapMb);
-            }
-            String[] cmd = Env.dshWebCommand(base, apiKey, tokenDir, relayEnv);
+            String[] cmd = Env.IS_SU ? null : Env.dshWebCommand(this, base, apiKey, tokenDir, relayEnv, heapMb);
 
             /*
              * 拉之前先把 dsh/node 的**可执行位**补回来（2026-11-05 线上事故）。
@@ -1502,8 +1497,10 @@ public class DshService extends Service {
             try {
                 int fixedBits = KernelUpgrade.repairExecBits(this);
                 if (fixedBits > 0) appendReport("  · [启动] 补回可执行位 " + fixedBits + " 个\n");
+                int hotfixed = KernelUpgrade.applyKnownKernelHotfixes(this);
+                if (hotfixed > 0) appendReport("  · [启动] 已应用内核热修补（dsh-system-prompt order）\n");
             } catch (Throwable t) {
-                Log.w(TAG, "补可执行位失败", t);
+                Log.w(TAG, "补可执行位/热修补失败", t);
             }
 
             // 起新的之前先把可能残留的旧容器进程清掉（否则 3080 端口会被占住）
@@ -1515,11 +1512,22 @@ public class DshService extends Service {
             Process p;
             if (Env.IS_SU) {
                 ProcessBuilder pb = SuRuntime.buildDirectDshProcess(this, base, apiKey, tokenDir);
+                java.util.Map<String, String> suEnv = pb.environment();
+                suEnv.put("UV_USE_IO_URING", "0");
+                suEnv.put("NODE_OPTIONS", Env.mergeNodeOptions(
+                        suEnv.get("NODE_OPTIONS"),
+                        "--max-old-space-size=" + heapMb + " --dns-result-order=ipv4first"));
                 if (relayEnv != null) {
                     for (String kv : relayEnv) {
                         int eq = kv.indexOf('=');
                         if (eq > 0) {
-                            pb.environment().put(kv.substring(0, eq), kv.substring(eq + 1));
+                            String k = kv.substring(0, eq);
+                            String v = kv.substring(eq + 1);
+                            if ("NODE_OPTIONS".equals(k)) {
+                                suEnv.put("NODE_OPTIONS", Env.mergeNodeOptions(suEnv.get("NODE_OPTIONS"), v));
+                            } else {
+                                suEnv.put(k, v);
+                            }
                         }
                     }
                 }
