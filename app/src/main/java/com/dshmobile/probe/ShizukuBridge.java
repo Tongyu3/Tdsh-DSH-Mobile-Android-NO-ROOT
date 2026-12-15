@@ -376,7 +376,7 @@ public final class ShizukuBridge {
     /** 界面上的「用 Shizuku 授权」按钮流程。 */
     public static void showGrantDialog(Activity a, Runnable onDone) {
         if (!isInstalled(a)) {
-            new android.app.AlertDialog.Builder(a)
+            Panels.alert(a)
                     .setTitle("先装 Shizuku")
                     .setMessage("Shizuku 是一个独立的应用，它负责从 ADB 或 root 拿到系统权限，"
                             + "再把权限借给别的应用。\n\n"
@@ -389,7 +389,7 @@ public final class ShizukuBridge {
             return;
         }
         if (!isRunning()) {
-            new android.app.AlertDialog.Builder(a)
+            Panels.alert(a)
                     .setTitle("Shizuku 没在运行")
                     .setMessage("请先打开 Shizuku 应用并启动它。\n\n"
                             + "· 有 root：打开就自动启动，重启也能自启。\n"
@@ -402,7 +402,7 @@ public final class ShizukuBridge {
         }
         if (!hasPermission()) {
             ensureListener(a);
-            new android.app.AlertDialog.Builder(a)
+            Panels.alert(a)
                     .setTitle("需要你允许一下")
                     .setMessage("马上会弹出 Shizuku 的授权窗口，请选择「允许」。\n\n"
                             + "允许之后本应用就能以 shell 身份执行一条命令，"
@@ -429,7 +429,7 @@ public final class ShizukuBridge {
     public static void grantSecureSettings(Activity a, Runnable onDone) {
         final String cmd = "pm grant " + a.getPackageName() + " " + Priv.PERM_WRITE_SECURE;
         final android.app.ProgressDialog prog =
-                android.app.ProgressDialog.show(a, "正在授权", "通过 Shizuku 执行：\n" + cmd, true, false);
+                Panels.progress(a, "正在授权", "通过 Shizuku 执行：\n" + cmd, true, false);
 
         new Thread(() -> {
             String result;
@@ -453,7 +453,7 @@ public final class ShizukuBridge {
                           + "\n\n如果一直失败，可以改用电脑执行一次：\n" + Priv.grantCommand(a)
                           + "\n\n（在部分机型上，Shizuku 的 shell 权限是受限的，"
                           + "需要在开发者选项里打开「USB 调试（安全设置）」或关闭「权限监控」。）";
-                new android.app.AlertDialog.Builder(a)
+                Panels.alert(a)
                         .setTitle(success ? "完成" : "授权失败")
                         .setMessage(detail)
                         .setPositiveButton("好", (d, w) -> {

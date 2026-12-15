@@ -161,6 +161,7 @@ public class MainActivity extends Activity {
     /** Tdsh—su 专属：dsh-anywhere 远程遥控原生扫码请求码。 */
     private static final int REQ_QR_SCAN = 1006;
     private static final int REQ_NOTIF = 1007;
+    private static final int REQ_SPLASH_HTML = 1008;
     /** 正在等待用户完成系统通知授权（用于返回前台或权限回调后唤醒 Web Notification.requestPermission Promise）。 */
     private volatile boolean pendingNotifPerm = false;
 
@@ -261,6 +262,11 @@ public class MainActivity extends Activity {
     private ScrollView outputScroll;
     /** 紧凑初始化加载卡片容器（把自检日志收在小圆角框内，不再满屏黑底）。 */
     private View initPanel;
+    private boolean panelLight;
+    private TextView manualRestartBtn;
+    private android.app.Dialog settingsPanel;
+    private EditText settingsKey;
+    private ScrollView settingsScroll;
     private TextView statusBar;
     private TextView settingsButton;
     /** 初始化失败时才出现的「重试」；长按 = 清空容器重新初始化。 */
@@ -292,8 +298,24 @@ public class MainActivity extends Activity {
      */
     private LinearLayout contentRoot;
     private WebView webView;
-    /** 开屏动画（工业简约风）。见 {@link TdshSplashView} 与 {@link #dismissSplash()}。 */
-    private TdshSplashView splash;
+    /** 开屏动画视图（原生 {@link TdshSplashView} 或自定义 HTML {@link CustomSplashView}）。 */
+    private View splash;
+
+    private static void splashSetProgress(View v, float p) {
+        if (v instanceof CustomSplashView) ((CustomSplashView) v).setProgress(p);
+        else if (v instanceof TdshSplashView) ((TdshSplashView) v).setProgress(p);
+    }
+
+    private static void splashCollapse(View v, Runnable onDone) {
+        if (v instanceof CustomSplashView) ((CustomSplashView) v).collapse(onDone);
+        else if (v instanceof TdshSplashView) ((TdshSplashView) v).collapse(onDone);
+        else if (onDone != null) onDone.run();
+    }
+
+    private static void splashStop(View v) {
+        if (v instanceof CustomSplashView) ((CustomSplashView) v).stopAnimating();
+        else if (v instanceof TdshSplashView) ((TdshSplashView) v).stopAnimating();
+    }
     /**
      * 开屏快照（用户要求「开屏秒显」）。
      *
@@ -413,9 +435,9 @@ public class MainActivity extends Activity {
     private static final long SPLASH_MAX_MS = 45000L;
 
     /** 开屏底色（深色主题）—— 与 {@link TdshSplashView} 里 THEME_DARK 的 bg 保持一致。 */
-    private static final int SPLASH_BG_DARK = 0xFF0B0E10;
+    private static final int SPLASH_BG_DARK = 0xFF05070B;
     /** 开屏底色（浅色主题）—— 与 THEME_LIGHT 的 bg 一致。 */
-    private static final int SPLASH_BG_LIGHT = 0xFFEDEEEA;
+    private static final int SPLASH_BG_LIGHT = 0xFFF2F1EE;
 
     /** 当前系统是否是浅色模式（决定开屏用哪套配色）。 */
     private boolean systemIsLight() {
@@ -534,6 +556,7 @@ public class MainActivity extends Activity {
      * 真正写 padding 的只有这一个方法。
      */
     private int insTop = 0;      // 安全区顶部（系统状态栏 / 挖孔真实高度，供边到边网页精确避让）
+    private int insLeft, insRight;
     private int insBottom = 0;   // 输入法 / 导航栏占的底部
     /** 网页实时上报的精确底色（ARGB），用于填充 contentRoot 兜底背景与状态栏明暗判断。 */
     private volatile int pageBgColor = 0;
@@ -638,10 +661,11 @@ public class MainActivity extends Activity {
         // 默认真全屏壁纸模式下 contentRoot.paddingTop=0，但启动页与顶部状态栏卡片仍需严格避让状态栏与挖孔
         int extraTop = (topPad == 0) ? safeTop : 0;
         if (topBar != null) {
-            topBar.setPadding(0, extraTop, 0, 0);
+            topBar.setPadding(insLeft, extraTop, insRight, 0);
         }
         if (initPanel != null) {
-            initPanel.setPadding(0, extraTop, 0, 0);
+            boolean barVisible = topBar != null && topBar.getVisibility() == View.VISIBLE;
+            initPanel.setPadding(insLeft, barVisible ? 0 : extraTop, insRight, 0);
         }
     }
 
@@ -656,12 +680,17 @@ public class MainActivity extends Activity {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 android.view.WindowInsetsController ctrl = dv.getWindowInsetsController();
                 if (ctrl != null) {
-                    int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
+                    int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
                     ctrl.setSystemBarsAppearance(lightBg ? mask : 0, mask);
                 }
             }
-            if (android.os.Build.VERSION.SDK_INT >= 23) {
+            if (android.os.Build.VERSION.SDK_INT < 30) {
                 int flags = dv.getSystemUiVisibility();
+                if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    if (lightBg) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    else flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
                 if (lightBg) flags |= android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
                 else flags &= ~android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
                 dv.setSystemUiVisibility(flags);
@@ -690,7 +719,11 @@ public class MainActivity extends Activity {
                     statusTop = insets.getInsets(
                             android.view.WindowInsets.Type.statusBars()
                             | android.view.WindowInsets.Type.displayCutout()).top;
-                    navBottom = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom;
+                    android.graphics.Insets safe = insets.getInsets(android.view.WindowInsets.Type.systemBars()
+                            | android.view.WindowInsets.Type.displayCutout());
+                    insLeft = safe.left;
+                    insRight = safe.right;
+                    navBottom = safe.bottom;
                     imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
                     imeNow = insets.isVisible(android.view.WindowInsets.Type.ime()) || imeBottom > imeThreshold;
                 } else {
@@ -698,6 +731,8 @@ public class MainActivity extends Activity {
                     if (android.os.Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
                         statusTop = Math.max(statusTop, insets.getDisplayCutout().getSafeInsetTop());
                     }
+                    insLeft = insets.getSystemWindowInsetLeft();
+                    insRight = insets.getSystemWindowInsetRight();
                     int sysBot = insets.getSystemWindowInsetBottom();
                     imeNow = sysBot > imeThreshold;
                     if (imeNow) imeBottom = sysBot;
@@ -775,7 +810,7 @@ public class MainActivity extends Activity {
             // 焦点回来时若开屏已收起，确保系统状态栏可见且图标明暗不丢（修复状态栏时间/电量偶发消失）
             if (splash == null || splash.getVisibility() != View.VISIBLE) {
                 showStatusBarAfterSplash();
-                applyStatusBarIconTint(pageBgColor != 0 ? lastStatusBarLight : shouldUseLight());
+                applyStatusBarIconTint(nativeOrWebLight());
             }
             syncSafeTopToWeb();
         }
@@ -811,6 +846,11 @@ public class MainActivity extends Activity {
         } catch (Throwable ignore) { }
     }
 
+    private boolean nativeOrWebLight() {
+        if (initPanel != null && initPanel.getVisibility() == View.VISIBLE) return panelLight;
+        return pageBgColor != 0 ? lastStatusBarLight : shouldUseLight();
+    }
+
     /**
      * 开屏结束 → 把状态栏放回来。
      *
@@ -819,7 +859,7 @@ public class MainActivity extends Activity {
      */
     private void showStatusBarAfterSplash() {
         try {
-            boolean lightBg = pageBgColor != 0 ? lastStatusBarLight : shouldUseLight();
+            boolean lightBg = nativeOrWebLight();
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 android.view.WindowInsetsController c = getWindow().getInsetsController();
                 if (c != null) {
@@ -891,41 +931,19 @@ public class MainActivity extends Activity {
                 }
             }
             if (top <= 0 && left <= 0 && right <= 0) return;
-            /*
-             * ★★★ 工具条与日志区必须让开状态栏（2026-10-28 用户实测报告）。
-             *
-             * 【现象】自检/失败页顶部的「设置 / 重试」**压在系统状态栏底下**，
-             * 看着就在那儿、点却点不动 —— 因为那一排像素归 SystemUI 管，触摸被状态栏吃掉了。
-             * 用户原话：「设置是被状态栏挡住的，而且我也找不到修复按键」。
-             *
-             * 【为什么只有这两处没让开】窗口确实做成了边到边
-             * （setDecorFitsSystemWindows(false)，为了输入法避让），
-             * 而正文区是靠**网页**自己加 padding-top 让开的（见下面 insTop=0 的注释），
-             * 于是"原生自己画的这两块"就成了唯一还压在状态栏底下的东西 —— 平时被
-             * hideTopBar() 藏起来看不见，一失败它就冒出来，正好是最需要点的时候。
-             *
-             * 【修法】只在原生这一层给它们垫 top：工具条 + 日志 TextView。
-             * 用**绝对赋值**而不是 +=，因为本函数在 onResume/焦点变化时会重复调用，
-             * 累加会让它们每回来一次就往下掉一截。
-             */
-            if (topBar != null) {
-                // contentRoot 已在原生层垫出 insTop，工具条不再重复叠加顶部安全区
-                topBar.setPadding(0, 0, 0, 0);
-            }
-            if (output != null) {
-                int pl = output.getPaddingLeft(), pr = output.getPaddingRight();
-                int pb = output.getPaddingBottom();
-                output.setPadding(pl, 40, pr, pb);
-            }
-
             if (contentRoot != null) {
-                boolean landscape = decor.getWidth() > decor.getHeight() && decor.getWidth() > 0;
-                insTop = landscape ? 0 : Math.max(insTop, top);
-                if (android.os.Build.VERSION.SDK_INT >= 28) {
-                    android.view.WindowInsets ins = decor.getRootWindowInsets();
-                    if (ins != null && ins.getDisplayCutout() != null) {
-                        insTop = Math.max(insTop, ins.getDisplayCutout().getSafeInsetTop());
-                    }
+                boolean landscape = decor.getWidth() > decor.getHeight();
+                android.view.WindowInsets current = decor.getRootWindowInsets();
+                if (android.os.Build.VERSION.SDK_INT >= 30 && current != null) {
+                    android.graphics.Insets safe = current.getInsetsIgnoringVisibility(
+                            android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.displayCutout());
+                    insTop = safe.top;
+                    insLeft = Math.max(insLeft,safe.left);
+                    insRight = Math.max(insRight,safe.right);
+                } else {
+                    insTop = landscape ? insTop : Math.max(insTop,top);
+                    insLeft = Math.max(insLeft,left);
+                    insRight = Math.max(insRight,right);
                 }
                 applyContentPadding();
                 contentRoot.setClipToPadding(false);
@@ -1475,27 +1493,12 @@ public class MainActivity extends Activity {
         decorPostInsets();
         root.setOrientation(LinearLayout.VERTICAL);
 
-        final boolean initLight = shouldUseLight();
+        final boolean initLight = Ui.isLight();
+        panelLight = initLight;
         final int initBg = initLight ? SPLASH_BG_LIGHT : SPLASH_BG_DARK;
-        root.setBackgroundColor(initLight ? 0xFFFFFFFF : 0xFF17181B);
+        root.setBackgroundColor(initBg);
         applyStatusBarIconTint(initLight);
         LinearLayout bar = InitUi.newCard(this, initBg, initLight);
-        /*
-         * 顶部栏底色 = 开屏底色（原来是 #1F2430，会和开屏形成一条色差）。
-         *
-         * 为什么不直接隐藏这条栏：它就叠在开屏动画上方，
-         * 而「重试」按钮在这条栏上 —— 失败时必须能看到、能点到。
-         * 所以做法是"让它和开屏同色（无缝），但保留可点"。
-         * 就绪后 onServerReady 照旧把它整体淡出。
-         */
-        /*
-         * ⚠️ 这行原来是硬编码 {@code SPLASH_BG_DARK} —— **那就是用户报的"闪光弹"根因**：
-         * 浅色主题下开屏是 0xFFEDEEEA（近白），而这条压在上面的栏是 0xFF0B0E10（近黑），
-         * 两者交界处就是一条刺眼的黑边；切主题时更会整块闪一下。
-         * 必须与开屏同色，所以这里要**按当前主题取**（DSH 内定优先）。
-         */
-        // 圆角卡片样式（描边/内边距/垂直居中）由 InitUi.newCard 设好；与开屏同色的底由下面的 barWrap 提供（仍按主题取）。
-
         statusBar = new TextView(this);
         View initDot = InitUi.newDot(this, initLight);
         bar.addView(initDot, InitUi.dotLp(this));
@@ -1508,57 +1511,10 @@ public class MainActivity extends Activity {
          * 白字压白底，几乎看不见（真机截图确认）。深色主题下仍用白字。
          */
         statusBar.setTextColor(InitUi.ink(initLight));
-        statusBar.setText("Tdsh · 准备中…");
-        /*
-         * ★ 消除"秒数进两位数时画面抽一下"（用户报的抖动）。
-         *
-         * 根因：这条状态栏每秒被 elapsedTicker 重设一次文本，而它**没有任何宽度约束**，
-         *   且父容器是横向 LinearLayout（"设置"/"重试"按钮紧挨其后）。
-         *   于是 "9秒" → "10秒" 时文本变宽 → 父容器重新测量 → 后面的按钮整体右移，
-         *   整条栏重排一次 —— 肉眼就是"抽一下"。之后 100 秒、以及 60 秒切到"1分0秒"
-         *   还会再抽几次（fmtDuration 的输出长度是跳变的）。
-         *
-         * 修法：**先把宽度按"最长可能文本"一次性算定**，之后每秒换字都不再改变布局。
-         *   · setSingleLine + setEllipsize：保证永不换行、溢出时省略，不会因文本变化撑高；
-         *   · 布局完成后按实测文本宽度设一次固定宽度（只测一次，不进每帧路径）。
-         * 这样重排从"每秒一次"降为"零次"。
-         */
+        statusBar.setText(BuildConfig.APP_BRAND + " · 准备中…");
         statusBar.setSingleLine(true);
         statusBar.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        statusBar.setEms(17);   // 兜底宽度，先占住位置，避免首帧就被按钮挤窄
-        bar.addView(statusBar, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        // 布局完成后，按最长文本量一次宽度并锁死（只做一次）
-        statusBar.post(new Runnable() {
-            @Override public void run() {
-                try {
-                    if (statusBar == null) return;
-                    // 最长形态：两位数秒 → 三位数秒 → 分+秒，再加最长 step（18 字 + 省略号）
-                    String[] worst = {
-                        "Tdsh · 初始化中 9999秒 · 一二三四五六七八九十一二三四五六七八…",
-                    };
-                    float wmax = 0f;
-                    for (String s0 : worst) {
-                        wmax = Math.max(wmax, statusBar.getPaint().measureText(s0));
-                    }
-                    int need = (int) Math.ceil(wmax) + statusBar.getPaddingLeft()
-                            + statusBar.getPaddingRight();
-                    /*
-                     * 只加宽不缩窄，且给按钮留出空间，避免把按钮挤出屏幕。
-                     *
-                     * ⚠️ 2026-10-28 从 0.62 改到 0.50：失败时这一行要放
-                     * 「设置 / 重试 / 修复」三个按钮（约 150dp），
-                     * 62% 只给它们剩 137dp —— 最后一个（修复）会被切掉，
-                     * 用户报的「找不到修复按键」有一部分就是这个。
-                     */
-                    int cap = (int) (getResources().getDisplayMetrics().widthPixels * 0.50f);
-                    statusBar.setWidth(Math.min(need, Math.max(statusBar.getWidth(), cap)));
-                    appendReport("  [布局] 状态栏宽度已锁定为 " + statusBar.getWidth() + "px（消除秒数抖动）\n");
-                } catch (Throwable t) {
-                    android.util.Log.w("DSH_UI", "锁定状态栏宽度失败（不影响功能）", t);
-                }
-            }
-        });
+        bar.addView(statusBar, new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f));
 
         settingsButton = new TextView(this);
         settingsButton.setText("设置");
@@ -1566,7 +1522,7 @@ public class MainActivity extends Activity {
         settingsButton.setOnClickListener(v -> showSettingsDialog());
         bar.addView(settingsButton, InitUi.pillLp(this));
 
-        TextView manualRestartBtn = new TextView(this);
+        manualRestartBtn = new TextView(this);
         manualRestartBtn.setText("重启");
         InitUi.styleSettings(manualRestartBtn, initBg, initLight);
         manualRestartBtn.setOnClickListener(v -> manualRestartDsh());
@@ -1597,7 +1553,7 @@ public class MainActivity extends Activity {
              * 而这里原来写的是"你的文件、API Key、白名单都不受影响" ——
              * 真话但不完整，用户理解成"代价很小"，于是点了。
              */
-            new AlertDialog.Builder(this)
+            Panels.alert(this)
                     .setTitle("清空容器重新初始化？")
                     .setMessage("会删除已下载的 Linux 容器与 Node（约 150MB），然后重新下载。\n\n"
                             + "⚠️ 历史对话（含已归档）就存在容器里。\n"
@@ -1642,6 +1598,7 @@ public class MainActivity extends Activity {
         root.addView(barWrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         topBar = barWrap;
+        barWrap.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> applyContentPadding());
         /*
          * ⚠️ 顶部那条「DSH 运行中 · 127.0.0.1:3080 … 设置」**默认必须隐藏**（2026-10-17）。
          *
@@ -1660,7 +1617,7 @@ public class MainActivity extends Activity {
         root.addView(stack, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        ScrollView scroll = new ScrollView(this);
+        ScrollView scroll = Ui.logViewport(this);
         outputScroll = scroll;
         output = new TextView(this);
         output.setTextIsSelectable(true);
@@ -1677,11 +1634,12 @@ public class MainActivity extends Activity {
                 () -> startActivity(new Intent(this, TerminalActivity.class)),
                 this::showSettingsDialog,
                 initBg, initLight);
+        stack.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> applyContentPadding());
         stack.addView(initPanel, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         /*
-         * 开屏动画（工业简约风，见 {@link TdshSplashView}）。
+         * 正式版开屏动画（见 {@link TdshSplashView}）。
          *
          * 放在 stack 的**最后一个孩子** = 盖在日志与 WebView 之上，
          * 但**不改动**原来那两个视图的可见性逻辑 —— 它只是一层"封皮"，
@@ -1692,24 +1650,18 @@ public class MainActivity extends Activity {
          * 比看到一屏报错还糟（这正是本 App 之前踩过的"插件把界面卡住"那类问题）。
          * 所以：失败路径、超时、以及用户点击，三条路都能收掉它。
          */
-        if (!Env.IS_SU) {
-            splash = new TdshSplashView(this);
-            splash.setOnClickListener(v -> dismissSplash());   // 点一下就能看日志
-            /*
-             * 把主题告诉开屏（它自己只能读到系统 uiMode，而 DSH 的内定主题可能与系统相反）。
-             * 这里的 lightMode 已经是"DSH 内定优先、系统次之"算出来的值。
-             */
-            splash.setLightTheme(shouldUseLight());
-            splashShownAt = SystemClock.uptimeMillis();
-            if (topBar != null) {
-                topBar.animate().cancel();
-                topBar.setVisibility(View.VISIBLE);
-                topBar.animate().alpha(0f).setDuration(260).start();
-            }
+        if (CustomSplash.isHtmlActive(this)) {
+            CustomSplashView csv = new CustomSplashView(this, true);
+            csv.setSkipListener(() -> dismissSplash(true));
+            csv.setLightTheme(shouldUseLight());
+            splash = csv;
         } else {
-            // Tdsh—su 极速版已去除开屏动画，直接无遮挡进入界面
-            splash = null;
+            TdshSplashView tv = new TdshSplashView(this);
+            tv.setOnClickListener(v -> dismissSplash(true));
+            tv.setLightTheme(shouldUseLight());
+            splash = tv;
         }
+        splashShownAt = SystemClock.uptimeMillis();
 
         // DSH 的 Web UI 最终显示在这里。
         // proot 不隔离网络，所以容器里的 127.0.0.1:3080 就是手机的回环地址。
@@ -2277,6 +2229,8 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
         setContentView(windowRoot);
+        if (splash != null) uiHandler.postDelayed(splashTimeout,SPLASH_MAX_MS);
+        else restoreWindowChrome();
 
         /*
          * ★ 现在才真正开口要 120Hz。
@@ -2373,7 +2327,7 @@ public class MainActivity extends Activity {
             startProvisioning(trigger);
             return;
         }
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("你在哪个地区？")
                 .setMessage("只用来挑更快的安装源（Linux 容器 / Node / npm 的下载地址）。\n\n"
                         + "· 中国大陆 → 阿里云 / 中科大镜像\n"
@@ -2441,7 +2395,7 @@ public class MainActivity extends Activity {
             long ms = System.currentTimeMillis() - provisionStartedAt;
             String step = sCurrentStep == null ? "" : sCurrentStep;
             if (step.length() > 18) step = step.substring(0, 18) + "…";
-            InitUi.status(statusBar, BuildConfig.APP_BRAND + " · 初始化中 " + fmtDuration(ms), step, shouldUseLight());
+            InitUi.status(statusBar, BuildConfig.APP_BRAND + " · 初始化中 " + fmtDuration(ms), step, panelLight);
             uiHandler.postDelayed(this, 1000);
         }
     };
@@ -2586,7 +2540,9 @@ public class MainActivity extends Activity {
          * 所以开屏颜色一直卡在启动那一刻的系统主题上，
          * 用户说“开屏动画不跟随系统”就是这个原因。
          */
-        applyWindowChrome();
+        if (splash != null) applyWindowChrome();
+        else restoreWindowChrome();
+        refreshPanelTheme();
         // 等一帧让 WebView 拿到新宽度，再通知页面；重试一次兜住"这一帧还没量好"
         if (webView == null) return;
         webView.postDelayed(() -> reflowPage(), 120);
@@ -2979,7 +2935,7 @@ public class MainActivity extends Activity {
         appendReport("\n🔧 内核缺模块（ERR_MODULE_NOT_FOUND）→ 自动修复（先离线，再补包）\n");
         runOnUiThread(() -> {
             try {
-                statusBar.setText("Tdsh · 内核缺模块，正在自动修复…");
+                statusBar.setText(BuildConfig.APP_BRAND + " · 内核缺模块，正在自动修复…");
                 if (topBar != null) {
                     topBar.animate().cancel();
                     topBar.setAlpha(1f);
@@ -3097,7 +3053,7 @@ public class MainActivity extends Activity {
 
         runOnUiThread(() -> {
             statusBar.setText(BuildConfig.APP_BRAND + " · 初始化失败：" + firstLine(msg));
-            InitUi.failed(statusBar, firstLine(msg), !dshWasRunning, shouldUseLight());
+            InitUi.failed(statusBar, firstLine(msg), !dshWasRunning, panelLight);
             // 顶部栏可能已经被 onServerReady 收起来了，这里必须重新亮出来，
             // 否则「重试」按钮根本点不到。
             if (topBar != null) {
@@ -3106,6 +3062,7 @@ public class MainActivity extends Activity {
                 topBar.setVisibility(View.VISIBLE);
             }
             if (retryButton != null) retryButton.setVisibility(View.VISIBLE);
+            if (!dshWasRunning) dismissSplash();
 
             String detail = "\n❌ 初始化失败：" + msg + "\n"
                     + "   · 常见原因：网络不通 / 容器内 DNS 解析失败 / 存储空间不足 / 内核没装完\n"
@@ -3306,7 +3263,7 @@ public class MainActivity extends Activity {
     /** 「修复」按钮：先问一句再动手（会跑几分钟 npm）。 */
     private void confirmBootRepair() {
         final String ver = KernelUpgrade.installedVersion(this);
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("修复启动（不动会话）")
                 .setMessage("会在容器里重新安装一遍 DSH 内核"
                         + (ver == null ? "（读不到已装版本，将装最新版）" : "（" + ver + "）")
@@ -3519,9 +3476,9 @@ public class MainActivity extends Activity {
         this.sLastFailure = null;
         this.runOnUiThread(() -> {
             if (this.retryButton != null) {
-                this.retryButton.setVisibility(8);
+                this.retryButton.setVisibility(View.GONE);
             }
-            this.output.setVisibility(0);
+            this.output.setVisibility(View.VISIBLE);
         });
     }
 
@@ -3841,6 +3798,15 @@ public class MainActivity extends Activity {
     }
 
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_SPLASH_HTML) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                String err = CustomSplash.importFromUri(this, data.getData(), true);
+                toast(err == null
+                        ? "已上传并启用自定义 HTML 开屏（下次启动生效，可在手机权限页预览）"
+                        : "上传失败：" + err);
+            }
+            return;
+        }
         if (Env.IS_SU && requestCode == REQ_QR_SCAN) {
             String qr = (resultCode == RESULT_OK && data != null) ? data.getStringExtra("qr") : null;
             deliverQrScanResult(qr);
@@ -3895,7 +3861,7 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT < 23) {
             return;
         }
-        if (this.checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE") != 0) {
+        if (this.checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             this.requestPermissions(new String[]{"android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE"}, 1001);
         }
     }
@@ -3994,7 +3960,7 @@ public class MainActivity extends Activity {
         this.bootSelfTestMs = this.bootEl();
         this.progress(t10, "  启动前台服务（App 退到后台也能存活）…\n");
         this.startDshService();
-        this.runOnUiThread(() -> this.statusBar.setText("Tdsh · 正在启动 dsh web…"));
+        this.runOnUiThread(() -> this.statusBar.setText(BuildConfig.APP_BRAND + " · 正在启动 dsh web…"));
         this.awaitUrl();
         this.bootUrlMs = this.bootEl();
         mark("dsh web 就绪（awaitUrl 返回）");
@@ -4227,7 +4193,7 @@ public class MainActivity extends Activity {
                         // ⚠️ 新内核装完前绝不进入 DSH 界面：收起遮挡动画，停留在初始化界面实时展示进度
                         runOnUiThread(() -> {
                             dismissSplash();
-                            statusBar.setText("Tdsh · 正在更新内核至 " + target + "（完成后再进入界面）");
+                            statusBar.setText(BuildConfig.APP_BRAND + " · 正在更新内核至 " + target + "（完成后再进入界面）");
                         });
                         DshService.stopForKernelUpgrade(this);
                         splashProgress(0.26f);
@@ -5367,10 +5333,10 @@ public class MainActivity extends Activity {
      */
     private void splashProgress(float p) {
         runOnUiThread(() -> {
-            final TdshSplashView vv = splash;
-            if (vv != null) vv.setProgress(p);
+            final View vv = splash;
+            if (vv != null) splashSetProgress(vv, p);
             try {
-                InitUi.progress(statusBar, p, shouldUseLight());
+                InitUi.progress(statusBar, p, panelLight);
             } catch (Throwable ignore) { }
         });
     }
@@ -5977,7 +5943,7 @@ public class MainActivity extends Activity {
              * 但**肉眼完全看不到**，用户反馈"根本就没有发生这个过程"。
              * 现在把"交棒"推迟到收尾播完之后，收尾才是真的看得见。
              */
-            final TdshSplashView v = splash;
+            final View v = splash;
             /*
              * ── 交棒策略（2026-10-17 改，用户要求"动画结尾盖住 DSH 自己转圈那段"）──
              *
@@ -5997,6 +5963,8 @@ public class MainActivity extends Activity {
                 }
             };
             final Runnable handOver = () -> {
+                if (initPanel != null) initPanel.setVisibility(View.GONE);
+                output.setVisibility(View.GONE);
                 try {
                     webView.setVisibility(View.VISIBLE);
                 } catch (Throwable ignore) { }
@@ -6011,7 +5979,7 @@ public class MainActivity extends Activity {
                 return;
             }
 
-            v.setProgress(1f);                    // 读数补满：已就绪 / 100.0%
+            splashSetProgress(v, 1f);                    // 读数补满：已就绪 / 100.0%
             /*
              * ⚠️ 必须**两边都满足**才揭幕（2026-10-17 第二次修）。
              *
@@ -6050,7 +6018,7 @@ public class MainActivity extends Activity {
                 endingDone[0] = true;
                 tryReveal[0].run();
             };
-            v.postDelayed(() -> v.collapse(endFinish), wait);
+            v.postDelayed(() -> splashCollapse(v, endFinish), wait);
             // 兜底 1：收尾回调万一没来，也当它播完了
             v.postDelayed(endFinish, wait + 1800);
             // 兜底 2：页面迟迟不加载完（白屏/失败），绝不把开屏卡成永久封面
@@ -6088,52 +6056,53 @@ public class MainActivity extends Activity {
      *   <li>兜底超时：即便上面都没发生，{@link #SPLASH_MAX_MS} 之后自动收起。</li>
      * </ol>
      */
-    private void dismissSplash() {
-        if (splash == null) return;
-        final TdshSplashView v = splash;
-        splash = null;                       // 先置空 → 幂等（重复调用直接返回）
-        // 显式停掉 60fps 心跳：视图可能还没 detached，光靠 onDetachedFromWindow 不够及时
-        try { v.stopAnimating(); } catch (Throwable ignore) { }
-        /*
-         * 开屏期间顶部状态栏是被我们藏起来的（用户要求去掉那条栏）。
-         * 现在要收起开屏了，如果**不是**因为"服务已就绪"（那种情况下
-         * onServerReady 自己会把整条栏收掉），就必须把它恢复出来 ——
-         * 因为「重试」按钮在这条栏上，失败时用户得能点到。
-         */
-        if (webView == null || webView.getVisibility() != View.VISIBLE) {
+    private final Runnable splashTimeout = () -> dismissSplash(true);
+
+    private void dismissSplash() { dismissSplash(false); }
+
+    private void dismissSplash(boolean tapped) {
+        final View cover = splash;
+        if (cover == null) return;
+        splash = null;
+        uiHandler.removeCallbacks(splashTimeout);
+        cover.setOnClickListener(null);
+        boolean terminal = webView == null || webView.getVisibility() != View.VISIBLE;
+        if (terminal) {
             restoreWindowChrome();
-            if (topBar != null) {
-                topBar.animate().cancel();
-                topBar.setVisibility(View.VISIBLE);
-                topBar.animate().alpha(1f).setDuration(200).start();
+            applyStatusBarIconTint(panelLight);
+            if (tapped && initPanel != null) {
+                // Server may already be up while the first page is still rendering.
+                initPanel.setVisibility(View.VISIBLE);
+                output.setVisibility(View.VISIBLE);
+                if (pageReveal != null) {
+                    InitUi.progress(statusBar,1f,panelLight);
+                    InitUi.status(statusBar,BuildConfig.APP_BRAND + " · 加载界面","服务已就绪",panelLight);
+                }
             }
+            applyContentPadding();
         }
-        long shown = SystemClock.uptimeMillis() - splashShownAt;
-        long wait = Math.max(0L, SPLASH_MIN_MS - shown);
-        Runnable hide = () -> {
-            try {
-                v.animate().alpha(0f).setDuration(140).withEndAction(() -> {
-                    try {
-                        v.setVisibility(View.GONE);
-                        ViewGroup gp = (ViewGroup) v.getParent();
-                        if (gp != null) gp.removeView(v);
-                    } catch (Throwable ignore) { }
-                }).start();
-            } catch (Throwable t) {
-                try { v.setVisibility(View.GONE); } catch (Throwable ignore) { }
+        final boolean animate = tapped && terminal && !HighFps.isPowerSave(this);
+        final Runnable remove = () -> {
+            if (cover.getParent() instanceof ViewGroup) {
+                splashStop(cover);
+                ((ViewGroup)cover.getParent()).removeView(cover);
             }
         };
-        // 启动很快时也别"闪一下"：先保证露脸到最短时长
-        if (wait > 0) uiHandler.postDelayed(hide, wait); else runOnUiThread(hide);
-        // 兜底：无论动画/回调出什么岔子，超过上限一定移除
-        uiHandler.postDelayed(this::forceRemoveSplash, SPLASH_MAX_MS);
-    }
-
-    /** 兜底移除（不依赖任何动画回调）。 */
-    private void forceRemoveSplash() {
-        try {
-            if (splash != null) { splash.setVisibility(View.GONE); splash = null; }
-        } catch (Throwable ignore) { }
+        Runnable hide = () -> {
+            // Keep the live frame until it fades out. stopAnimating() clears all artwork.
+            if (animate && initPanel != null && initPanel.isShown()) {
+                initPanel.setTranslationY(Ui.dp(this,14));
+                initPanel.animate().translationY(0).setDuration(320)
+                        .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+            }
+            cover.animate().alpha(0f).scaleX(animate ? 1.025f : 1f).scaleY(animate ? 1.025f : 1f)
+                    .setDuration(animate ? 290 : 140)
+                    .setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator())
+                    .withEndAction(remove).start();
+            uiHandler.postDelayed(remove,650);
+        };
+        long wait = tapped ? 0 : Math.max(0L,SPLASH_MIN_MS-(SystemClock.uptimeMillis()-splashShownAt));
+        if (wait > 0) uiHandler.postDelayed(hide,wait); else hide.run();
     }
 
     // ── 插件把前端卡死时的自救（配合 patch.js 的 bootWatchdog）──────────
@@ -6513,7 +6482,7 @@ public class MainActivity extends Activity {
             box.addView(Ui.button(this, "显示界面", false, v -> showWebViewAnyway()));
             box.addView(Ui.button(this, "复制日志", false, v -> copyLogToClipboard()));
 
-            new AlertDialog.Builder(this)
+            Panels.alert(this)
                     .setTitle("界面没能加载出来")
                     .setView(box)
                     .show();
@@ -6666,7 +6635,7 @@ public class MainActivity extends Activity {
             appendReport("  ❌ 系统 WebView 太旧：Chrome/" + webViewVersion
                     + "（需要 " + MIN_WEBVIEW_MAJOR + "+，包名 " + pkg + "）\n");
 
-            new AlertDialog.Builder(this)
+            Panels.alert(this)
                     .setTitle("这台手机的系统 WebView 太旧")
                     .setMessage(msg)
                     .setPositiveButton("去更新", (d, w) -> openWebViewStorePage(pkg))
@@ -7083,8 +7052,9 @@ public class MainActivity extends Activity {
                 final boolean light = s.equals("light") || s.equals("true") || s.equals("1");
                 Ui.setDshLight(MainActivity.this, light);
                 runOnUiThread(() -> {
+                    refreshPanelTheme();
                     applyStatusBarIconTint(light);
-                    if (pageBgColor == 0 && contentRoot != null) {
+                    if (pageBgColor == 0 && contentRoot != null && (initPanel == null || !initPanel.isShown())) {
                         contentRoot.setBackgroundColor(light ? 0xFFFFFFFF : 0xFF17181B);
                     }
                 });
@@ -7760,26 +7730,73 @@ public class MainActivity extends Activity {
 
     // ── Phase 2：设置页与前台服务 ──────────────────────────────
 
-    /**
-     * 设置对话框（初始化阶段的那个「设置」）：容器终端 / 历史备份 / API Key。
-     *
-     * <p>0.4.9.13 起它不再只是"填 Key"：用户要求容器终端与一键修复要在这里够得着，
-     * 顺带把"历史还在不在"做成了可见信息。
-     */
+    /** Rebind just the native panel, preserving the web session, retry callbacks and live log. */
+    private void refreshPanelTheme() {
+        if (initPanel == null || !(initPanel.getParent() instanceof FrameLayout)) return;
+        Ui.applyTheme(this);
+        if (panelLight == Ui.isLight()) return;
+        panelLight = Ui.isLight();
+        FrameLayout stack = (FrameLayout)initPanel.getParent();
+        int pos = stack.indexOfChild(initPanel), visibility = initPanel.getVisibility();
+        int y = outputScroll.getScrollY(), pageY = initPanel.getScrollY();
+        InitUi.Refs refs = (InitUi.Refs)statusBar.getTag();
+        float progress = refs.lastProgress;
+        String reason = refs.errCard.getVisibility() == View.VISIBLE ? refs.errReason.getText().toString() : null;
+        String sub = refs.heroSub.getText().toString(), tag = refs.logTag.getText().toString();
+        stack.removeView(initPanel);
+        ((ViewGroup)outputScroll.getParent()).removeView(outputScroll);
+        outputScroll.removeView(output);
+        InitLog.styleLog(output,panelLight,Ui.SUB);
+        output.setText(output.getText().toString());
+        initPanel = InitLog.buildCompactPanel(this,outputScroll,output,statusBar,retryButton,
+                this::manualRestartDsh,() -> startActivity(new Intent(this,TerminalActivity.class)),
+                this::showSettingsDialog,Ui.BG,panelLight);
+        initPanel.setVisibility(visibility);
+        stack.addView(initPanel,pos,new FrameLayout.LayoutParams(-1,-1));
+        topBar.setBackgroundColor(Ui.BG);
+        topBar.getChildAt(0).setBackground(Ui.round(Ui.CARD,0,26,this));
+        statusBar.setTextColor(Ui.TEXT);
+        InitUi.styleSettings(settingsButton,Ui.BG,panelLight);
+        InitUi.styleSettings(manualRestartBtn,Ui.BG,panelLight);
+        InitUi.styleRetry(retryButton,Ui.BG,panelLight);
+        refs.heroSub.setText(sub);
+        refs.logTag.setText(tag);
+        InitUi.progress(statusBar,progress,panelLight);
+        if (reason != null) InitUi.failed(statusBar,reason,true,panelLight);
+        if (visibility == View.VISIBLE) {
+            contentRoot.setBackgroundColor(Ui.BG);
+            applyStatusBarIconTint(panelLight);
+        }
+        if (settingsPanel != null && settingsPanel.isShowing() && settingsKey != null) {
+            String draft = settingsKey.getText().toString();
+            int anchor = settingsScroll.getScrollY();
+            settingsPanel.dismiss();
+            showSettingsDialog();
+            if (settingsKey != null && settingsScroll != null) {
+                settingsKey.setText(draft);
+                ScrollView scroll = settingsScroll;
+                scroll.post(() -> scroll.scrollTo(0,anchor));
+            }
+        }
+        applyContentPadding();
+        initPanel.post(() -> { initPanel.scrollTo(0,pageY); outputScroll.scrollTo(0,y); });
+    }
+
     private void showSettingsDialog() {
-        int pad = (int) (24 * getResources().getDisplayMetrics().density);
+        if (isFinishing() || isDestroyed() || (settingsPanel != null && settingsPanel.isShowing())) return;
+        Ui.applyTheme(this);
+        int pad = Ui.dp(this,16);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(pad, pad, pad, pad);
+        box.setPadding(0,0,0,0);
 
         boolean ready = isContainerReady() && DshService.getUrl() != null;
 
         // ── 状态卡片（原来的密集说明改成"一眼看到现状"）──────────────
-        LinearLayout cStatus = Ui.card(this, null, null);
+        LinearLayout cStatus = Ui.group(this);
         cStatus.addView(Ui.item(this, "🩺", ready ? Ui.ok() : Ui.WARN,
                 ready ? "容器已就绪" : "容器未就绪",
-                ready ? "dsh 已在容器里跑起来，页面随时可用"
-                      : "容器还没启动；这里改的 Key 会在它启动时生效",
+                ready ? null : "启动后应用此处保存的 Key",
                 Ui.pill(this, ready ? "运行中" : "待启动", ready ? Ui.ok() : Ui.WARN),
                 null));
         if (sLastFailure != null) {
@@ -7789,7 +7806,7 @@ public class MainActivity extends Activity {
         box.addView(cStatus);
 
         // ── 常用（容器终端 / 备份）──────────────────────────────
-        LinearLayout cCommon = Ui.card(this, "常用", null);
+        LinearLayout cCommon = Ui.group(this);
         box.addView(cCommon);
 
 
@@ -7805,10 +7822,9 @@ public class MainActivity extends Activity {
          *   ② 在同一个框里显示历史对话数量，并给一个「备份到 /sdcard」的按钮。
          *      历史只有一份（<base>/rootfs/root/.dsh/sessions），看得见、能备份，才叫放心。
          */
-        final AlertDialog[] holder = new AlertDialog[1];
+        final android.app.Dialog[] holder = new android.app.Dialog[1];
 
-        cCommon.addView(Ui.row(this, "🖥 容器终端 · 一键修复容器",
-                "敲容器里的命令；容器不对劲时一键体检修复（钩子/探针也会接回去，先自动备份历史）",
+        cCommon.addView(Ui.item(this,">_",Ui.TEXT,"容器终端与修复",null,Ui.chevron(this),
                 v -> {
                     if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
                     try {
@@ -7818,23 +7834,100 @@ public class MainActivity extends Activity {
                     }
                 }));
 
-        cCommon.addView(Ui.row(this, "💾 备份历史对话到 /sdcard",
-                "复制一份到 /sdcard/.dsh-phone/backup/（独立于容器，卸载 App 也还在）",
+        cCommon.addView(Ui.item(this,"📂",Ui.TEXT,"备份历史对话到 /sdcard",
+                "卸载后仍保留在 .dsh-phone/backup/",Ui.chevron(this),
                 v -> {
                     if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
                     backupSessionsToShared();
                 }));
 
-        final boolean safeTopNow = isTopSafeAreaMode(this);
-        cCommon.addView(Ui.row(this,
-                safeTopNow ? "📱 顶部显示安全区：已开启（防插件遮挡）" : "📱 顶部显示安全区：关闭（全屏壁纸覆盖）",
-                safeTopNow ? "画面从状态栏下沿开始，第三方插件绝不与通知栏重叠；点此切回全屏壁纸"
-                           : "壁纸通顶零黑条；若遇第三方插件按钮被通知栏挡住，点此开启硬安全区（即时生效）",
-                v -> {
-                    boolean next = !isTopSafeAreaMode(MainActivity.this);
-                    setTopSafeAreaMode(MainActivity.this, next);
-                    toast(next ? "已开启顶部显示安全区（即时生效）" : "已切回全屏壁纸覆盖（即时生效）");
-                    if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+        cCommon.addView(Ui.item(this,"📦",Ui.TEXT,"历史备份与还原",null,Ui.chevron(this),
+                v -> startActivity(new Intent(this,HistoryBackupActivity.class))));
+        LinearLayout appearance = Ui.card(this,"外观与交互",null);
+        box.addView(appearance);
+        android.widget.Switch safeToggle = new android.widget.Switch(this);
+        safeToggle.setText("顶部显示安全区");
+        Ui.styleSwitch(safeToggle);
+        safeToggle.setChecked(isTopSafeAreaMode(this));
+        safeToggle.setOnCheckedChangeListener((view,next) -> {
+            setTopSafeAreaMode(MainActivity.this,next);
+            toast(next ? "已开启顶部显示安全区（即时生效）" : "已切回全屏壁纸覆盖（即时生效）");
+            if (holder[0] != null) holder[0].dismiss();
+        });
+        appearance.addView(safeToggle);
+        appearance.addView(Ui.hint(this,"开启可避免插件遮挡状态栏，关闭后壁纸延伸到顶部。"));
+
+        appearance.addView(Ui.row(this, "开屏动画风格 · " + CustomSplash.activeStyleLabel(this),
+                "可选宇宙色彩 / 黑白简约 / 自定义 HTML，下次启动生效", v -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    String[] opts = {
+                            "宇宙色彩（默认）",
+                            "黑白简约",
+                            CustomSplash.hasCustomHtml(this) ? "自定义 HTML 动画（已上传）" : "自定义 HTML 动画（上传文件）"
+                    };
+                    String curStyle = CustomSplash.activeStyle(this);
+                    int checked = CustomSplash.STYLE_MONO.equals(curStyle) ? 1
+                            : (CustomSplash.STYLE_HTML.equals(curStyle) ? 2 : 0);
+                    Panels.alert(this)
+                            .setTitle("选择开屏动画风格")
+                            .setSingleChoiceItems(opts, checked, (d, which) -> {
+                                d.dismiss();
+                                if (which == 0) {
+                                    CustomSplash.setStyle(this, CustomSplash.STYLE_COSMIC);
+                                    toast("已切换为宇宙色彩（默认）");
+                                } else if (which == 1) {
+                                    CustomSplash.setStyle(this, CustomSplash.STYLE_MONO);
+                                    toast("已切换为黑白简约");
+                                } else if (CustomSplash.hasCustomHtml(this)) {
+                                    CustomSplash.setStyle(this, CustomSplash.STYLE_HTML);
+                                    toast("已切换为自定义 HTML 开屏");
+                                } else {
+                                    try {
+                                        startActivityForResult(CustomSplash.buildPickerIntent(), REQ_SPLASH_HTML);
+                                    } catch (Throwable t) {
+                                        toast("打不开文件选择器：" + t.getMessage());
+                                    }
+                                }
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                }));
+        appearance.addView(Ui.row(this, "自定义 HTML 开屏动画",
+                CustomSplash.summary(this), v -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    String[] acts = {
+                            "上传本地 HTML 文件",
+                            "生成示例 HTML 模板并启用",
+                            "复制智能体编辑路径（" + CustomSplash.sharedHtmlFile().getAbsolutePath() + "）",
+                            "清除自定义并恢复默认"
+                    };
+                    Panels.alert(this)
+                            .setTitle("自定义 HTML 开屏动画")
+                            .setItems(acts, (d, which) -> {
+                                if (which == 0) {
+                                    try {
+                                        startActivityForResult(CustomSplash.buildPickerIntent(), REQ_SPLASH_HTML);
+                                    } catch (Throwable t) {
+                                        toast("打不开文件选择器：" + t.getMessage());
+                                    }
+                                } else if (which == 1) {
+                                    String err = CustomSplash.installStarterTemplate(this, true);
+                                    toast(err == null ? "已生成示例模板并启用自定义开屏" : "生成失败：" + err);
+                                } else if (which == 2) {
+                                    android.content.ClipboardManager cm =
+                                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                                    if (cm != null) {
+                                        cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                                                "custom-splash-path", CustomSplash.sharedHtmlFile().getAbsolutePath()));
+                                    }
+                                    toast("已复制路径，可直接让智能体修改此 HTML 动画");
+                                } else if (which == 3) {
+                                    CustomSplash.clear(this);
+                                    toast("已清除自定义开屏并恢复宇宙色彩");
+                                }
+                            })
+                            .setNegativeButton("关闭", null)
+                            .show();
                 }));
 
         /*
@@ -7847,24 +7940,24 @@ public class MainActivity extends Activity {
          * 落地形态是 /sdcard/.dsh-phone/surface.md（人读）与 surface.json（插件读），
          * 默认开启；关掉时把 enabled=false 一起写进去，插件下一轮立刻停止注入。
          */
-        LinearLayout cSurf = Ui.card(this, "Surface 注入", "把 App 的状态与最近动作投影给会话里的 AI");
-        final TextView surfBtn = new TextView(this);
-        surfBtn.setTextSize(12.5f);
-        surfBtn.setLineSpacing(Ui.dp(this, 2), 1f);
-        surfBtn.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        android.widget.Switch surfaceToggle = new android.widget.Switch(this);
+        surfaceToggle.setText(R.string.panel_surface);
+        Ui.styleSwitch(surfaceToggle);
+        surfaceToggle.setChecked(Surface.enabled(this));
+        appearance.addView(surfaceToggle);
+        TextView surfBtn = Ui.hint(this,"");
         paintSurfaceRow(surfBtn);
-        surfBtn.setOnClickListener(v -> {
-            boolean now = !Surface.enabled(MainActivity.this);
+        surfaceToggle.setOnCheckedChangeListener((view, now) -> {
             Surface.setEnabled(MainActivity.this, now);
             paintSurfaceRow(surfBtn);
             appendReport("  [设置] Surface 注入 " + (now ? "已开启" : "已关闭") + "\n");
             toast(now ? "Surface 注入已开启：AI 下一轮就能看到 App 的状态"
                       : "Surface 注入已关闭：AI 下一轮起看不到 App 的状态");
         });
-        cSurf.addView(surfBtn);
-        box.addView(cSurf);
+        surfBtn.setOnClickListener(v -> surfaceToggle.toggle());
+        Ui.press(surfBtn,14);
+        appearance.addView(surfBtn);
 
-        // ── 历史对话：数量用胶囊显示，删除做成一行危险操作 ──────────
         LinearLayout cHist = Ui.card(this, "历史对话", null);
         int nSes = countSessions();
         cHist.addView(Ui.item(this, "🗂", Ui.ACCENT, "会话数量",
@@ -7872,10 +7965,10 @@ public class MainActivity extends Activity {
                         + "而那一步会先自动备份一份",
                 Ui.pill(this, nSes < 0 ? "读不到" : nSes + " 个", nSes < 0 ? Ui.WARN : Ui.ok()),
                 null));
-        cHist.addView(Ui.row(this, "🗑 删除历史对话（含已归档）",
+        cHist.addView(Ui.row(this, "删除历史对话（含已归档）",
                 "彻底清除、不可恢复；API Key、插件、白名单不受影响",
                 v -> confirmWipeSessions()));
-        box.addView(cHist);
+
 
         // ── 删除历史对话（含归档）────────────────────────────────
         /*
@@ -7895,7 +7988,29 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = pad / 2;
-        cKey.addView(input, lp);
+        input.setSingleLine();
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setTypeface(android.graphics.Typeface.DEFAULT);
+        input.setSaveEnabled(false);
+        LinearLayout entry = new LinearLayout(this);
+        entry.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        entry.addView(input,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+        android.widget.ImageView eye = new android.widget.ImageView(this);
+        eye.setImageDrawable(new LineIcon(this,"eye",Ui.TEXT,22));
+        eye.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+        eye.setContentDescription("显示密钥");
+        eye.setOnClickListener(v -> {
+            boolean reveal = input.getTransformationMethod() != null;
+            int cursor = input.getSelectionEnd();
+            input.setTransformationMethod(reveal ? null : android.text.method.PasswordTransformationMethod.getInstance());
+            if (cursor >= 0) input.setSelection(cursor);
+            eye.setContentDescription(reveal ? "隐藏密钥" : "显示密钥");
+            eye.setAlpha(reveal ? .6f : 1f);
+        });
+        Ui.press(eye,24);
+        entry.addView(eye,Ui.dp(this,48),Ui.dp(this,48));
+        cKey.addView(entry,lp);
 
         /*
          * ── 容器里那份 Key（2026-11-05 用户报障的根因，必须在界面上说出来）────────
@@ -7914,7 +8029,26 @@ public class MainActivity extends Activity {
         credHint.setTextSize(12f);
         credHint.setPadding(0, pad / 2, 0, 0);
         cKey.addView(credHint);
+        cKey.addView(Ui.row(this,"自定义中转站","模型提供方、官方 API 与重试策略",
+                v -> startActivity(new Intent(this,RelayActivity.class))));
+        if (Env.IS_SU) {
+            TextView dns = Ui.pill(this,NetworkEpochMonitor.dnsMode(this),Ui.ACCENT);
+            cKey.addView(Ui.item(this,"🌐",Ui.ACCENT,"双栈 DNS","切换后重启生效",dns,v -> {
+                PhonePermActivity.cycleDnsMode(this);
+                dns.setText(NetworkEpochMonitor.dnsMode(this));
+            }));
+            android.widget.Switch network = new android.widget.Switch(this);
+            network.setText("切网自动回收连接 · 重启生效");
+            Ui.styleSwitch(network);
+            network.setChecked(NetworkEpochMonitor.isNetEpochEnabled(this));
+            network.setOnClickListener(v -> {
+                PhonePermActivity.toggleNetEpoch(this);
+                network.setChecked(NetworkEpochMonitor.isNetEpochEnabled(this));
+            });
+            cKey.addView(network);
+        }
         box.addView(cKey);
+        box.addView(cHist);
         final Runnable paintCredHint = () -> {
             String stored = Credentials.storedKey(this);
             if (stored == null) stored = "";
@@ -7926,11 +8060,11 @@ public class MainActivity extends Activity {
                 return;
             }
             if (stored.equals(typed)) {
-                credHint.setTextColor(Color.parseColor("#7BD88F"));
+                credHint.setTextColor(Ui.ok());
                 credHint.setText("容器里那份与这里一致（" + ApiKey.mask(stored) + "）。");
                 return;
             }
-            credHint.setTextColor(Color.parseColor("#FFB020"));
+            credHint.setTextColor(Ui.WARN);
             credHint.setText("⚠ 容器里还存着一份「不同的」Key（" + ApiKey.mask(stored) + "）。\n"
                     + "dsh 优先用它，所以只改上面这里不生效（/models 会 401）。\n"
                     + "保存时会自动把容器里那份也换成同一份（原文件备份为 .credentials.yaml.bak）。");
@@ -7954,7 +8088,7 @@ public class MainActivity extends Activity {
         final int offNow = Env.disabledBundles(this).size();
         LinearLayout cMaint = Ui.card(this, "运行与维护", null);
         box.addView(cMaint);
-        cMaint.addView(Ui.row(this, (safeNow ? "🛡 安全启动：已开启" : "🛡 安全启动（禁用所有插件）"),
+        cMaint.addView(Ui.row(this, (safeNow ? "安全启动：已开启" : "安全启动（禁用所有插件）"),
                 safeNow
                         ? "第三方插件已停用 " + offNow + " 个 · 点这里恢复全部并重启"
                         : "开启后只加载官方插件与自带插件 —— 插件把界面卡住时用它",
@@ -7974,7 +8108,7 @@ public class MainActivity extends Activity {
             long rss = DshService.lastRssMb();
             if (rss <= 0) rss = DshService.currentRssMb();
             cMaint.addView(Ui.row(this,
-                    "🧠 dsh 内存：" + (rss <= 0 ? "服务未运行" : rss + " MB"),
+                    "dsh 内存：" + (rss <= 0 ? "服务未运行" : rss + " MB"),
                     MemGuard.summary(this) + " · 点这里滑动调整（400~8192 MB，也可关闭）",
                     v -> {
                         if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
@@ -7991,7 +8125,7 @@ public class MainActivity extends Activity {
          */
         try {
             final boolean ignored = batteryOptIgnored();
-            cMaint.addView(Ui.row(this, "🔋 电池优化白名单",
+            cMaint.addView(Ui.row(this, "电池优化白名单",
                     ignored ? "已豁免 —— 锁屏后 dsh 不容易被系统掐掉"
                             : "未豁免 —— 锁屏后可能被杀，定时任务不触发。点这里去申请",
                     v -> askIgnoreBattery()));
@@ -8007,7 +8141,7 @@ public class MainActivity extends Activity {
         try {
             final boolean stoppedNow = DshService.isUserStopped(this);
             cMaint.addView(Ui.row(this,
-                    stoppedNow ? "▶ 启动 DSH" : "⏸ 停止 DSH（不再自动重启）",
+                    stoppedNow ? "启动 DSH" : "停止 DSH（不再自动重启）",
                     stoppedNow ? "已手动停止：不会自己起来。点这里重新启动"
                                : "停掉容器里的 dsh 并关掉自动重启；想用时再点这里",
                     v -> {
@@ -8018,7 +8152,7 @@ public class MainActivity extends Activity {
                             toast("正在启动 DSH…");
                             startProvisioning("手动启动");
                         } else {
-                            new AlertDialog.Builder(this)
+                            Panels.alert(this)
                                     .setTitle("停止 DSH？")
                                     .setMessage("会停掉容器里的 dsh（对话数据不会丢），"
                                             + "并且**不再自动重启**。\n\n"
@@ -8027,11 +8161,11 @@ public class MainActivity extends Activity {
                                         DshService.stopByUser(this);
                                         appendReport("  [设置] 用户手动停止 DSH\n");
                                         toast("已停止（不会自动重启）");
-                                        statusBar.setText("Tdsh · 已停止（手动）");
+                                        statusBar.setText(BuildConfig.APP_BRAND + " · 已停止（手动）");
                                         webView.setVisibility(View.GONE);
                                         if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
             output.setVisibility(View.VISIBLE);
-                                        appendBanner("⏸ DSH 已停止。要重新启动：设置 →「启动 DSH」。\n");
+                                        appendBanner("DSH 已停止。要重新启动：设置 →「启动 DSH」。\n");
                                     })
                                     .setNegativeButton("取消", null)
                                     .show();
@@ -8045,7 +8179,7 @@ public class MainActivity extends Activity {
          * 会让 connection 插件永远激活失败、3080 永远不监听。
          */
         try {
-            cMaint.addView(Ui.row(this, "🧹 清理内核锁（卡在「正在启动」时点它）",
+            cMaint.addView(Ui.row(this, "清理内核锁（卡在「正在启动」时点它）",
                     "上次被强杀会留下 .credentials.yaml.lock；启动时其实已自动清，这个按钮随时可用",
                     v -> {
                         String r = cleanKernelLocksNow();
@@ -8058,10 +8192,10 @@ public class MainActivity extends Activity {
             final File kBak = new File(Env.SHARED_DIR, "kernel.tgz");
             if (kBak.isFile() && kBak.length() > 0) {
                 final long mb = Math.max(1L, kBak.length() / (1024L * 1024L));
-                cMaint.addView(Ui.row(this, "🗂 清理离线内核备份（约 " + mb + " MB）",
+                cMaint.addView(Ui.row(this, "清理离线内核备份（约 " + mb + " MB）",
                         kBak.getAbsolutePath() + "（离线救核用，日常正常可按需释放空间）",
                         v -> {
-                            new AlertDialog.Builder(this)
+                            Panels.alert(this)
                                     .setTitle("删除离线内核备份？")
                                     .setMessage("将删除 " + kBak.getAbsolutePath() + "（约 " + mb + " MB），"
                                             + "不会影响当前正在运行的内核与任何对话数据。\n\n"
@@ -8082,7 +8216,7 @@ public class MainActivity extends Activity {
         /* ── Shizuku 重启后未运行引导（一键拉起 Shizuku 激活页）── */
         try {
             if (ShizukuBridge.isInstalled(this) && !ShizukuBridge.isRunning()) {
-                cMaint.addView(Ui.row(this, "⚡ 启动 Shizuku（当前未运行）",
+                cMaint.addView(Ui.row(this, "启动 Shizuku（当前未运行）",
                         "手机重启后需重新激活 Shizuku，否则虚拟屏与特权命令不可用。点此直接打开 Shizuku",
                         v -> {
                             if (!ShizukuBridge.openShizukuApp(this)) {
@@ -8092,61 +8226,39 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignore) { }
 
-        // 内容变多了（终端/备份/历史/Key），套一层滚动：小屏和横屏都不会顶出屏幕
-        ScrollView sc = new ScrollView(this);
-        sc.addView(box);
-        holder[0] = new AlertDialog.Builder(this)
-                .setTitle("设置")
-                .setView(sc)
-                .setPositiveButton(ready ? "保存并重启 DSH" : "保存", (d, w) -> {
-                    // 洗一遍再存：手机上的 Key 几乎都是复制来的，夹着零宽空格是常态
-                    String k = ApiKey.sanitize(input.getText().toString());
-                    DshService.setApiKey(this, k);
-                    appendReport("  [设置] API Key " + (k.isEmpty() ? "已清空" : "已更新（" + ApiKey.mask(k) + "）") + "\n");
-                    /*
-                     * 只写 App 这一份是不够的 —— 容器里那份（网页「设置 → 模型」写的）
-                     * 优先级更高，留着旧 Key 就永远 401。这里顺手统一成同一份。
-                     */
-                    if (!k.isEmpty()) {
-                        final String syncMsg = Credentials.syncFromAppKey(this, k);
-                        appendReport("  [设置] 容器凭据：" + syncMsg + "\n");
-                        toast(syncMsg);
-                    }
-                    applyApiKeyAndMaybeRestart();
-                })
-                .setNeutralButton("复制日志", (d, w) -> copyLogToClipboard())
-                .setNegativeButton("关闭", null)
-                .create();
-        holder[0].create();
-        /*
-         * 弹窗底色跟主题走（2026-11-25 用户截图：白色卡片贴在黑色对话框上）。
-         *
-         * 卡片颜色来自 Ui.CARD（跟随 DSH 主题），而 AlertDialog 自带的是系统深色底 ——
-         * 浅色主题下就成了"白卡片 + 黑底"的割裂感。这里把窗口底色改成 Ui.BG，两边一致。
-         */
-        try {
-            if (holder[0].getWindow() != null) {
-                holder[0].getWindow().setBackgroundDrawable(
-                        new android.graphics.drawable.ColorDrawable(Ui.BG));
-                holder[0].getWindow().setDimAmount(0.6f);
+        holder[0] = Panels.settings(this,box,ready ? "保存并重启 DSH" : "保存",() -> {
+            // 洗一遍再存：手机上的 Key 几乎都是复制来的，夹着零宽空格是常态
+            String k = ApiKey.sanitize(input.getText().toString());
+            DshService.setApiKey(this, k);
+            appendReport("  [设置] API Key " + (k.isEmpty() ? "已清空" : "已更新（" + ApiKey.mask(k) + "）") + "\n");
+            /*
+             * 只写 App 这一份是不够的 —— 容器里那份（网页「设置 → 模型」写的）
+             * 优先级更高，留着旧 Key 就永远 401。这里顺手统一成同一份。
+             */
+            if (!k.isEmpty()) {
+                final String syncMsg = Credentials.syncFromAppKey(this, k);
+                appendReport("  [设置] 容器凭据：" + syncMsg + "\n");
+                toast(syncMsg);
             }
-        } catch (Throwable ignore) { }
-        holder[0].show();
+            applyApiKeyAndMaybeRestart();
+        },this::copyLogToClipboard);
+        settingsKey = input;
+        settingsScroll = (ScrollView)box.getParent();
+        settingsPanel = holder[0];
+        settingsPanel.setOnDismissListener(d -> {
+            if (settingsPanel == d) {
+                settingsPanel = null;
+                settingsScroll = null;
+                settingsKey = null;
+            }
+        });
     }
 
-    /**
-     * 设置里那一行「Surface 注入」的文案与配色（开 = 绿、关 = 黄）。
-     *
-     * <p>写成独立方法是因为切换后要**原地重绘**：这一行没有 Switch 控件，
-     * 状态就写在文字与颜色里，重绘逻辑不能散两处。
-     */
     private void paintSurfaceRow(TextView tv) {
         boolean on = Surface.enabled(this);
-        tv.setTextColor(on ? Color.parseColor("#7BD88F") : Color.parseColor("#FFB020"));
-        tv.setText("🔌 Surface 注入：" + (on ? "已开启" : "已关闭") + "（点一下切换）\n"
-                + "· 把 App 的状态与最近动作投影给会话里的 AI ——\n"
-                + "  /sdcard/.dsh-phone/surface.md（人读）/ surface.json（插件读）；\n"
-                + "· 关掉之后插件不再注入，AI 就只看得到容器里的东西。");
+        tv.setTextColor(Ui.SUB);
+        tv.setText(on ? "AI 可读取 App 状态和最近动作。记录位于 /sdcard/.dsh-phone/ 下的 surface.md 和 surface.json。"
+                : "已关闭。AI 仅能看到容器内的信息。");
     }
 
     /**
@@ -8169,7 +8281,7 @@ public class MainActivity extends Activity {
             final String m = msg;
             runOnUiThread(() -> {
                 appendReport("  [备份] " + m.replace('\n', ' ') + "\n");
-                new AlertDialog.Builder(MainActivity.this)
+                Panels.alert(MainActivity.this)
                         .setTitle(m.startsWith("备份失败") ? "备份失败" : "已备份")
                         .setMessage(m)
                         .setPositiveButton("知道了", null)
@@ -8220,7 +8332,7 @@ public class MainActivity extends Activity {
      */
     private void confirmWipeSessions() {
         int n = countSessions();
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("删除全部历史对话？")
                 .setMessage("将**彻底删除**容器内的会话记录，包含已归档的会话。\n\n"
                         + "当前检测到 " + n + " 个会话目录。\n\n"
@@ -8271,7 +8383,7 @@ public class MainActivity extends Activity {
             }
             runOnUiThread(() -> {
                 appendReport("  [删除] " + res[0] + "\n");
-                if (statusBar != null) statusBar.setText("Tdsh · " + res[0]);
+                if (statusBar != null) statusBar.setText(BuildConfig.APP_BRAND + " · " + res[0]);
                 android.widget.Toast.makeText(this, res[0], android.widget.Toast.LENGTH_LONG).show();
                 // 刷新列表：重载页面，让 DSH 重新读取（此时会话目录已空）
                 refreshConversationList();
@@ -8348,7 +8460,7 @@ public class MainActivity extends Activity {
              * 用户被"一次停 13 个、只能全恢复、全恢复又崩"坑过，所以把两步都摆在明面上。
              */
             int total = Env.disabledBundles(this).size();
-            new AlertDialog.Builder(this)
+            Panels.alert(this)
                     .setTitle("关闭安全启动")
                     .setMessage("现在有 " + total + " 个第三方插件处于停用状态。\n\n"
                             + "· **全部恢复**：一次放回全部，快；但如果里面有问题插件，界面会再崩一次。\n"
@@ -8365,7 +8477,7 @@ public class MainActivity extends Activity {
                     .show();
             return;
         }
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("开启安全启动？")
                 .setMessage("会把**所有第三方插件**停掉，只保留官方插件与 App 自带插件，然后重启 DSH。\n\n"
                         + "· 插件文件只是被挪到 node_modules/.dsh-disabled/，**没有删除**；\n"
@@ -8524,7 +8636,7 @@ public class MainActivity extends Activity {
             output.setVisibility(View.VISIBLE);
             // 用 append 而不是 setText —— 否则会把已有的进度/日志全擦掉
             output.append("\n已保存设置，正在重启容器内的 DSH…\n");
-            statusBar.setText("Tdsh · 重启中…");
+            statusBar.setText(BuildConfig.APP_BRAND + " · 重启中…");
         });
         DshService.requestRestart();
         new Thread(() -> awaitUrl(oldUrl), "await-restart").start();
@@ -8550,7 +8662,7 @@ public class MainActivity extends Activity {
                 topBar.setVisibility(View.VISIBLE);
                 topBar.setAlpha(1f);
             }
-            if (statusBar != null) statusBar.setText("Tdsh · 手动重启中…");
+            if (statusBar != null) statusBar.setText(BuildConfig.APP_BRAND + " · 手动重启中…");
         });
         DshService.requestManualRestart(this);
         new Thread(() -> awaitUrl(oldUrl), "await-manual-restart").start();
@@ -8704,7 +8816,7 @@ public class MainActivity extends Activity {
         if (DshService.isUserStopped(this)) {
             appendReport("  [启动] 用户已手动停止 DSH，跳过起服务\n");
             runOnUiThread(() -> {
-                statusBar.setText("Tdsh · 已停止（手动）");
+                statusBar.setText(BuildConfig.APP_BRAND + " · 已停止（手动）");
                 if (webView != null) webView.setVisibility(View.GONE);
                 if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
                 if (output != null) output.setVisibility(View.VISIBLE);
@@ -8761,6 +8873,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        refreshPanelTheme();
         /*
          * 回到前台再要一次高刷：息屏/切后台时我们在 onPause 里降回了 60Hz
          * （省电、控热），回来必须重新要，否则用户会发现"用一会儿变回 60 帧"。
@@ -8851,6 +8964,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        uiHandler.removeCallbacks(splashTimeout);
+        if (settingsPanel != null) settingsPanel.dismiss();
         // 注意：这里**不能**杀 dsh 进程 —— 它属于前台服务。
         // 早先的版本在 onDestroy 里 destroy() 它，会导致一退出 App 容器就死。
         // 需要真正停止时用 stopService()。

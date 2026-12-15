@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- app_name / a11y_desc / notif_listener_label 由 flavor 资源（src/tdsh 与 src/su）分别提供 -->
+    <string name="panel_environment">%1$s   ·   ARM64   ·   DSH %2$s</string>
+    <string name="panel_surface">Surface 注入</string>
+    <string name="panel_percent">%1$d%%</string>
+    <string name="panel_allow_short">白名单 %1$d</string>
+    <string name="panel_allow">白名单 %1$d 项</string>
 </resources>

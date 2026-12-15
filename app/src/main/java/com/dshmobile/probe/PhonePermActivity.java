@@ -1,14 +1,18 @@
 package com.dshmobile.probe;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /**
  * 「手机权限」—— 类文件夹分级折叠结构。
@@ -20,6 +24,43 @@ import android.widget.TextView;
 public class PhonePermActivity extends Activity {
 
     private static final String FOLDER_PREFS = "dsh_perm_folders";
+    private static final int REQ_SPLASH_HTML = 2101;
+    private Dialog splashPreview;
+    private boolean renderedLight;
+    private android.widget.ScrollView scroll;
+    private OrbitView orbit;
+    private View safeTopRow, styleRow, htmlRow, regionRow, memoryRow, workspaceRow;
+    private View shellRow, grantRow, pluginRow;
+    private TextView disabledBadge;
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putInt("permScroll",scroll.getScrollY());
+        super.onSaveInstanceState(state);
+    }
+
+    private void refreshAppearance() {
+        boolean safe = MainActivity.isTopSafeAreaMode(this);
+        Ui.setItemTitle(safeTopRow, safe ? "顶部显示安全区（已开启）" : "顶部显示安全区（全屏壁纸）");
+        Ui.setItemDesc(safeTopRow, safe ? "避开状态栏与挖孔，点按切回全屏壁纸" : "壁纸通顶，按钮被遮挡时可开启安全区");
+        Ui.setItemDesc(styleRow,CustomSplash.activeStyleLabel(this) + " · 点按切换（支持自定义 HTML）");
+        Ui.setItemDesc(htmlRow,CustomSplash.summary(this));
+        orbit.refreshPalette();
+    }
+
+    private void refreshGrant() {
+        String status = ShizukuBridge.statusText(this);
+        Ui.setItemDesc(shellRow,"允许执行系统命令（phone_sh / phone_fs）· Shizuku：" + status);
+        Ui.setItemDesc(grantRow,"没授权的话开关打开也不会生效 · 当前：" + status);
+        grantRow.setVisibility(ShizukuBridge.hasPermission() ? View.GONE : View.VISIBLE);
+    }
+
+    private void refreshPlugins() {
+        int n = Env.disabledBundles(this).size();
+        Ui.setItemDesc(pluginRow,n == 0 ? "正常（所有插件都会加载）" : "已停用 " + n + " 个插件 · 点这里恢复或彻底删除");
+        Ui.stylePill((TextView)Ui.itemRight(pluginRow),n == 0 ? "正常" : "停用 " + n,n == 0 ? Ui.ok() : Ui.WARN);
+        disabledBadge.setText("停用 " + n);
+        disabledBadge.setVisibility(n == 0 ? View.GONE : View.VISIBLE);
+    }
 
     /** Shell 开关的程序化回弹保护（见 shellRows）。 */
     private boolean refreshingShell;
@@ -39,15 +80,31 @@ public class PhonePermActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Ui.applyTheme(this);
+        renderedLight = Ui.isLight();
         Ui.applySystemBars(this);
-        LinearLayout root = Ui.scaffold(this, "手机权限",
-                "本机能力按文件夹分类管理，点击分类展开", v -> finish());
-
-        // 置顶入口：插件市场（装扩展不属于本机折叠配置，保留最醒目位置）
-        root.addView(grp(nav("🧩", Ui.ACCENT, "插件市场",
-                "从 npm 搜索并安装 DSH 插件", PluginMarketActivity.class)));
+        LinearLayout root = Ui.scaffold(this, "手机权限", null, v -> finish());
+        scroll = (android.widget.ScrollView) root.getParent();
+        orbit = new OrbitView(this,Ui.isLight(),false);
+        scroll.setOnScrollChangeListener((v,x,y,ox,oy) -> orbit.setReveal(y));
+        if (savedInstanceState != null) scroll.post(() -> scroll.scrollTo(0,savedInstanceState.getInt("permScroll")));
+        root.addView(orbit,
+                ViewGroup.LayoutParams.MATCH_PARENT,Ui.dp(this,137));
+        runtime = Ui.status(this,"",Ui.SUB);
+        runtime.setGravity(Gravity.CENTER);
+        root.addView(runtime);
+        LinearLayout stats = new LinearLayout(this);
+        stats.setPadding(0,Ui.dp(this,10),0,Ui.dp(this,18));
+        for (int i=0;i<summary.length;i++) {
+            summary[i] = Ui.hint(this,"");
+            summary[i].setGravity(Gravity.CENTER);
+            stats.addView(summary[i],new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+        }
+        root.addView(stats);
+        LinearLayout tools = Ui.group(this);
+        tools.addView(nav("🧩",Ui.ACCENT,"插件市场",null,PluginMarketActivity.class));
 
         // Tdsh—su 专属测试能力控制台（#1 切网连接回收 / #2 双栈 DNS / #5 MT 私有目录直读 / 长按语音指令）
+        Ui.settingsRow(tools.getChildAt(0),false);
         if (Env.IS_SU) {
             java.util.List<View> suItems = new java.util.ArrayList<>();
             boolean asrReady = SherpaAsr.isModelReady(this);
@@ -61,24 +118,29 @@ public class PhonePermActivity extends Activity {
                     Ui.pill(this, "自检", Ui.ACCENT),
                     v -> new Thread(() -> {
                         String report = MicProbe.run(getApplicationContext());
-                        runOnUiThread(() -> new android.app.AlertDialog.Builder(this)
+                        runOnUiThread(() -> Panels.alert(this)
                                 .setTitle("麦克风硬件自检")
                                 .setMessage(report)
                                 .setPositiveButton("确定", null)
                                 .show());
                     }, "su-mic-probe").start()));
             final String curDns = NetworkEpochMonitor.dnsMode(this);
-            suItems.add(Ui.item(this, "🌐", Ui.ACCENT, "双栈 DNS 解析模式（#2）",
+            suItems.add(Ui.item(this, "🌐", Ui.ACCENT, "双栈 DNS 解析模式",
                     "当前：" + dnsModeLabel(curDns) + " · 点击切换（下次重启生效）",
                     Ui.pill(this, curDns, Ui.ACCENT),
-                    v -> cycleDnsMode()));
+                    v -> { cycleDnsMode(this);
+                        String mode = NetworkEpochMonitor.dnsMode(this);
+                        Ui.setItemDesc(v,"当前：" + dnsModeLabel(mode) + " · 点击切换（下次重启生效）");
+                        Ui.stylePill((TextView)Ui.itemRight(v),mode,Ui.ACCENT); }));
             final boolean netOn = NetworkEpochMonitor.isNetEpochEnabled(this);
-            suItems.add(Ui.item(this, "🔁", Ui.ACCENT, "切网自动回收僵尸连接（#1）",
+            suItems.add(Ui.item(this, "🔁", Ui.ACCENT, "切网自动回收僵尸连接",
                     "代次 " + NetworkEpochMonitor.currentEpoch() + " · 已感知切网 "
                             + NetworkEpochMonitor.switchCount() + " 次",
                     Ui.pill(this, netOn ? "已开启" : "已关闭", netOn ? Ui.ok() : Ui.SUB),
-                    v -> toggleNetEpoch()));
-            suItems.add(Ui.item(this, "📂", Ui.ACCENT, "私有目录直读（#5 DocumentsProvider）",
+                    v -> { toggleNetEpoch(this);
+                        boolean enabled = NetworkEpochMonitor.isNetEpochEnabled(this);
+                        Ui.stylePill((TextView)Ui.itemRight(v),enabled ? "已开启" : "已关闭",enabled ? Ui.ok() : Ui.SUB); }));
+            suItems.add(Ui.item(this, "📂", Ui.ACCENT, "私有目录直读",
                     "在 MT 管理器 / 系统「文件」侧栏可直接浏览「Tdsh—su 数据与会话」与「运行环境」",
                     Ui.pill(this, "已就绪", Ui.ok()),
                     v -> android.widget.Toast.makeText(this,
@@ -88,7 +150,7 @@ public class PhonePermActivity extends Activity {
                     "Tdsh—su 极速版实验室",
                     "零 Ubuntu · 零 proot · 端口 " + Env.DSH_PORT + " · 完全隔离于主版 Tdsh",
                     Ui.pill(this, BuildConfig.VERSION_NAME, Ui.ok()),
-                    true, suItems));
+                    false, suItems));
         }
 
         /* ═══════════ 📁 文件夹 1：权限与手机控制 ═══════════ */
@@ -101,18 +163,19 @@ public class PhonePermActivity extends Activity {
 
         boolean camOk = camGranted();
         camPill = Ui.pill(this, camOk ? "已授权" : "未授权", camOk ? Ui.ok() : Ui.WARN);
-        camRow = Ui.item(this, "📷", Ui.ACCENT, "相机（视觉模块拍照）", camHint(),
+        camRow = Ui.item(this, "📷", Ui.ACCENT, "相机", camHint(),
                 camPill, v -> askCamera());
 
         boolean bodyOn = PhoneBodySensor.isEnabled(this);
         bodyPill = Ui.pill(this, bodyOn ? "已开启" : "已关闭", bodyOn ? Ui.ok() : Ui.SUB);
-        bodyRow = Ui.item(this, "🫀", Ui.ACCENT, "手机感知（身体读数）",
+        bodyRow = Ui.item(this, "🫀", Ui.ACCENT, "手机感知",
                 PhoneBodySensor.statusText(this), bodyPill, v -> showBodySensorDialog());
 
         java.util.List<View> permItems = new java.util.ArrayList<>();
+        allowCount = Ui.pill(this,"白名单 " + allowN,Ui.ACCENT);
         permItems.add(Ui.item(this, "📱", Ui.ACCENT, "手机控制",
                 "允许 DSH 操作哪些应用",
-                Ui.pill(this, "白名单 " + allowN, Ui.ACCENT),
+                allowCount,
                 v -> open(AppControlActivity.class)));
         addShellRows(permItems);
         permItems.add(bodyRow);
@@ -122,9 +185,10 @@ public class PhonePermActivity extends Activity {
         root.addView(folderCard("perm", "🔐", Ui.ACCENT,
                 "权限与手机控制",
                 "应用白名单 · Shell / Shizuku · 手机感知 · 相机 · 内录",
-                Ui.pill(this, allowN + " 项白名单", Ui.ACCENT),
-                false, permItems));
+                null,
+                true, permItems));
 
+        root.addView(tools);
         /* ═══════════ 📁 文件夹 2：浮窗与后台运行 ═══════════ */
         floatPill = Ui.pill(this, floatModeLabel(), floatModeColor());
         floatRow = Ui.item(this, "🏝", Ui.ACCENT, "悬浮球与原子岛",
@@ -142,14 +206,14 @@ public class PhonePermActivity extends Activity {
         bgItems.add(act("📈", Ui.ACCENT, "性能体检（CPU / 内存）",
                 "排查容器内 CPU 与内存占用，结果同步存到共享存储",
                 v -> runPerfCheck()));
-        bgItems.add(act("🧠", Ui.ACCENT, "内存看护", MemGuard.summary(this),
-                v -> MemGuard.show(this, this::recreate)));
+        bgItems.add(memoryRow = act("🧠", Ui.ACCENT, "内存看护", MemGuard.summary(this),
+                v -> MemGuard.show(this, () -> Ui.setItemDesc(memoryRow,MemGuard.summary(this)))));
 
-        root.addView(folderCard("bg", "⚙️", Ui.ACCENT,
+        tools.addView(folderCard("bg", "⚙️", Ui.ACCENT,
                 "浮窗与后台运行",
                 "悬浮球与原子岛 · 常驻服务 · 虚拟屏 · 性能与内存",
                 floatFolderPill,
-                true, bgItems));
+                false, bgItems));
 
         /* ═══════════ 📁 文件夹 3：模型与网络源 ═══════════ */
         int relayN = Providers.load(this).size();
@@ -158,11 +222,11 @@ public class PhonePermActivity extends Activity {
                 relayN == 0 ? "接入第三方网关 / 自定义提供方"
                             : "已接入 " + relayN + " 个提供方 · 模型会出现在选择器里",
                 RelayActivity.class));
-        modelItems.add(act("🌐", Ui.ACCENT, "环境安装源",
+        modelItems.add(regionRow = act("🌐", Ui.ACCENT, "环境安装源",
                 "当前：" + Region.label(this) + " · 下载慢或失败可切换镜像源",
                 v -> pickRegion()));
 
-        root.addView(folderCard("model", "🔌", Ui.ACCENT,
+        tools.addView(folderCard("model", "🔌", Ui.ACCENT,
                 "模型与安装源",
                 "第三方中转站 · 容器 apt / npm 镜像源",
                 Ui.pill(this, relayN == 0 ? Region.label(this) : (relayN + " 个中转站"), Ui.SUB),
@@ -172,7 +236,7 @@ public class PhonePermActivity extends Activity {
         Changelog.Entry curLog = Changelog.current();
         java.util.List<View> lookItems = new java.util.ArrayList<>();
         final boolean safeTopOn = MainActivity.isTopSafeAreaMode(this);
-        lookItems.add(act("📱", Ui.ACCENT,
+        lookItems.add(safeTopRow = act("📱", Ui.ACCENT,
                 safeTopOn ? "顶部显示安全区（已开启）" : "顶部显示安全区（全屏壁纸）",
                 safeTopOn ? "画面严格避让状态栏与挖孔，防第三方插件按钮重叠；点此切回全屏壁纸"
                           : "壁纸通顶零黑条；若第三方插件顶部按钮被通知栏挡住，点此开启硬安全区（即时生效）",
@@ -182,8 +246,15 @@ public class PhonePermActivity extends Activity {
                     android.widget.Toast.makeText(this,
                             next ? "已开启顶部显示安全区（即时生效）" : "已切回全屏壁纸覆盖（即时生效）",
                             android.widget.Toast.LENGTH_SHORT).show();
-                    recreate();
+                    refreshAppearance();
                 }));
+        lookItems.add(styleRow = act("◐", Ui.ACCENT, "开屏动画风格",
+                CustomSplash.activeStyleLabel(this) + " · 点按切换（支持自定义 HTML）",
+                v -> showSplashStyleChooser()));
+        lookItems.add(htmlRow = act("✨", Ui.ACCENT, "自定义 HTML 开屏",
+                CustomSplash.summary(this), v -> showCustomSplashManager()));
+        lookItems.add(act("▶", Ui.ACCENT, "预览开屏动画",
+                "右上角切换宇宙/黑白/自定义 HTML，轻触收尾退出", v -> showSplashPreview()));
         lookItems.add(nav("🎨", Ui.ACCENT, "桌面图标",
                 "更换桌面快捷方式与通知栏图标配色", IconActivity.class));
         lookItems.add(nav("📝", Ui.ACCENT, "更新日志",
@@ -191,19 +262,19 @@ public class PhonePermActivity extends Activity {
                                : "v" + curLog.version + " · 第 " + curLog.code + " 版更新记录",
                 ChangelogActivity.class));
 
-        root.addView(folderCard("look", "🎨", Ui.ACCENT,
+        tools.addView(folderCard("look", "🎨", Ui.ACCENT,
                 "外观与更新日志",
                 "顶部安全区 · 桌面图标 · 版本更新说明",
-                Ui.pill(this, "3 项", Ui.SUB),
+                Ui.pill(this, lookItems.size() + " 项", Ui.SUB),
                 false, lookItems));
 
         /* ═══════════ 📁 文件夹 5：进阶与维护 ═══════════ */
         String cur = KernelUpgrade.installedVersion(this);
         int offN = Env.disabledBundles(this).size();
-        View safeRow = Ui.item(this, "🛡", offN == 0 ? Ui.ACCENT : Ui.WARN, "插件安全模式",
+        View safeRow = pluginRow = Ui.item(this, "🛡", offN == 0 ? Ui.ACCENT : Ui.WARN, "插件安全模式",
                 offN == 0 ? "正常（所有插件都会加载）"
                           : "已停用 " + offN + " 个插件 · 点这里恢复或彻底删除",
-                offN == 0 ? (View) Ui.chevron(this) : Ui.pill(this, "已停用 " + offN, Ui.WARN),
+                Ui.pill(this, "已停用 " + offN, Ui.WARN),
                 v -> pluginSafeMode());
 
         java.util.List<View> advItems = new java.util.ArrayList<>();
@@ -217,7 +288,7 @@ public class PhonePermActivity extends Activity {
         advItems.add(nav("📦", Ui.ACCENT, "历史备份",
                 "一键打包导出全部会话 zip，或从备份还原",
                 HistoryBackupActivity.class));
-        advItems.add(act("📂", Ui.ACCENT, "工作区与占用",
+        advItems.add(workspaceRow = act("📂", Ui.ACCENT, "工作区与占用",
                 "共享目录路径 · " + procSummary(),
                 v -> workspaceMenu()));
         advItems.add(act("📋", Ui.ACCENT, "复制运行日志",
@@ -226,11 +297,10 @@ public class PhonePermActivity extends Activity {
                         Env.copyReportToClipboard(this, 300),
                         android.widget.Toast.LENGTH_LONG).show()));
 
-        root.addView(folderCard("adv", "🛠", offN > 0 ? Ui.WARN : Ui.ACCENT,
+        tools.addView(folderCard("adv", "🛠", offN > 0 ? Ui.WARN : Ui.ACCENT,
                 "进阶与维护",
                 "内核升级 · 插件安全模式 · 终端 · 备份 · 日志",
-                offN > 0 ? Ui.pill(this, "停用 " + offN, Ui.WARN)
-                         : Ui.pill(this, "6 项", Ui.SUB),
+                disabledBadge = Ui.pill(this, "停用 " + offN, Ui.WARN),
                 offN > 0, advItems));
     }
 
@@ -255,40 +325,35 @@ public class PhonePermActivity extends Activity {
     private LinearLayout folderCard(final String key, String icon, int color,
                                     String title, String summary, TextView badge,
                                     boolean defaultOpen, java.util.List<View> items) {
-        final LinearLayout card = Ui.group(this);
+        final LinearLayout card;
+        if ("perm".equals(key) || "su_lab".equals(key)) card = Ui.group(this);
+        else {
+            card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setLayoutParams(new LinearLayout.LayoutParams(-1,-2));
+        }
         final boolean[] open = { isFolderOpen(key, defaultOpen) };
 
         // 文件夹头行
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(Ui.dp(this, 14), Ui.dp(this, 13), Ui.dp(this, 14), Ui.dp(this, 13));
+        header.setMinimumHeight(Ui.dp(this,56));
+        header.setPadding(Ui.dp(this,16),Ui.dp(this,10),Ui.dp(this,16),Ui.dp(this,10));
+        Ui.press(header,24);
         header.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         header.addView(Ui.iconBadge(this, icon, color));
 
-        LinearLayout mid = new LinearLayout(this);
-        mid.setOrientation(LinearLayout.VERTICAL);
-        mid.setLayoutParams(new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView tvTitle = new TextView(this);
         tvTitle.setText(title);
-        tvTitle.setTextSize(15.5f);
+        tvTitle.setTextSize(16);
+        tvTitle.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));
         tvTitle.setTextColor(Ui.TEXT);
-        tvTitle.setTypeface(tvTitle.getTypeface(), android.graphics.Typeface.BOLD);
-        mid.addView(tvTitle);
-        TextView tvSub = new TextView(this);
-        tvSub.setText(summary);
-        tvSub.setTextSize(12f);
-        tvSub.setTextColor(Ui.SUB);
-        tvSub.setPadding(0, Ui.dp(this, 2), 0, 0);
-        tvSub.setMaxLines(1);
-        tvSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        mid.addView(tvSub);
-        header.addView(mid);
-
-        if (badge != null) {
+        tvTitle.setContentDescription(title + "，" + summary);
+        header.addView(tvTitle,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+        if (badge != null && ("adv".equals(key) || color == Ui.WARN || "su_lab".equals(key) || badge == floatFolderPill)) {
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             blp.leftMargin = Ui.dp(this, 8);
@@ -296,64 +361,50 @@ public class PhonePermActivity extends Activity {
             header.addView(badge);
         }
 
-        final TextView arrow = new TextView(this);
-        arrow.setText(open[0] ? "▾" : "▸");
-        arrow.setTextSize(17f);
-        arrow.setTextColor(Ui.SUB);
-        arrow.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 2), 0);
+        final TextView arrow = Ui.chevron(this);
+        arrow.setRotation(open[0] ? 90 : 0);
         header.addView(arrow);
-
         card.addView(header);
 
-        // 文件夹子项分叉容器（带左侧细竖线表示层级归属）
         final LinearLayout bodyWrap = new LinearLayout(this);
         bodyWrap.setOrientation(LinearLayout.VERTICAL);
         bodyWrap.setVisibility(open[0] ? View.VISIBLE : View.GONE);
-
-        View topSep = new View(this);
-        topSep.setBackgroundColor(Ui.STROKE);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 0.5f)));
-        tlp.leftMargin = Ui.dp(this, 14);
-        tlp.rightMargin = Ui.dp(this, 14);
-        topSep.setLayoutParams(tlp);
-        bodyWrap.addView(topSep);
-
-        LinearLayout branchRow = new LinearLayout(this);
-        branchRow.setOrientation(LinearLayout.HORIZONTAL);
-        branchRow.setPadding(Ui.dp(this, 14), Ui.dp(this, 4), 0, Ui.dp(this, 4));
-
-        // 左侧树状导引竖线
-        View guide = new View(this);
-        guide.setBackgroundColor(Ui.tint(color, 0x45));
-        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
-                Ui.dp(this, 2), ViewGroup.LayoutParams.MATCH_PARENT);
-        glp.topMargin = Ui.dp(this, 8);
-        glp.bottomMargin = Ui.dp(this, 8);
-        glp.rightMargin = Ui.dp(this, 4);
-        guide.setLayoutParams(glp);
-        branchRow.addView(guide);
-
-        LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        list.setLayoutParams(new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        for (int i = 0; i < items.size(); i++) {
-            if (i > 0) list.addView(Ui.divider(this));
-            list.addView(items.get(i));
+        bodyWrap.setBackground(Ui.round(Ui.FIELD,0,20,this));
+        LinearLayout.LayoutParams inset = new LinearLayout.LayoutParams(-1,-2);
+        int margin = Ui.dp(this,10);
+        inset.setMargins(margin,0,margin,margin);
+        bodyWrap.setLayoutParams(inset);
+        for (View item : items) {
+            Ui.settingsRow(item,true);
+            bodyWrap.addView(item);
         }
-        branchRow.addView(list);
-        bodyWrap.addView(branchRow);
         card.addView(bodyWrap);
+        header.setContentDescription(title + (open[0] ? "，已展开" : "，已折叠") + "，" + summary);
 
         header.setOnClickListener(v -> {
             open[0] = !open[0];
             setFolderOpen(key, open[0]);
             bodyWrap.setVisibility(open[0] ? View.VISIBLE : View.GONE);
-            arrow.setText(open[0] ? "▾" : "▸");
+            header.setContentDescription(title + (open[0] ? "，已展开" : "，已折叠") + "，" + summary);
+            arrow.animate().rotation(open[0] ? 90 : 0).setDuration(160).start();
         });
 
         return card;
+    }
+
+    private TextView runtime, allowCount;
+    private final TextView[] summary = new TextView[3];
+
+    private void refreshOverview() {
+        if (runtime == null) return;
+        boolean active = DshService.isAlive() && DshService.getUrl() != null && !DshService.isUserStopped(this);
+        runtime.setText(active ? "●  运行中" : "○  未运行");
+        runtime.setTextColor(active ? Ui.ok() : Ui.SUB);
+        int count = PhoneBridge.allowed(this).size();
+        allowCount.setText(getString(R.string.panel_allow_short,count));
+        summary[0].setText(camGranted() ? "相机已授权" : "相机未授权");
+        summary[1].setText(PhoneBodySensor.isEnabled(this) ? "感知已开启" : "感知已关闭");
+        summary[2].setText(getString(R.string.panel_allow,count));
     }
 
     private String floatModeLabel() {
@@ -404,6 +455,250 @@ public class PhonePermActivity extends Activity {
         return Ui.item(this, icon, color, title, desc, Ui.chevron(this), v -> open(cls));
     }
 
+    private void pickCustomSplashHtml() {
+        try {
+            startActivityForResult(CustomSplash.buildPickerIntent(), REQ_SPLASH_HTML);
+        } catch (Throwable t) {
+            Toast.makeText(this, "打不开文件选择器：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showSplashStyleChooser() {
+        String[] opts = {
+                "宇宙色彩（默认）",
+                "黑白简约",
+                CustomSplash.hasCustomHtml(this) ? "自定义 HTML 动画（已上传）" : "自定义 HTML 动画（去上传）"
+        };
+        String curStyle = CustomSplash.activeStyle(this);
+        int checked = CustomSplash.STYLE_MONO.equals(curStyle) ? 1
+                : (CustomSplash.STYLE_HTML.equals(curStyle) ? 2 : 0);
+        Panels.alert(this)
+                .setTitle("开屏动画风格")
+                .setSingleChoiceItems(opts, checked, (d, which) -> {
+                    d.dismiss();
+                    if (which == 0) {
+                        CustomSplash.setStyle(this, CustomSplash.STYLE_COSMIC);
+                        Toast.makeText(this, "已切换为宇宙色彩（默认）", Toast.LENGTH_SHORT).show();
+                        refreshAppearance();
+                    } else if (which == 1) {
+                        CustomSplash.setStyle(this, CustomSplash.STYLE_MONO);
+                        Toast.makeText(this, "已切换为黑白简约", Toast.LENGTH_SHORT).show();
+                        refreshAppearance();
+                    } else if (CustomSplash.hasCustomHtml(this)) {
+                        CustomSplash.setStyle(this, CustomSplash.STYLE_HTML);
+                        Toast.makeText(this, "已切换为自定义 HTML 动画", Toast.LENGTH_SHORT).show();
+                        refreshAppearance();
+                    } else {
+                        pickCustomSplashHtml();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showCustomSplashManager() {
+        boolean has = CustomSplash.hasCustomHtml(this);
+        String[] items = {
+                "上传本地 HTML 文件（.html）",
+                "立即预览当前开屏动画",
+                "生成示例 HTML 模板并启用",
+                "复制智能体编辑路径（供 AI 修改）",
+                "清除自定义 HTML 并恢复默认"
+        };
+        Panels.alert(this)
+                .setTitle("自定义 HTML 开屏")
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        pickCustomSplashHtml();
+                    } else if (which == 1) {
+                        if (!has) {
+                            Toast.makeText(this, "尚未上传自定义 HTML，先预览当前默认开屏", Toast.LENGTH_SHORT).show();
+                        }
+                        showSplashPreview();
+                    } else if (which == 2) {
+                        String err = CustomSplash.installStarterTemplate(this, true);
+                        Toast.makeText(this,
+                                err == null ? "已生成 120 帧星云示例模板并启用，可立即预览或让智能体改写" : "失败：" + err,
+                                Toast.LENGTH_LONG).show();
+                        refreshAppearance();
+                    } else if (which == 3) {
+                        String p = CustomSplash.sharedHtmlFile().getAbsolutePath();
+                        android.content.ClipboardManager cm =
+                                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("custom-splash-path", p));
+                        }
+                        Panels.alert(this)
+                                .setTitle("智能体自定义开屏说明")
+                                .setMessage("已复制文件路径：\n" + p + "\n\n"
+                                        + "你可以直接在对话中对智能体说：\n"
+                                        + "「帮我把开屏动画改成赛博朋克风格」或「帮我改一下 custom-splash/index.html」。\n\n"
+                                        + "智能体支持直接编辑该文件，或通过 `phone splash set <文件>` 一键生效。\n"
+                                        + "HTML 内可监听 `onTdshSplashProgress(p, text)`、`onTdshSplashTheme(isLight)`、"
+                                        + "`onTdshSplashCollapse()`，并调用 `TdshSplash.skip()` 跳过。")
+                                .setPositiveButton("知道了", null)
+                                .show();
+                    } else if (which == 4) {
+                        CustomSplash.clear(this);
+                        Toast.makeText(this, "已清除自定义 HTML 并恢复默认开屏", Toast.LENGTH_SHORT).show();
+                        refreshAppearance();
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_SPLASH_HTML) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                String err = CustomSplash.importFromUri(this, data.getData(), true);
+                Toast.makeText(this,
+                        err == null ? "已上传并启用自定义 HTML 开屏，点「预览开屏动画」即可查看" : "上传失败：" + err,
+                        Toast.LENGTH_LONG).show();
+                refreshAppearance();
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    private void showSplashPreview() {
+        if (splashPreview != null) return;
+        Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        splashPreview = dialog;
+        final FrameLayout frame = new FrameLayout(this);
+        final View[] activeView = new View[1];
+        final String[] mode = { CustomSplash.activeStyle(this) };
+        final android.os.Handler ticker = new android.os.Handler(android.os.Looper.getMainLooper());
+        final boolean[] closed = { false };
+
+        final Runnable closeNow = () -> {
+            if (closed[0]) return;
+            closed[0] = true;
+            ticker.removeCallbacksAndMessages(null);
+            View cur = activeView[0];
+            if (cur instanceof CustomSplashView) {
+                ((CustomSplashView) cur).collapse(dialog::dismiss);
+            } else if (cur instanceof TdshSplashView) {
+                ((TdshSplashView) cur).collapse(dialog::dismiss);
+            } else {
+                dialog.dismiss();
+            }
+        };
+
+        final Runnable mountMode = () -> {
+            View prev = activeView[0];
+            if (prev instanceof CustomSplashView) ((CustomSplashView) prev).stopAnimating();
+            else if (prev instanceof TdshSplashView) ((TdshSplashView) prev).stopAnimating();
+            if (prev != null) frame.removeView(prev);
+
+            if (CustomSplash.STYLE_HTML.equals(mode[0]) && CustomSplash.hasCustomHtml(this)) {
+                CustomSplashView csv = new CustomSplashView(this, false);
+                csv.setLightTheme(Ui.isLight());
+                csv.setSkipListener(closeNow);
+                activeView[0] = csv;
+                frame.addView(csv, 0, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                // 预览时模拟真实启动进度，便于检查 onTdshSplashProgress 效果
+                ticker.removeCallbacksAndMessages(null);
+                final long t0 = android.os.SystemClock.uptimeMillis();
+                final Runnable[] step = new Runnable[1];
+                step[0] = () -> {
+                    if (closed[0] || activeView[0] != csv) return;
+                    float frac = Math.min(1f, (android.os.SystemClock.uptimeMillis() - t0) / 5500f);
+                    csv.setProgress(frac);
+                    csv.setStatus(frac >= 1f ? "预览已就绪" : "预览启动中");
+                    if (frac < 1f) ticker.postDelayed(step[0], 120L);
+                };
+                ticker.postDelayed(step[0], 150L);
+            } else {
+                ticker.removeCallbacksAndMessages(null);
+                TdshSplashView scene = new TdshSplashView(this);
+                scene.setMonoStyle(CustomSplash.STYLE_MONO.equals(mode[0]));
+                scene.setOnClickListener(v -> closeNow.run());
+                activeView[0] = scene;
+                frame.addView(scene, 0, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+        };
+        mountMode.run();
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = Ui.dp(this, 12);
+
+        TextView toggle = new TextView(this);
+        toggle.setTextSize(11);
+        toggle.setTextColor(Ui.TEXT);
+        toggle.setBackground(Ui.round(Ui.CARD, 0, 24, this));
+        toggle.setPadding(pad, pad / 2, pad, pad / 2);
+        Ui.press(toggle, 24);
+        toggle.setText(CustomSplash.styleLabel(mode[0]));
+        toggle.setOnClickListener(v -> {
+            if (CustomSplash.STYLE_COSMIC.equals(mode[0])) mode[0] = CustomSplash.STYLE_MONO;
+            else if (CustomSplash.STYLE_MONO.equals(mode[0]) && CustomSplash.hasCustomHtml(this)) mode[0] = CustomSplash.STYLE_HTML;
+            else mode[0] = CustomSplash.STYLE_COSMIC;
+            toggle.setText(CustomSplash.styleLabel(mode[0]));
+            mountMode.run();
+        });
+        bar.addView(toggle);
+
+        TextView exit = new TextView(this);
+        exit.setTextSize(11);
+        exit.setTextColor(Ui.TEXT);
+        exit.setBackground(Ui.round(Ui.CARD, 0, 24, this));
+        exit.setPadding(pad, pad / 2, pad, pad / 2);
+        Ui.press(exit, 24);
+        exit.setText("退出");
+        exit.setOnClickListener(v -> closeNow.run());
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.leftMargin = Ui.dp(this, 8);
+        bar.addView(exit, elp);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        lp.topMargin = Ui.dp(this, 36);
+        lp.setMarginEnd(pad);
+        frame.addView(bar, lp);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            frame.setOnApplyWindowInsetsListener((v, i) -> {
+                android.graphics.Insets safe = i.getInsetsIgnoringVisibility(
+                        android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                lp.topMargin = pad + safe.top;
+                lp.setMarginEnd(pad + safe.right);
+                bar.setLayoutParams(lp);
+                return i;
+            });
+        }
+        dialog.setContentView(frame);
+        Window win = dialog.getWindow();
+        android.view.WindowManager.LayoutParams attrs = win.getAttributes();
+        attrs.preferredRefreshRate = HighFps.isPowerSave(this) ? 60f : 120f;
+        win.setAttributes(attrs);
+        win.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        dialog.setOnDismissListener(d -> {
+            closed[0] = true;
+            ticker.removeCallbacksAndMessages(null);
+            View cur = activeView[0];
+            if (cur instanceof CustomSplashView) ((CustomSplashView) cur).stopAnimating();
+            else if (cur instanceof TdshSplashView) ((TdshSplashView) cur).stopAnimating();
+            splashPreview = null;
+        });
+        dialog.show();
+    }
+
+    @Override protected void onDestroy() {
+        if (splashPreview != null) splashPreview.dismiss();
+        super.onDestroy();
+    }
+
     /** 点一下执行动作的一行（右侧小箭头）。 */
     private View act(String icon, int color, String title, String desc,
                      View.OnClickListener click) {
@@ -414,6 +709,7 @@ public class PhonePermActivity extends Activity {
     private void addShellRows(java.util.List<View> target) {
         boolean on = PhoneBridge.allowPrivSh(this);
         final android.widget.Switch sw = new android.widget.Switch(this);
+        Ui.styleSwitch(sw);
         sw.setChecked(on);
         sw.setOnCheckedChangeListener((b, checked) -> {
             if (refreshingShell) return;
@@ -424,7 +720,7 @@ public class PhonePermActivity extends Activity {
                         android.widget.Toast.LENGTH_SHORT).show();
                 return;
             }
-            new android.app.AlertDialog.Builder(this)
+            Panels.alert(this)
                     .setTitle("允许 DSH 执行系统命令？")
                     .setMessage("打开之后，DSH 里的 agent 可以：\n"
                             + "· 执行 shell 命令（需要 Shizuku 已授权）\n"
@@ -446,15 +742,15 @@ public class PhonePermActivity extends Activity {
                     .show();
         });
 
-        target.add(Ui.item(this, "🖥", Ui.WARN, "Shell 开关",
+        target.add(shellRow = Ui.item(this, "🖥", Ui.WARN, "Shell 开关",
                 "允许执行系统命令（phone_sh / phone_fs）· Shizuku："
                         + ShizukuBridge.statusText(this),
                 sw, v -> sw.performClick()));
-        if (!ShizukuBridge.hasPermission()) {
-            target.add(Ui.item(this, "🔑", Ui.ACCENT, "用 Shizuku 授权（不用电脑）",
+        {
+            target.add(grantRow = Ui.item(this, "🔑", Ui.ACCENT, "用 Shizuku 授权（不用电脑）",
                     "没授权的话开关打开也不会生效 · 当前：" + ShizukuBridge.statusText(this),
                     Ui.chevron(this),
-                    v -> ShizukuBridge.showGrantDialog(this, this::recreate)));
+                    v -> ShizukuBridge.showGrantDialog(this, this::refreshGrant)));
         }
     }
 
@@ -480,7 +776,7 @@ public class PhonePermActivity extends Activity {
             msg = sb.toString();
         }
         final boolean empty = off.isEmpty();
-        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this)
+        android.app.AlertDialog.Builder b = Panels.alert(this)
                 .setTitle("插件安全模式")
                 .setMessage(msg)
                 .setPositiveButton(empty ? "进入安全模式" : "恢复全部", (d, w) -> {
@@ -489,7 +785,7 @@ public class PhonePermActivity extends Activity {
                             empty ? ("已停用 " + n + " 个插件，重启 DSH 后生效")
                                   : ("已恢复 " + n + " 个插件，重启 DSH 后生效"),
                             android.widget.Toast.LENGTH_LONG).show();
-                    recreate();
+                    refreshPlugins();
                 })
                 .setNegativeButton("取消", null);
         if (!empty) {
@@ -504,7 +800,7 @@ public class PhonePermActivity extends Activity {
         sb.append("\n包括 node_modules 里的原位目录、.dsh-disabled 里的备份，")
           .append("以及 pnpm 商店里的副本。\n\n")
           .append("删掉之后想再用只能重新安装。确定吗？");
-        new android.app.AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("彻底删除这些插件？")
                 .setMessage(sb.toString())
                 .setPositiveButton("删除", (d, w) -> {
@@ -512,7 +808,7 @@ public class PhonePermActivity extends Activity {
                     android.widget.Toast.makeText(this,
                             "已彻底删除 " + n + " 个插件（含文件）",
                             android.widget.Toast.LENGTH_LONG).show();
-                    recreate();
+                    refreshPlugins();
                 })
                 .setNegativeButton("不删", null)
                 .show();
@@ -522,7 +818,7 @@ public class PhonePermActivity extends Activity {
         final String[] values = {Region.CN, Region.GLOBAL};
         final String[] labels = {"中国大陆（阿里云 / 中科大镜像）", "非中国大陆（Ubuntu 官方源 / nodejs.org）"};
         int cur = Region.isCn(this) ? 0 : 1;
-        new android.app.AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("环境安装源")
                 .setSingleChoiceItems(labels, cur, (d, which) -> {
                     Region.set(this, values[which]);
@@ -541,7 +837,7 @@ public class PhonePermActivity extends Activity {
                             + (wrote[0] ? " —— 容器里的 apt 源与 npm 源已同步更新"
                                         : " —— 容器还没装好，装的时候会按新地区走"),
                             android.widget.Toast.LENGTH_LONG).show();
-                    recreate();
+                    Ui.setItemDesc(regionRow,"当前：" + Region.label(this) + " · 下载慢或失败可切换镜像源");
                 })
                 .setNegativeButton("取消", null)
                 .show();
@@ -557,7 +853,7 @@ public class PhonePermActivity extends Activity {
                 + "  用 MT 管理器 / ES 之类的文件管理器直接进这个目录即可，"
                 + "DSH 读写的文件都在里面。\n\n"
                 + "容器相关进程\n" + procs;
-        new android.app.AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("工作区与占用")
                 .setMessage(msg)
                 .setPositiveButton("复制工作区路径", (d, w) -> {
@@ -582,7 +878,7 @@ public class PhonePermActivity extends Activity {
         sb.append("\n它们都是本 App 自己的容器进程，不是别的应用。\n\n")
           .append("结束 DSH 会中断正在进行的对话（会话记录不会丢，下次打开还在）。")
           .append("容器里跑着的虚拟屏应用也会一起没。");
-        new android.app.AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("清理 " + list.size() + " 个残留进程？")
                 .setMessage(sb.toString())
                 .setPositiveButton("清理", (d, w) -> {
@@ -592,7 +888,7 @@ public class PhonePermActivity extends Activity {
                             "已清理 " + n + " 个进程；如需重新启动可在终端点「手动重启」",
                             android.widget.Toast.LENGTH_LONG).show();
                     DshService.requestManualRestart(this);
-                    recreate();
+                    Ui.setItemDesc(workspaceRow,"共享目录路径 · " + procSummary());
                 })
                 .setNegativeButton("算了", null)
                 .show();
@@ -668,6 +964,12 @@ public class PhonePermActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (renderedLight != Ui.dshIsLight(this)) { recreate(); return; }
+        HighFps.request(this,HighFps.isPowerSave(this) ? 60f : 120f);
+        refreshAppearance();
+        refreshGrant();
+        refreshPlugins();
+        refreshOverview();
         refreshFloatRow();
         refreshBodyRow();
         refreshAudioRow();
@@ -697,8 +999,8 @@ public class PhonePermActivity extends Activity {
                 + "当前开关：" + (on ? "已开启" : "已关闭") + "\n"
                 + "使用情况访问：" + (uOk ? "已授权" : "未授权（前台/应用排行用）") + "\n"
                 + "通知使用权：" + (nOk ? "已授权" : "未授权（可选，通知事件用）");
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("手机感知（身体读数）")
+        Panels.alert(this)
+                .setTitle("手机感知")
                 .setMessage(msg)
                 .setPositiveButton(on ? "关闭感知" : "开启感知", (d, w) -> {
                     PhoneBodySensor.setEnabled(this, !on);
@@ -746,6 +1048,12 @@ public class PhonePermActivity extends Activity {
         }
     }
 
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results) {
+        super.onRequestPermissionsResult(request,permissions,results);
+        refreshCamRow();
+        refreshOverview();
+    }
+
     private void refreshCamRow() {
         if (camRow == null) return;
         try {
@@ -784,25 +1092,23 @@ public class PhonePermActivity extends Activity {
         return "auto（双栈 IPv4 优先 + 宿主兜底）";
     }
 
-    private void cycleDnsMode() {
-        String cur = NetworkEpochMonitor.dnsMode(this);
+    static void cycleDnsMode(Activity owner) {
+        String cur = NetworkEpochMonitor.dnsMode(owner);
         String next = NetworkEpochMonitor.DNS_AUTO.equals(cur)
                 ? NetworkEpochMonitor.DNS_IPV4
                 : (NetworkEpochMonitor.DNS_IPV4.equals(cur)
                         ? NetworkEpochMonitor.DNS_NATIVE
                         : NetworkEpochMonitor.DNS_AUTO);
-        NetworkEpochMonitor.setDnsMode(this, next);
-        android.widget.Toast.makeText(this, "DNS 模式已切为：" + dnsModeLabel(next) + "（重启后生效）",
+        NetworkEpochMonitor.setDnsMode(owner, next);
+        android.widget.Toast.makeText(owner, "DNS 模式已切为：" + dnsModeLabel(next) + "（重启后生效）",
                 android.widget.Toast.LENGTH_SHORT).show();
-        recreate();
     }
 
-    private void toggleNetEpoch() {
-        boolean next = !NetworkEpochMonitor.isNetEpochEnabled(this);
-        NetworkEpochMonitor.setNetEpochEnabled(this, next);
-        android.widget.Toast.makeText(this,
+    static void toggleNetEpoch(Activity owner) {
+        boolean next = !NetworkEpochMonitor.isNetEpochEnabled(owner);
+        NetworkEpochMonitor.setNetEpochEnabled(owner, next);
+        android.widget.Toast.makeText(owner,
                 next ? "已开启切网自动回收僵尸连接（重启后生效）" : "已关闭切网连接回收（重启后生效）",
                 android.widget.Toast.LENGTH_SHORT).show();
-        recreate();
     }
 }

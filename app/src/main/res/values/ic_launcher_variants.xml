@@ -17,4 +17,10 @@
     <color name="icon_accent_forest">#1F8A4C</color>
     <color name="icon_accent_navy">#5B8CFF</color>
     <color name="icon_accent_ink">#9AA3AF</color>
+    <color name="icon_bg_cosmic">#060A16</color>
+    <color name="icon_accent_cosmic">#7AA7DC</color>
+    <color name="icon_bg_obsidian">#0C0D11</color>
+    <color name="icon_accent_obsidian">#D8DEE9</color>
+    <color name="icon_bg_paper">#F2F2EE</color>
+    <color name="icon_accent_paper">#111214</color>
 </resources>

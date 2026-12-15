@@ -43,12 +43,13 @@ public class IconActivity extends Activity {
                 + "说明：Android 不允许 App 用**任意图片**当桌面图标（图标必须是打包进 APK 的资源），\n"
                 + "所以图片得由开发者预先收进安装包。「uu们添加的图标」就是群里大家发来的图，\n"
                 + "想加自己的图，把图片发给开发者即可（加进去之后这里会多一个）。");
+        Ui.fold(tip);
         root.addView(tip);
 
         List<IconSwitcher.Variant> all = IconSwitcher.all(this);
         IconSwitcher.Variant cur = IconSwitcher.current(this);
 
-        int perRow = 4;
+        int perRow = Ui.columns(this);
         LinearLayout row = null;
         String lastGroup = null;
         for (int i = 0; i < all.size(); i++) {
@@ -62,10 +63,11 @@ public class IconActivity extends Activity {
             if (row == null) {
                 row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setWeightSum(Ui.columns(this));
                 root.addView(row);
             }
             row.addView(buildCell(v, cur, pad));
-            if ((i + 1) % perRow == 0) row = null;
+            if (row.getChildCount() == perRow) row = null;
         }
 
     }
@@ -86,6 +88,8 @@ public class IconActivity extends Activity {
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        int margin = Ui.dp(this,3);
+        lp.setMargins(margin,margin,margin,margin);
         cell.setLayoutParams(lp);
         cell.setPadding(0, pad / 2, 0, pad / 2);
 
@@ -101,11 +105,15 @@ public class IconActivity extends Activity {
         label.setTextSize(11f);
         label.setTextColor(v.id.equals(cur.id) ? Ui.TEXT : Ui.SUB);
         label.setGravity(Gravity.CENTER);
+        label.setMinLines(2);
+        label.setPadding(0,Ui.dp(this,6),0,0);
         cell.addView(label);
-        if (v.id.equals(cur.id)) {
-            cell.setBackground(Ui.round(Ui.CARD, Ui.ACCENT, 14, this));
-        }
+        boolean selected = v.id.equals(cur.id);
+        cell.setSelected(selected);
+        cell.setBackground(Ui.round(selected ? Ui.selectedFill() : Ui.CARD,
+                selected ? Ui.ACCENT : 0,22,this));
 
+        Ui.press(cell,22);
         cell.setOnClickListener(view -> confirm(v, v.id.equals(cur.id)));
         return cell;
     }
@@ -117,7 +125,7 @@ public class IconActivity extends Activity {
         }
         // 用词跟着分组走：配色是"这套配色"，用户投稿的图是"这张图"
         boolean pic = IconSwitcher.GROUP_UU.equals(v.group);
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("换成「" + v.label + "」？")
                 .setMessage("桌面图标和通知栏图标都会换成" + (pic ? "这张图" : "这套配色") + "。\n\n"
                         + "切换时 App 会重启一下（系统的要求），几秒后桌面图标就更新了。\n"

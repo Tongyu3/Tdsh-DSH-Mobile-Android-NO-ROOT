@@ -75,6 +75,8 @@ final class MemGuard {
         box.addView(value);
 
         final SeekBar bar = new SeekBar(a);
+        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.TEXT));
+        bar.setThumbTintList(android.content.res.ColorStateList.valueOf(Ui.TEXT));
         bar.setMax((MAX_MB - MIN_MB) / STEP);
         bar.setProgress(((on ? cur : DEFAULT_MB) - MIN_MB) / STEP);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
@@ -102,7 +104,8 @@ final class MemGuard {
         final CheckBox enable = new CheckBox(a);
         enable.setText("占用超过阈值时自动重启 dsh（关掉就永不自动重启）");
         enable.setTextSize(13f);
-        enable.setTextColor(Ui.SUB);
+        enable.setTextColor(Ui.TEXT);
+        enable.setButtonTintList(Ui.checkedColors(Ui.TEXT,Ui.SUB));
         enable.setChecked(on);
         LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -116,7 +119,8 @@ final class MemGuard {
         final CheckBox warnOnly = new CheckBox(a);
         warnOnly.setText("只提示，不自动重启（长任务不被打断）");
         warnOnly.setTextSize(13f);
-        warnOnly.setTextColor(Ui.SUB);
+        warnOnly.setTextColor(Ui.TEXT);
+        warnOnly.setButtonTintList(Ui.checkedColors(Ui.TEXT,Ui.SUB));
         warnOnly.setChecked(DshService.isMemWarnOnly(a));
         LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -149,7 +153,7 @@ final class MemGuard {
         enable.setOnCheckedChangeListener((b, checked) -> paint.run());
         paint.run();
 
-        new AlertDialog.Builder(a)
+        Panels.alert(a)
                 .setTitle("内存看护")
                 .setView(box)
                 .setPositiveButton("保存", (d, w) -> {

@@ -33,11 +33,32 @@ public class ChangelogActivity extends Activity {
         List<Changelog.Entry> all = Changelog.all();
         for (int i = 0; i < all.size(); i++) {
             Changelog.Entry e = all.get(i);
-            LinearLayout card = Ui.card(this, "v" + e.version + (i == 0 ? "（当前）" : ""), null);
+            LinearLayout card = Ui.card(this,null,null);
+            LinearLayout header = new LinearLayout(this);
+            header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            TextView version = Ui.pill(this,"v" + e.version,Ui.ACCENT);
+            version.setMaxWidth(Ui.dp(this,180));
+            header.addView(version);
+            header.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));
+            if (i == 0) header.addView(Ui.pill(this,"当前版本",Ui.ok()));
+            card.addView(header);
             for (String item : e.items) {
                 card.addView(bullet(item));
             }
-            root.addView(card);
+            LinearLayout entry = new LinearLayout(this);
+            LinearLayout rail = new LinearLayout(this);
+            rail.setOrientation(LinearLayout.VERTICAL);
+            rail.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+            rail.addView(Ui.gap(this,Ui.RADIUS-6));
+            View node = new View(this);
+            node.setBackground(Ui.round(i == 0 ? Ui.ACCENT : Ui.BG,Ui.ACCENT,6,this));
+            rail.addView(node,Ui.dp(this,10),Ui.dp(this,10));
+            View line = new View(this);
+            line.setBackgroundColor(Ui.STROKE);
+            rail.addView(line,new LinearLayout.LayoutParams(Ui.dp(this,1),0,1));
+            entry.addView(rail,Ui.dp(this,24),-1);
+            entry.addView(card);
+            root.addView(entry);
         }
 
         TextView tail = Ui.status(this,
@@ -54,14 +75,14 @@ public class ChangelogActivity extends Activity {
 
         TextView dot = new TextView(this);
         dot.setText("·");
-        dot.setTextSize(13f);
-        dot.setTextColor(Ui.SUB);
+        dot.setTextSize(14f);
+        dot.setTextColor(Ui.ACCENT);
         dot.setPadding(0, Ui.dp(this, 6), Ui.dp(this, 8), 0);
         row.addView(dot);
 
         TextView t = new TextView(this);
         t.setText(boldify(text));
-        t.setTextSize(13f);
+        t.setTextSize(14f);
         t.setTextColor(Ui.TEXT);
         t.setLineSpacing(Ui.dp(this, 3), 1f);
         t.setPadding(0, Ui.dp(this, 6), 0, 0);

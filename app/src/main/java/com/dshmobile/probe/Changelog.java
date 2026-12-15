@@ -43,6 +43,15 @@ public final class Changelog {
     private static final List<Entry> SU_ALL = new ArrayList<>();
 
     static {
+        SU_ALL.add(new Entry(8, "0.1.3-su-r1",
+                "更新：**全面重构原生极简宇宙科技 UI（全套页面 + 初始化终端 + 现代圆角设置抽屉）** —— 引入 `OrbitView`、`LineIcon`、`Panels` 原生组件体系与 Michroma 星际宽体字标，统一重构手机权限页与全部 13 个子页面、初始化启动终端及底部圆角设置抽屉，深浅双主题与 Android 11–17 安全区全适配。",
+                "新增：**Tdsh—su 同步启用全新宇宙双模式 120 帧开屏动画（宇宙色彩 / 黑白简约）** —— 同步开放「开屏动画风格」一键切换与全屏实时预览（含 Michroma + Jost Light 融合字体、轻触跳过无缝过渡至终端），并同步开放「航迹鲸鱼」3 款自适应桌面图标（宇宙晨昏 / 曜石纯黑 / 温润纸白）。",
+                "新增：**自定义 HTML 开屏动画（支持用户上传与智能体按需定制）** —— 在「设置」与「手机权限 → 外观」新增 3 模式开屏切换（宇宙色彩 / 黑白简约 / 自定义 HTML）、本地 `.html` 上传、内置 120 帧星云示例模板、实时模拟进度预览与一键还原；同时新增控制桥 `/splash` 快路径、`phone splash` 命令行与 `AGENTS.md` 联动接口说明（`onTdshSplashProgress` / `onTdshSplashTheme` / `onTdshSplashCollapse` / `TdshSplash.skip()`），可直接在对话中让智能体编写和修改开屏动画。",
+                "新增：**「uu们添加的图标」新增 2 款自适应桌面图标** —— 新增「肥鱼」（`uu31`）与「暗夜鲸尾」（`uu32`），完整适配圆形/圆角矩形等系统桌面遮罩与通知栏图标。",
+                "改动：Tdsh—su 版本号 0.1.3-su-r1（第 8 版）"));
+        SU_ALL.add(new Entry(7, "0.1.3-su",
+                "更新：**随包升级至最新 DSH `0.3.0-rc.2` 内核（纯 Java 零 proot 659 包锁表）** —— 重建并全量校验 `kernel-030-manifest.json`（3084 条依赖边 0 冲突），覆盖安装后首次启动自动无损升级内核，完整保留全部历史会话、API Key 与插件数据。",
+                "改动：Tdsh—su 版本号 0.1.3-su（第 7 版）"));
         SU_ALL.add(new Entry(6, "0.1.2-su-r2",
                 "修复：**DSH `0.3.0-rc.1` 内核 `dsh-system-prompt` 退役段落缺少 `order` 字段导致会话永久损坏** —— 新增纯 Java 幂等内核热修补（`KernelUpgrade.applyKnownKernelHotfixes`），在安装、启动、快照恢复与钩子体检时自动为 `appendRetirement()` 与 `appendSection()` 补齐数字 `order` 兜底，彻底消除 `system/message carries non-JSON-serializable data (UNKNOWN)` 致命报错。",
                 "重做：**容器自动修复与钩子体检系统全面重构（适配 `0.3.x` 与零 proot 架构）** —— 彻底移除硬编码 `0.2.` 版本校验（修复 `0.3.0-rc.1` 被误判失败并反复覆盖 2.2 万个文件的问题）与硬编码 `/sdcard/.dsh-phone` 路径；修复前自动重建精简 glibc/包装脚本、清锁、补可执行位（含 `node-pty` `spawn-helper`）、同步系统 DNS 与 `su-preload.cjs`、并应用内核热修补；深度修复优先启用纯 Java 零 SIGBUS 引擎；钩子体检新增内核热修补与网络预加载自检，重启改用 `requestManualRestart` 确保持久生效。",
@@ -96,6 +105,17 @@ public final class Changelog {
          * 开发期反复迭代（开屏动画做了 7 版、抽屉修了十几轮），没有单独发版，
          * 所以不强行凑条目 —— 那些用户没见过的中间态写进来只会造成困惑。
          */
+        ALL.add(new Entry(118, "0.4.10.6-r1",
+                "更新：**全面重构原生极简宇宙科技 UI（手机权限全套页面 + 初始化终端 + 现代圆角设置抽屉）** —— 引入 `OrbitView`、`LineIcon`、`Panels` 原生组件体系与 Michroma / Jost Light 融合字体，统一重构手机权限主页与全部 13 个子页面、初始化终端（含 290ms 开屏无缝过渡）及现代圆角底部设置抽屉，深浅双主题与 Android 11–17 状态栏/挖孔安全区全适配。",
+                "新增：**自定义 HTML 开屏动画（支持用户上传与智能体按需定制）** —— 在「设置」与「手机权限 → 外观」新增 3 模式开屏切换（宇宙色彩 / 黑白简约 / 自定义 HTML）、本地 `.html` 上传、内置 120 帧星云示例模板、实时模拟进度预览与一键还原；同时新增控制桥 `/splash` 快路径、`phone splash` 命令行与 `AGENTS.md` 联动接口说明（`onTdshSplashProgress` / `onTdshSplashTheme` / `onTdshSplashCollapse` / `TdshSplash.skip()`），可直接在对话中让智能体编写和修改开屏动画。",
+                "新增：**全新「航迹鲸鱼」3 款自适应桌面图标 + 2 款全新投稿桌面图标** —— 新增「宇宙晨昏 / 曜石纯黑 / 温润纸白」3 款航迹鲸鱼自适应图标，并在「uu们添加的图标」新增「肥鱼」（`uu31`）与「暗夜鲸尾」（`uu32`），完美适配系统自适应遮罩与通知栏配色。",
+                "改动：版本号 0.4.10.6-r1（第 118 版）"));
+
+        ALL.add(new Entry(117, "0.4.10.6",
+                "新增：**正式版全新宇宙双模式 120 帧开屏动画（宇宙色彩 / 黑白简约）** —— 重写 `TdshSplashView` 并由 `Choreographer` 原生高刷帧回调驱动（省电模式自动降帧），支持「宇宙色彩（默认）」与「黑白简约」双风格，并在「设置」与「手机权限 → 外观」新增一键切换与全屏实时预览入口（预览页右上角可即时切换风格、轻触收尾退出）。",
+                "更新：**随包升级至最新 DSH `0.3.0-rc.2` 内核（纯 Java 零 SIGBUS 659 包锁表）** —— 重建并全量校验 `kernel-030-manifest.json`（3084 条依赖边 0 冲突），覆盖安装后首次启动自动无损升级内核，完整保留全部历史会话、API Key 与第三方插件。",
+                "改动：版本号 0.4.10.6（第 117 版）"));
+
         ALL.add(new Entry(116, "0.4.10.5-r2",
                 "修复：**DSH `0.3.0-rc.1` 内核 `dsh-system-prompt` 退役段落缺少 `order` 字段导致会话永久损坏** —— 新增纯 Java 幂等内核热修补（`KernelUpgrade.applyKnownKernelHotfixes`），在安装、每次启动、快照恢复与钩子巡检时自动为 `appendRetirement()` 与 `appendSection()` 补齐数字 `order` 兜底，彻底消除 `system/message carries non-JSON-serializable data (UNKNOWN)` 致命报错。",
                 "重做：**容器自动修复与钩子体检系统全面重构（适配 `0.3.x` 与未来内核版本）** —— 移除写死的 `0.2.` 版本判断（解决 `0.3.0-rc.1` 被误判跑不通并反复回滚的问题），改为语义化版本与完整子包校验；修复前自动刷新 proot、清陈旧锁、补可执行位（含 `node-pty` `spawn-helper`）、同步系统 DNS 与 `su-preload.cjs` 并应用内核热修补；深度修复优先走纯 Java 零 SIGBUS 重装通道，修复后自动唤醒服务并等待就绪。",

@@ -211,3 +211,22 @@ vscreen_shot i=0          # 再看一眼确认
 - `vscreen_ensure` 需要用户授权过 Shizuku；**手机重启后守护会全灭**，要重新 `vscreen_ensure`。
 - 停止守护会把虚拟屏上跑着的应用一起杀掉 —— 不要为了"清理"随手停它，先问用户。
 
+## 7. 自定义开屏动画（HTML，支持智能体直接设计与修改）
+
+用户可以在 App 的「设置 / 手机权限 → 外观 → 自定义 HTML 开屏」上传自己的 HTML 动画，也支持直接让你（智能体）按需求编写或修改开屏动画：
+
+- **快捷命令（无需白名单与无障碍）**：
+  - `phone splash status` —— 查看当前开屏模式、文件路径与状态 JSON
+  - `phone splash set <本地.html路径>` —— 一键写入并启用自定义 HTML 开屏（同步落盘到 App 私有目录与共享目录，**下次启动或预览立即生效**）
+  - `phone splash mode cosmic|mono|html` —— 在「宇宙色彩 / 黑白简约 / 自定义 HTML」间切换
+  - `phone splash template` —— 生成内置 120 帧星云示例模板并启用
+  - `phone splash reset` —— 清除自定义 HTML 并恢复默认宇宙开屏
+- **直写路径**：`/sdcard/.dsh-phone/custom-splash/index.html`（Tdsh—su 为 `$TDSH_SHARED_DIR/custom-splash/index.html`），同目录可放相对路径的 `.css`/`.js`/图片资源。
+- **开屏 HTML 联动接口（推荐在生成的 HTML 中接入）**：
+  - `window.onTdshSplashProgress(progress0to1, statusText)`：App 启动进度与状态实时回调
+  - `window.onTdshSplashTheme(isLight)`：同步当前 DSH 浅色/深色主题（`true` 浅色 / `false` 深色）
+  - `window.onTdshSplashCollapse()`：即将进入主界面时触发，可播放 ~300ms 退场过渡
+  - `window.TdshSplash.skip()`：主动跳过开屏；`window.TdshSplash.getInfo()`：同步获取 `{ progress, status, isLight, brand, version, isSu }` JSON
+- **设计建议**：单文件自包含（不依赖外网 CDN，离线秒开）、铺满 `100vw×100vh` 并设置 `background` 与明暗底色防闪白、使用 `requestAnimationFrame` 实现顺滑 120Hz 动画。
+
+

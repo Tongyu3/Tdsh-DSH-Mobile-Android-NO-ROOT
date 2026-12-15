@@ -73,7 +73,7 @@ public class ServicesActivity extends Activity {
             TextView empty = new TextView(this);
             empty.setText("还没有配置服务。点上面「添加服务」加一条。");
             empty.setTextColor(Ui.SUB);
-            empty.setPadding(0, 12, 0, 12);
+            empty.setPadding(0, Ui.dp(this,12), 0, Ui.dp(this,12));
             list.addView(empty);
             return;
         }
@@ -87,7 +87,12 @@ public class ServicesActivity extends Activity {
             runOnUiThread(() -> {
                 for (Services.Item it : items) {
                     TextView tv = stateViews.get(it.id);
-                    if (tv != null) tv.setText(Services.describe(it, st.get(it.id)));
+                    if (tv == null) continue;
+                    String result = st.get(it.id);
+                    boolean alive = it.enabled && result != null && result.contains("ALIVE");
+                    String label = !it.enabled ? "已停用" : alive ? "运行中" : result == null ? "未知" : "未运行";
+                    Ui.stylePill((TextView)tv.getTag(),label,alive ? Ui.ACCENT : Ui.SUB);
+                    tv.setText(Services.describe(it,result).replaceFirst("^[^ ]+ ",""));
                 }
             });
         }, "dsh-svc-refresh").start();
@@ -97,14 +102,15 @@ public class ServicesActivity extends Activity {
         LinearLayout box = Ui.card(this, null, null);
 
         TextView name = new TextView(this);
-        name.setText(it.name + (it.enabled ? "" : "（已停用）"));
+        name.setText(it.name);
         name.setTextSize(15f);
         name.setTextColor(Ui.TEXT);
         name.setTypeface(name.getTypeface(), android.graphics.Typeface.BOLD);
         box.addView(name);
+        TextView badge = Ui.badge(box,"检查中");
 
         TextView state = new TextView(this);
-        state.setText("检查中…");
+        state.setTag(badge);
         state.setTextSize(12.5f);
         state.setTextColor(Ui.SUB);
         state.setPadding(0, Ui.dp(this, 2), 0, 0);
@@ -124,22 +130,19 @@ public class ServicesActivity extends Activity {
         cmd.setLayoutParams(cmdLp);
         box.addView(cmd);
 
-        LinearLayout row = Ui.buttonRow(this);
+
 
         TextView start = Ui.inlineButton(this, "立即启动", true, v -> runAsync("启动", () -> {
             Services.resetFails(it.id);
             return Services.ensure(getApplicationContext(), it);
         }));
-        row.addView(start);
 
         TextView stop = Ui.inlineButton(this, "停止", false, v -> runAsync("停止", () ->
                 Services.stop(getApplicationContext(), it)));
-        row.addView(stop);
 
         TextView edit = Ui.inlineButton(this, "编辑", false, v -> showEdit(it));
-        row.addView(edit);
 
-        TextView del = Ui.inlineButton(this, "删除", false, v -> new AlertDialog.Builder(this)
+        TextView del = Ui.inlineButton(this, "删除", false, v -> Panels.alert(this)
                 .setTitle("删除服务")
                 .setMessage("确定删除「" + it.name + "」？\n（容器里正在跑的那个也会被停掉）")
                 .setPositiveButton("删除", (d, w) -> {
@@ -153,10 +156,51 @@ public class ServicesActivity extends Activity {
                 })
                 .setNegativeButton("取消", null)
                 .show());
-        row.addView(del);
 
-        box.addView(row);
+        box.addView(Ui.pair(this,start,stop));
+        box.addView(Ui.pair(this,edit,del));
+        TextView preview = new TextView(this);
+        Ui.console(preview);
+        preview.setMaxLines(6);
+        preview.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        preview.setVisibility(View.GONE);
+        box.addView(Ui.operation(this,"terminal","日志预览",v -> {
+            if (preview.getVisibility() == View.VISIBLE) {
+                preview.setVisibility(View.GONE);
+                return;
+            }
+            preview.setVisibility(View.VISIBLE);
+            preview.setText("读取中…");
+            new Thread(() -> {
+                String tail = logTail(it.id);
+                runOnUiThread(() -> preview.setText(tail));
+            },"service-log").start();
+        }));
+        box.addView(preview);
         return box;
+    }
+
+    private String logTail(String id) {
+        if (!id.matches("[a-zA-Z0-9_-]+")) return "服务标识无效";
+        java.io.File dir = new java.io.File(Env.base(this),"rootfs/tmp");
+        java.io.File file = new java.io.File(dir,"dsh-svc-" + id + ".log");
+        try {
+            if (!file.getCanonicalFile().getParentFile().equals(dir.getCanonicalFile())
+                    || !file.isFile()) return "暂无可读日志";
+            try (java.io.RandomAccessFile input = new java.io.RandomAccessFile(file,"r")) {
+                long length = input.length();
+                byte[] bytes = new byte[(int)Math.min(length,4096)];
+                input.seek(length - bytes.length);
+                input.readFully(bytes);
+                String tail = new String(bytes,java.nio.charset.StandardCharsets.UTF_8).trim();
+                for (int i=tail.length(),n=0;i>0;i--) {
+                    if (tail.charAt(i-1)=='\n' && ++n==5) return tail.substring(i);
+                }
+                return tail.isEmpty() ? "暂无输出" : tail;
+            }
+        } catch (java.io.IOException ex) {
+            return "日志暂不可读";
+        }
     }
 
     private interface Job { String run(); }
@@ -210,9 +254,11 @@ public class ServicesActivity extends Activity {
                 + "把 DSH 的模型地址指向 http://127.0.0.1:<端口> 就行。");
         box.addView(tip);
 
-        new AlertDialog.Builder(this)
+        android.widget.ScrollView form = new android.widget.ScrollView(this);
+        form.addView(box);
+        Panels.alert(this)
                 .setTitle(existing == null ? "添加常驻服务" : "编辑常驻服务")
-                .setView(box)
+                .setView(form)
                 .setPositiveButton("保存", (d, w) -> {
                     String n = name.getText().toString().trim();
                     String c2 = cmd.getText().toString().trim();

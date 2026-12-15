@@ -46,47 +46,50 @@ public class UpgradeActivity extends Activity {
         Ui.applySystemBars(this);
 
         LinearLayout root = Ui.scaffold(this, "DSH 内核升级", "检测内核版本，一键升级", v -> finish());
-        int pad = (int) (16 * getResources().getDisplayMetrics().density);
 
+        LinearLayout kernel = Ui.card(this,null,null);
+        root.addView(kernel);
         current = new TextView(this);
         current.setTextSize(17f);
         current.setTextColor(Ui.TEXT);
         current.setTypeface(current.getTypeface(), android.graphics.Typeface.BOLD);
         current.setPadding(Ui.dp(this, 2), 0, 0, Ui.dp(this, 4));
-        root.addView(current);
+        kernel.addView(current);
+        targetBadge = Ui.badge(kernel,"检查中");
 
         latest = new TextView(this);
         latest.setTextSize(12.5f);
         latest.setTextColor(Ui.SUB);
         latest.setLineSpacing(Ui.dp(this, 2), 1f);
         latest.setPadding(Ui.dp(this, 2), 0, 0, Ui.dp(this, 8));
-        root.addView(latest);
+        kernel.addView(latest);
 
         TextView tip = new TextView(this);
         tip.setTextSize(12f);
         tip.setTextColor(Ui.SUB);
         tip.setLineSpacing(Ui.dp(this, 2), 1f);
         tip.setPadding(Ui.dp(this, 2), 0, 0, Ui.dp(this, 8));
-        tip.setText("· 升级 = 在容器里执行 npm install -g @deepseek-ai/dsh@<版本>\n"
-                + "· 你自己的会话、API Key、插件、白名单都不受影响\n"
-                + "· 装完会自动核对版本号，不对就报错，不会「装完就当成功」\n"
-                + "· 升级需要联网，一般 2~8 分钟");
-        root.addView(tip);
+        tip.setText("联网升级约需 2–8 分钟，完成后自动核对版本。\n会话、API Key、插件和白名单均保留。");
+        kernel.addView(tip);
 
         channel = new RadioGroup(this);
         channel.setOrientation(RadioGroup.VERTICAL);
         rbNext = new RadioButton(this);
-        rbNext.setText("预览版（next 标签）—— 上游先发在这里，可能不稳");
+        rbNext.setText("预览版 · next（可能不稳定）");
         rbLatest = new RadioButton(this);
-        rbLatest.setText("稳定版（latest 标签）—— 一般选这个");
+        rbLatest.setText("稳定版 · latest（推荐）");
         channel.addView(rbLatest);
         channel.addView(rbNext);
         rbLatest.setTextColor(Ui.TEXT);
         rbNext.setTextColor(Ui.TEXT);
         rbLatest.setTextSize(14f);
         rbNext.setTextSize(14f);
+        for (RadioButton option : new RadioButton[]{rbNext,rbLatest}) {
+            option.setButtonTintList(Ui.checkedColors(Ui.TEXT,Ui.SUB));
+            option.setMinHeight(Ui.dp(this,48));
+        }
         rbLatest.setChecked(true);    // 默认稳定版（版本锁删掉之后不再钉死某个版本）
-        root.addView(channel);
+        kernel.addView(channel);
 
         LinearLayout row = Ui.buttonRow(this);
 
@@ -97,14 +100,20 @@ public class UpgradeActivity extends Activity {
         upgradeBtn.setEnabled(false);
         ((LinearLayout.LayoutParams) upgradeBtn.getLayoutParams()).rightMargin = 0;
         row.addView(upgradeBtn);
-        root.addView(row);
+        kernel.addView(row);
 
         log = new TextView(this);
-        log.setTextSize(11f);
-        log.setTextColor(Ui.SUB);
-        log.setTypeface(android.graphics.Typeface.MONOSPACE);
-        log.setPadding(Ui.dp(this, 2), pad / 2, 0, pad / 2);
-        root.addView(log);
+        progress = new android.widget.ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+        progress.setIndeterminate(true);
+        progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        progress.setVisibility(android.view.View.GONE);
+        kernel.addView(progress,-1,Ui.dp(this,12));
+        Ui.console(log);
+        output = Ui.logViewport(this);
+        output.addView(log);
+        output.setFillViewport(true);
+        output.setVisibility(android.view.View.GONE);
+        kernel.addView(output,-1,Ui.dp(this,156));
 
         root.addView(buildAppUpdateCard());
 
@@ -140,7 +149,7 @@ public class UpgradeActivity extends Activity {
         notes.setPadding(0, 8, 0, 0);
         card.addView(notes);
 
-        card.addView(Ui.button(this, "检查 App 更新", true, v -> {
+        card.addView(Ui.operation(this,"⬆","检查 App 更新", v -> {
             state.setText("正在查 GitHub Releases…");
             notes.setText("");
             new Thread(() -> {
@@ -163,7 +172,7 @@ public class UpgradeActivity extends Activity {
             }, "app-update-check").start();
         }));
 
-        card.addView(Ui.button(this, "打开下载页（Releases）", false, v ->
+        card.addView(Ui.operation(this,"⬆","打开下载页（Releases）", v ->
                 openUrl("https://github.com/Tongyu3/DSH-Mobile-Android-NO-ROOT/releases")));
         return card;
     }
@@ -208,6 +217,10 @@ public class UpgradeActivity extends Activity {
     }
 
     /** 查版本（联网，必须离开 UI 线程）。 */
+    private TextView targetBadge;
+    private android.widget.ProgressBar progress;
+    private android.widget.ScrollView output;
+
     private void check(final boolean initial) {
         current.setText("当前内核：" + (currentVer == null ? "读取中…" : currentVer));
         latest.setText(initial ? "正在检查最新版本…" : "正在检查…");
@@ -217,6 +230,7 @@ public class UpgradeActivity extends Activity {
             runOnUiThread(() -> {
                 currentVer = cur;
                 tags = t;
+                targetBadge.setText(t == null || t.latest == null ? "未知" : "最新 " + t.latest);
                 current.setText("当前内核：" + (cur == null ? "读取中…" : cur));
                 if (t == null) {
                     latest.setText("查不到 npm 标签（没网或镜像不通）—— 联网后再点「检查更新」");
@@ -225,9 +239,7 @@ public class UpgradeActivity extends Activity {
                 }
                 String target = chosenVersion();
                 boolean differ = cur == null || target == null || !target.equals(cur);
-                latest.setText("npm 上：latest=" + t.latest + "   next=" + t.next
-                        + "\n当前选择（" + chosenTag() + "）= " + target
-                        + (differ ? "  ← 和现在装的不一样，可以替换" : "  （已经是这个版本，无需改动）"));
+                latest.setText("预览版  " + (t.next == null ? "暂不可用" : t.next));
                 upgradeBtn.setEnabled(differ && target != null);
             });
         }, "dsh-upgrade-check").start();
@@ -236,7 +248,7 @@ public class UpgradeActivity extends Activity {
     private void confirmUpgrade() {
         final String v = chosenVersion();
         if (v == null) return;
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("升级内核")
                 .setMessage("要升级到 " + v + " 吗？\n\n"
                         + "· 会替换容器里的 DSH 程序，你的会话/Key/插件都不受影响\n"
@@ -251,21 +263,25 @@ public class UpgradeActivity extends Activity {
     private void runUpgrade(final String v) {
         upgradeBtn.setEnabled(false);
         log.setText("");
+        output.setVisibility(android.view.View.VISIBLE);
+        progress.setVisibility(android.view.View.VISIBLE);
         Toast.makeText(this, "开始升级到 " + v + "…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             String err = KernelUpgrade.upgrade(this, v, line ->
                     runOnUiThread(() -> {
                         log.append(line + "\n");
+                        output.post(() -> output.fullScroll(android.view.View.FOCUS_DOWN));
                         // 只留最后几十行，免得 TextView 越滚越长
                         CharSequence t = log.getText();
                         if (t.length() > 6000) log.setText(t.subSequence(t.length() - 6000, t.length()));
                     }));
             runOnUiThread(() -> {
+                progress.setVisibility(android.view.View.GONE);
                 if (err == null) {
                     Toast.makeText(this, "升级完成，正在重启内核…", Toast.LENGTH_LONG).show();
                     // 重启 dsh web，让新版本真正生效
                     DshService.requestRestart();
-                    new AlertDialog.Builder(this)
+                    Panels.alert(this)
                             .setTitle("升级成功")
                             .setMessage("已升级到 " + v + "。\n\n"
                                     + "内核正在重启，稍等十几秒回到 DSH 界面即可。\n"
@@ -275,7 +291,7 @@ public class UpgradeActivity extends Activity {
                 } else {
                     Toast.makeText(this, "升级失败", Toast.LENGTH_LONG).show();
                     log.append("\n❌ " + err + "\n");
-                    new AlertDialog.Builder(this)
+                    Panels.alert(this)
                             .setTitle("升级失败")
                             .setMessage(err + "\n\n你现在仍然是 " + KernelUpgrade.installedVersion(this)
                                     + "，可以再试一次。")

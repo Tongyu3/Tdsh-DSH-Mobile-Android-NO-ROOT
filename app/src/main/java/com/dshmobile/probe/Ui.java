@@ -11,69 +11,13 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-/**
- * 本机设置页共用的样式。
- *
- * <h3>为什么要统一</h3>
- * 之前每个页面各写各的：手机控制页塞了十几行解释性小字、白名单页整屏列表、
- * 插件市场又是另一套 —— 用户的原话是"过于杂乱"。这里把样式收在一处，
- * 照着 DSH 自己的插件页（DSH-IM / Agent 预设）学：
- *
- * <pre>
- *   深色底 + 圆角卡片 + 一行标题 + 一行说明（需要才写）
- *   解释性长文一律不放，要说明就一句
- * </pre>
- *
- * <p>刻意**不引入 appcompat/Material**：这个 App 现在只依赖 androidx.core，
- * 为了几个圆角卡片把 Material 整套拖进来不值（APK 会大一大截）。
- * 圆角直接用 {@link GradientDrawable} 画。
- */
+/** Shared native palette. Keep the WebView canvas color independent of the control surfaces. */
 public final class Ui {
+    public static int BG, CARD, STROKE, TEXT, SUB, ACCENT, WARN, FIELD, PAGE;
+    static final int RADIUS = 28;
+    static final float HEAD = 20f, BODY = 15f, CAPTION = 12.5f;
+    static { applyTheme(false); }
 
-    /*
-     * ⚠️ 这七个颜色**故意不是 final**。
-     *
-     * 用户要求"跟随 DSH"的主题（不是跟随系统）—— DSH 切浅色，App 的原生页也要跟着变浅。
-     * 这七个字段被 16 个页面、约 280 处引用，所以**一处改、全 App 跟着变**：
-     * 每个 Activity 在 onCreate 里调一次 Ui.applyTheme(this)，之后所有 Ui.BG / Ui.CARD…
-     * 读到的就是当前主题的颜色，各页面一行都不用动。
-     *
-     * （原始值是深色主题，下面按 DSH 的深色取值。）
-     */
-    /** 页面底色。 */
-    public static int BG = 0xFF101014;
-    /** 卡片底色。 */
-    public static int CARD = 0xFF1B1B20;
-    /** 卡片描边。 */
-    public static int STROKE = 0xFF2A2A31;
-    /** 主文字。 */
-    public static int TEXT = 0xFFF2F3F5;
-    /** 次要文字。 */
-    public static int SUB = 0xFF9BA1A8;
-    /** 强调色。 */
-    public static int ACCENT = 0xFF4C8DFF;
-    /** 危险/警告。 */
-    public static int WARN = 0xFFFF8A65;
-    /**
-     * 输入框/代码块底色。
-     *
-     * <p>⚠️ 这个必须跟着主题走。第一版把输入框底色直接写死成 0xFF141416
-     * （深色主题下的输入框底色），切到浅色主题后**输入框还是黑的**，
-     * 而里面的文字跟着主题变成了深色 —— 结果就是"黑底黑字，一个字都看不见"。
-     * 用户截图报的就是这个。此后输入框一律走 {@link #inputBg}/{@link #styleInput}。
-     */
-    public static int FIELD = 0xFF141416;
-    /**
-     * **页面底色** —— 和 DSH 网页自身的背景对齐，用来铺「状态栏/安全区那一条」。
-     *
-     * <p>为什么不能直接用 {@link #BG}：BG 是 #F5F6F8（亮度 246），而 DSH 页面是纯白
-     * （亮度 254）。全屏后顶部那条 padding 正是用 BG 铺的，于是屏幕上沿出现一条
-     * 肉眼可见的浅灰带，和下面的白页面接不上（2026-10-17 用户截图）。
-     * 目标是把亮度差压到 5 以内，所以这里单独给一个"页面档"。
-     */
-    public static int PAGE = 0xFF17181B;
-
-    /** DSH 当前是不是浅色主题（由 WebUI 通过 AppBridge.setTheme 上报）。 */
     static final String KEY_LIGHT = "dsh_theme_light";
 
     private static boolean light = false;
@@ -82,11 +26,13 @@ public final class Ui {
         return light;
     }
 
-    /** 读 DSH 上次上报的主题（没上报过就按深色，和 DSH 默认一致）。 */
+    /** 首次启动先用系统主题，DSH 上报后以其选择为准。 */
     public static boolean dshIsLight(Context c) {
         try {
             return c.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE)
-                    .getBoolean(KEY_LIGHT, false);
+                    .getBoolean(KEY_LIGHT, (c.getResources().getConfiguration().uiMode
+                            & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                            == android.content.res.Configuration.UI_MODE_NIGHT_NO);
         } catch (Throwable t) {
             return false;
         }
@@ -100,74 +46,44 @@ public final class Ui {
         } catch (Throwable ignore) { }
     }
 
-    /**
-     * 按给定主题改写配色。**每个 Activity 的 onCreate 里第一件事就调它**
-     * （在 super.onCreate 之后、建任何 View 之前，否则会拿到上一页留下的颜色）。
-     *
-     * <p>浅色取值是照着 DSH 浅色主题挑的：底 #F5F6F8、卡片纯白、描边 #E3E6EC、
-     * 主文字近黑、次要文字中性灰、强调色用比深色档更深的蓝（浅底上太亮的蓝会发飘）。
-     */
-    public static void applyTheme(Context c) {
-        applyTheme(dshIsLight(c));
+    public static void applyTheme(Context c) { applyTheme(dshIsLight(c)); }
+
+    public static void applyTheme(boolean value) {
+        light = value;
+        BG = light ? 0xfff2f1ee : 0xff05070b;
+        CARD = light ? 0xfffdfdfc : 0xff14171d;
+        STROKE = light ? 0xffdcdce0 : 0xff303540;
+        TEXT = light ? 0xff121318 : 0xfff1f2f5;
+        SUB = light ? 0xff60636a : 0xffa8afba;
+        ACCENT = light ? 0xff345477 : 0xffadc8e5;
+        WARN = light ? 0xffad343a : 0xffff9496;
+        FIELD = light ? 0xffeeedea : 0xff21252d;
+        PAGE = light ? Color.WHITE : 0xff17181b;
     }
 
-    public static void applyTheme(boolean isLight) {
-        light = isLight;
-        if (isLight) {
-            BG     = 0xFFF5F6F8;
-            CARD   = 0xFFFFFFFF;
-            STROKE = 0xFFE3E6EC;
-            TEXT   = 0xFF17181B;
-            SUB    = 0xFF6B7280;
-            ACCENT = 0xFF2F6FEB;
-            WARN   = 0xFFC2410C;
-            FIELD  = 0xFFF1F3F6;
-            PAGE   = 0xFFFFFFFF;
-        } else {
-            BG     = 0xFF101014;
-            CARD   = 0xFF1B1B20;
-            STROKE = 0xFF2A2A31;
-            TEXT   = 0xFFF2F3F5;
-            SUB    = 0xFF9BA1A8;
-            ACCENT = 0xFF4C8DFF;
-            WARN   = 0xFFFF8A65;
-            FIELD  = 0xFF141416;
-            PAGE   = 0xFF17181B;
-        }
-    }
-
-    /**
-     * 状态栏/导航栏跟着主题走（浅色底配深色图标）。
-     *
-     * <p>参数故意收 {@link Context} 而不是 Activity —— 注入脚本给**所有** onCreate
-     * 都插了这一行（含 Service / Application），收 Activity 会编译不过；
-     * 非 Activity 直接返回即可。
-     */
     public static void applySystemBars(Context c) {
         if (!(c instanceof android.app.Activity)) return;
-        try {
-            android.app.Activity a = (android.app.Activity) c;
-            android.view.Window w = a.getWindow();
-            if (android.os.Build.VERSION.SDK_INT >= 23) {
-                android.view.View dv = w.getDecorView();
-                int flags = dv.getSystemUiVisibility();
-                if (light) {
-                    flags |= android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                } else {
-                    flags &= ~android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                }
-                dv.setSystemUiVisibility(flags);
-            }
-            /*
-             * 状态栏涂成页面底色。
-             *
-             * 上一版试过“透明 + 内容画到状态栏底下 + 补内边距”，
-             * 但没同时把窗口底色换掉，设置页顶部就露出一条**黑带**（用户截图）。
-             * 改回最稳的做法：状态栏直接涂 BG，和页面同色，不做边界处理。
-             */
+        android.view.Window w = ((android.app.Activity)c).getWindow();
+        View decor = w.getDecorView();
+        decor.setBackgroundColor(BG);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            w.setDecorFitsSystemWindows(false);
+            w.setStatusBarColor(Color.TRANSPARENT);
+            w.setNavigationBarColor(Color.TRANSPARENT);
+            w.setNavigationBarContrastEnforced(false);
+            w.setStatusBarContrastEnforced(false);
+            android.view.WindowInsetsController ctrl = w.getInsetsController();
+            int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            if (ctrl != null) ctrl.setSystemBarsAppearance(light ? mask : 0, mask);
+        } else {
+            int mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (android.os.Build.VERSION.SDK_INT >= 26) mask |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            int flags = decor.getSystemUiVisibility();
+            decor.setSystemUiVisibility(light ? flags | mask : flags & ~mask);
             w.setStatusBarColor(BG);
-            w.setNavigationBarColor(BG);
-        } catch (Throwable ignore) { }
+            w.setNavigationBarColor(light && android.os.Build.VERSION.SDK_INT < 26 ? 0xff26282e : BG);
+        }
     }
 
     private Ui() { }
@@ -179,7 +95,7 @@ public final class Ui {
 
     /** “已授权 / 正常”的绿色，随主题（深色亮绿、浅色深绿）。 */
     public static int ok() {
-        return light ? 0xFF15803D : 0xFF4ADE80;
+        return light ? 0xff206b4a : 0xff82cba5;
     }
 
     /** 同一个颜色换成指定透明度（0~255），用作胶囊 / 图标圆底。 */
@@ -194,7 +110,7 @@ public final class Ui {
         return v;
     }
 
-    /** 页头：22sp 粗体大标题 + 一行副标题（可为 null）。 */
+    /** Independent heading for custom panels. */
     public static LinearLayout pageHeader(Context c, String title, String subtitle) {
         LinearLayout h = new LinearLayout(c);
         h.setOrientation(LinearLayout.VERTICAL);
@@ -246,7 +162,7 @@ public final class Ui {
     public static LinearLayout group(Context c) {
         LinearLayout box = new LinearLayout(c);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(round(CARD, STROKE, 18, c));
+        box.setBackground(round(CARD, 0, RADIUS, c));
         box.setPadding(0, dp(c, 4), 0, dp(c, 4));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
         lp.bottomMargin = dp(c, 12);
@@ -254,17 +170,13 @@ public final class Ui {
         return box;
     }
 
-    /** 左侧图标位：36dp 圆角色块底 + emoji / 字符。 */
     public static TextView iconBadge(Context c, String glyph, int color) {
         TextView t = new TextView(c);
-        t.setText(glyph);
-        t.setTextSize(17f);
-        t.setGravity(Gravity.CENTER);
-        t.setTextColor(color);
-        t.setBackground(round(tint(color, 0x26), 0, 11, c));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(c, 36), dp(c, 36));
-        lp.rightMargin = dp(c, 12);
+        t.setBackground(new LineIcon(c, glyph, color == ACCENT ? TEXT : color, 22));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(c,22),dp(c,22));
+        lp.rightMargin = dp(c,14);
         t.setLayoutParams(lp);
+        t.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         return t;
     }
 
@@ -272,13 +184,14 @@ public final class Ui {
     public static void stylePill(TextView t, String text, int color) {
         Context c = t.getContext();
         t.setText(text);
-        t.setTextSize(11.5f);
+        t.setTextSize(12f);
         t.setTextColor(color);
         t.setGravity(Gravity.CENTER);
         t.setSingleLine(true);
-        t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
-        t.setPadding(dp(c, 10), dp(c, 3), dp(c, 10), dp(c, 3));
-        t.setBackground(round(tint(color, 0x2A), 0, 20, c));
+        t.setMaxWidth(dp(c, 116));
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        t.setPadding(dp(c, 9), dp(c, 3), dp(c, 10), dp(c, 3));
+        t.setBackground(round(tint(color, 0x16), 0, 20, c));
     }
 
     /** 状态胶囊：已授权=ok()、未授权=WARN、中性=SUB。 */
@@ -296,7 +209,7 @@ public final class Ui {
     /** 卡片内分隔线（左侧缩进到文字起点）。 */
     public static View divider(Context c) {
         View v = new View(c);
-        v.setBackgroundColor(STROKE);
+        v.setBackgroundColor(tint(SUB, 28));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, Math.max(1, dp(c, 0.5f)));
         lp.leftMargin = dp(c, 64);
         lp.rightMargin = dp(c, 16);
@@ -306,19 +219,16 @@ public final class Ui {
 
     /** 右侧小箭头。 */
     public static TextView chevron(Context c) {
-        TextView arrow = new TextView(c);
-        arrow.setText("›");
-        arrow.setTextSize(20f);
-        arrow.setTextColor(SUB);
-        arrow.setPadding(dp(c, 8), 0, 0, 0);
-        return arrow;
+        TextView t = iconBadge(c,"next",SUB);
+        t.setLayoutParams(new LinearLayout.LayoutParams(dp(c,17),dp(c,17)));
+        return t;
     }
 
     /** 说明小字（12.5sp 次要色），可放进卡片。 */
     public static TextView hint(Context c, String text) {
         TextView t = new TextView(c);
         t.setText(text);
-        t.setTextSize(12.5f);
+        t.setTextSize(CAPTION);
         t.setTextColor(SUB);
         t.setLineSpacing(dp(c, 3), 1f);
         t.setPadding(0, dp(c, 4), 0, dp(c, 2));
@@ -353,12 +263,12 @@ public final class Ui {
         col.setLayoutParams(new LinearLayout.LayoutParams(0, WRAP, 1f));
         TextView t = new TextView(c);
         t.setText(title);
-        t.setTextSize(15f);
-        t.setTextColor(TEXT);
+        t.setTextSize(BODY);
+        t.setTextColor(title != null && title.startsWith("删除") ? WARN : TEXT);
         col.addView(t);
         TextView d = new TextView(c);
         d.setText(desc == null ? "" : desc);
-        d.setTextSize(12.5f);
+        d.setTextSize(CAPTION);
         d.setTextColor(SUB);
         d.setLineSpacing(dp(c, 2), 1f);
         d.setPadding(0, dp(c, 2), 0, 0);
@@ -383,6 +293,24 @@ public final class Ui {
     }
 
     /** 改 item 的标题（item 的结构见 {@link #item}）。 */
+    static void settingsRow(View view, boolean nested) {
+        LinearLayout row = (LinearLayout) view;
+        Context c = row.getContext();
+        LinearLayout labels = (LinearLayout) row.getChildAt(1);
+        TextView title = (TextView) labels.getChildAt(0);
+        title.setTextSize(nested ? 14 : 16);
+        if (!nested) {
+            title.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));
+            return;
+        }
+        View icon = row.getChildAt(0);
+        icon.getLayoutParams().width = icon.getLayoutParams().height = dp(c,18);
+        icon.setAlpha(.72f);
+        ((TextView) labels.getChildAt(1)).setTextSize(12);
+        row.setMinimumHeight(dp(c,48));
+        row.setPadding(dp(c,13),dp(c,9),dp(c,12),dp(c,9));
+    }
+
     public static void setItemTitle(View item, String text) {
         try {
             LinearLayout col = (LinearLayout) ((LinearLayout) item).getChildAt(1);
@@ -410,61 +338,36 @@ public final class Ui {
         }
     }
 
-    /** 主按钮：ACCENT 实底、白字、46dp 高、12dp 圆角。 */
-    public static TextView primaryButton(Context c, String text, View.OnClickListener click) {
+    private static TextView action(Context c, String title, boolean primary, boolean compact,
+                                   View.OnClickListener click) {
         TextView b = new TextView(c);
-        b.setText(text);
-        b.setTextSize(14.5f);
+        b.setText(title);
+        b.setTextSize(compact ? 13.5f : 14.5f);
         b.setGravity(Gravity.CENTER);
-        b.setTextColor(Color.WHITE);
-        b.setTypeface(b.getTypeface(), android.graphics.Typeface.BOLD);
-        b.setMinHeight(dp(c, 46));
-        b.setPadding(dp(c, 16), dp(c, 10), dp(c, 16), dp(c, 10));
-        b.setBackground(round(ACCENT, 0, 12, c));
+        b.setMinHeight(dp(c,44));
+        int x = dp(c,compact ? 5 : 14);
+        b.setPadding(x,dp(c,8),x,dp(c,8));
+        boolean danger = title.startsWith("删除") || title.startsWith("清空") || title.equals("中止") || title.startsWith("停止全部");
+        int fg = danger ? WARN : primary ? ACCENT : TEXT;
+        b.setTextColor(new android.content.res.ColorStateList(
+                new int[][]{{-android.R.attr.state_enabled},{}},new int[]{tint(fg,128),fg}));
+        b.setBackground(round(danger ? tint(WARN,25) : primary ? tint(ACCENT,32) : FIELD,primary ? tint(ACCENT,60) : 0,24,c));
         if (click != null) b.setOnClickListener(click);
-        press(b, 12);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        lp.topMargin = dp(c, 10);
+        press(b,24);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(compact ? 0 : MATCH,WRAP,compact ? 1f : 0);
+        if (compact) lp.rightMargin = dp(c,6); else lp.topMargin = dp(c,10);
         b.setLayoutParams(lp);
         return b;
     }
 
-    /** 次按钮：透明底 + 细描边，46dp 高。 */
-    public static TextView secondaryButton(Context c, String text, View.OnClickListener click) {
-        TextView b = new TextView(c);
-        b.setText(text);
-        b.setTextSize(14.5f);
-        b.setGravity(Gravity.CENTER);
-        b.setTextColor(TEXT);
-        b.setMinHeight(dp(c, 46));
-        b.setPadding(dp(c, 16), dp(c, 10), dp(c, 16), dp(c, 10));
-        b.setBackground(round(0x00000000, STROKE, 12, c));
-        if (click != null) b.setOnClickListener(click);
-        press(b, 12);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        lp.topMargin = dp(c, 10);
-        b.setLayoutParams(lp);
-        return b;
+    public static TextView primaryButton(Context c, String t, View.OnClickListener click) {
+        return action(c,t,true,false,click);
     }
-
-    /** 并排小按钮（权重 1，高 44dp）；放进横向 LinearLayout 用，两个之间留 8dp。 */
-    public static TextView inlineButton(Context c, String text, boolean primary,
-                                        View.OnClickListener click) {
-        TextView b = new TextView(c);
-        b.setText(text);
-        b.setTextSize(14f);
-        b.setGravity(Gravity.CENTER);
-        b.setTextColor(primary ? Color.WHITE : TEXT);
-        b.setMinHeight(dp(c, 44));
-        b.setSingleLine(true);
-        b.setPadding(dp(c, 8), dp(c, 8), dp(c, 8), dp(c, 8));
-        b.setBackground(round(primary ? ACCENT : 0x00000000, primary ? 0 : STROKE, 12, c));
-        if (click != null) b.setOnClickListener(click);
-        press(b, 12);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
-        lp.rightMargin = dp(c, 8);
-        b.setLayoutParams(lp);
-        return b;
+    public static TextView secondaryButton(Context c, String t, View.OnClickListener click) {
+        return action(c,t,false,false,click);
+    }
+    public static TextView inlineButton(Context c, String t, boolean on, View.OnClickListener click) {
+        return action(c,t,on,true,click);
     }
 
     /** 横向按钮行（承载 inlineButton，顶部留 10dp）。 */
@@ -478,32 +381,128 @@ public final class Ui {
         return r;
     }
 
-    /** 选项胶囊（分类 / 档位）：选中=ACCENT 实底，未选=描边；权重 1，高 40dp。 */
     public static TextView chip(Context c, String text, boolean on, View.OnClickListener click) {
-        TextView t = new TextView(c);
-        t.setText(text);
-        t.setTextSize(13f);
-        t.setGravity(Gravity.CENTER);
-        t.setSingleLine(true);
-        t.setMinHeight(dp(c, 40));
-        t.setTextColor(on ? Color.WHITE : TEXT);
-        t.setBackground(round(on ? ACCENT : 0x00000000, on ? 0 : STROKE, 20, c));
-        if (click != null) t.setOnClickListener(click);
-        press(t, 20);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
-        lp.rightMargin = dp(c, 6);
-        t.setLayoutParams(lp);
+        TextView t = action(c,text,on,true,click);
+        t.setSelected(on);
         return t;
     }
 
-    /** 开关统一样式：字号、文字色、整行高度。 */
+    static android.content.res.ColorStateList checkedColors(int on, int off) {
+        return new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_checked},{}},
+                new int[]{on,off});
+    }
+
     public static void styleSwitch(android.widget.Switch sw) {
-        if (sw == null) return;
-        Context c = sw.getContext();
-        sw.setTextSize(14f);
+        sw.setTextSize(BODY);
         sw.setTextColor(TEXT);
-        sw.setMinHeight(dp(c, 44));
-        sw.setPadding(0, dp(c, 4), 0, dp(c, 4));
+        sw.setMinHeight(dp(sw.getContext(),48));
+        sw.setSwitchPadding(dp(sw.getContext(),12));
+        Context c = sw.getContext();
+        sw.setTrackTintList(null);
+        sw.setThumbTintList(null);
+        sw.setShowText(false);
+        sw.setSplitTrack(false);
+        sw.setSwitchMinWidth(dp(c,44));
+        sw.setBackground(null);
+        press(sw,14);
+        sw.setTrackDrawable(switchPart(c,false));
+        sw.setThumbDrawable(switchPart(c,true));
+    }
+
+    private static android.graphics.drawable.Drawable switchPart(Context c, boolean thumb) {
+        android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
+        for (boolean on : new boolean[]{true,false}) {
+            int fill = thumb ? (on || light ? Color.WHITE : SUB) : (on ? ACCENT : STROKE);
+            GradientDrawable shape = new GradientDrawable() {
+                @Override public boolean getPadding(android.graphics.Rect padding) {
+                    if (thumb) return super.getPadding(padding);
+                    int edge = dp(c,3);
+                    padding.set(edge,0,edge,0);
+                    return true;
+                }
+            };
+            shape.setColor(fill);
+            shape.setCornerRadius(dp(c,14));
+            shape.setSize(dp(c,thumb ? 18 : 44),dp(c,thumb ? 18 : 24));
+            states.addState(on ? new int[]{android.R.attr.state_checked} : new int[0],
+                    thumb ? new android.graphics.drawable.InsetDrawable(shape,dp(c,3)) : shape);
+        }
+        return states;
+    }
+
+    static TextView badge(LinearLayout card, String value) {
+        Context c = card.getContext();
+        View title = card.getChildAt(0);
+        card.removeViewAt(0);
+        LinearLayout head = new LinearLayout(c);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(title,new LinearLayout.LayoutParams(0,WRAP,1));
+        TextView tag = pill(c,value,ACCENT);
+        head.addView(tag);
+        card.addView(head,0);
+        return tag;
+    }
+
+    static TextView operation(Context c,String icon,String title,View.OnClickListener click) {
+        TextView row = new TextView(c);
+        row.setText(title);
+        row.setTextColor(title.startsWith("停止") ? WARN : TEXT);
+        row.setTextSize(14);
+        row.setMinHeight(dp(c,50));
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0,dp(c,8),0,dp(c,8));
+        row.setCompoundDrawablePadding(dp(c,10));
+        row.setCompoundDrawablesRelative(new LineIcon(c,icon,ACCENT,18),null,
+                new LineIcon(c,"next",SUB,15),null);
+        if (click != null) row.setOnClickListener(click);
+        press(row,14);
+        row.setLayoutParams(new LinearLayout.LayoutParams(MATCH,WRAP));
+        return row;
+    }
+
+    static LinearLayout pair(Context c,View left,View right) {
+        LinearLayout row = buttonRow(c);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,WRAP,1);
+        lp.rightMargin = dp(c,8);
+        row.addView(left,lp);
+        row.addView(right,new LinearLayout.LayoutParams(0,WRAP,1));
+        return row;
+    }
+
+    static View toggle(Context c,boolean checked,String title,String desc,View.OnClickListener click) {
+        android.widget.Switch sw = new android.widget.Switch(c);
+        styleSwitch(sw);
+        sw.setChecked(checked);
+        sw.setClickable(false);
+        sw.setFocusable(false);
+        LinearLayout row = item(c,"settings",ACCENT,title,desc,sw,click);
+        row.setPadding(0,dp(c,5),0,dp(c,5));
+        return row;
+    }
+
+    static int columns(Context c) {
+        android.content.res.Configuration config = c.getResources().getConfiguration();
+        return Math.max(2,Math.min(7,(int)((config.screenWidthDp-32)/Math.max(78,68*config.fontScale))));
+    }
+
+    static void fold(TextView tip) {
+        String full = tip.getText().toString();
+        String shortText = full.split("\\n")[0] + "   ·   展开";
+        tip.setText(shortText);
+        tip.setMinHeight(dp(tip.getContext(),44));
+        tip.setOnClickListener(v -> tip.setText(shortText.contentEquals(tip.getText())
+                ? full + "   ·   收起" : shortText));
+        press(tip,14);
+    }
+
+    static void console(TextView log) {
+        Context c = log.getContext();
+        log.setTextSize(12);
+        log.setTypeface(android.graphics.Typeface.MONOSPACE);
+        log.setBackground(round(0xff0b111c,0xff243244,16,c));
+        log.setTextColor(0xffc1d7ec);
+        int p = dp(c,12);
+        log.setPadding(p,p,p,p);
     }
 
     /** 状态色：开=ok()，关=SUB。 */
@@ -511,113 +510,106 @@ public final class Ui {
         return on ? ok() : SUB;
     }
 
-    private static TextView backChip(Context c, View.OnClickListener back) {
-        TextView b = new TextView(c);
-        b.setText("‹ 返回");
-        b.setTextSize(14f);
-        b.setTextColor(TEXT);
-        b.setGravity(Gravity.CENTER);
-        b.setMinHeight(dp(c, 36));
-        b.setPadding(dp(c, 14), dp(c, 6), dp(c, 14), dp(c, 6));
-        b.setBackground(round(0x00000000, STROKE, 18, c));
-        b.setOnClickListener(back);
-        press(b, 18);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(WRAP, WRAP);
-        lp.bottomMargin = dp(c, 10);
-        b.setLayoutParams(lp);
-        return b;
+    static LinearLayout navigation(Context c, String title, String subtitle, View.OnClickListener back) {
+        LinearLayout col = new LinearLayout(c);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(0,0,0,dp(c,10));
+        LinearLayout bar = new LinearLayout(c);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        if (back != null) {
+            android.widget.ImageView b = new android.widget.ImageView(c);
+            b.setImageDrawable(new LineIcon(c,"back",TEXT,20));
+            int inset = dp(c,14);
+            b.setPadding(inset,inset,inset,inset);
+            b.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+            b.setContentDescription("返回");
+            b.setOnClickListener(back);
+            press(b,24);
+            bar.addView(b,dp(c,48),dp(c,48));
+        }
+        TextView t = new TextView(c);
+        t.setText(title);
+        t.setTextColor(TEXT);
+        t.setTextSize(HEAD);
+        t.setMinHeight(dp(c,48));
+        t.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(t);
+        col.addView(bar);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView d = hint(c,subtitle);
+            d.setPadding(dp(c,12),0,dp(c,10),dp(c,4));
+            col.addView(d);
+        }
+        return col;
     }
 
-    /**
-     * 为独立原生页面（scaffold / fixedPage / page）启用边到边并按真实 WindowInsets 避让
-     * 状态栏、刘海/挖孔、导航栏与软键盘。
-     *
-     * <p>API 30+ 显式设 {@code setDecorFitsSystemWindows(false)} + 透明系统栏 + Decor 底色 BG，
-     * 再用 {@code Type.statusBars() | displayCutout() | navigationBars() | ime()} 精确补齐内边距，
-     * 彻底杜绝 Android 15/16 及各 OEM ROM 顶部超状态栏被裁切，且绝不出现双倍留白或顶部黑带。
-     */
+    /** A single non-scrolling inset owner. Padding never accumulates on IME or rotation events. */
     private static void applyEdgeToEdgePage(android.app.Activity a, View target,
-                                            int baseL, int baseT, int baseR, int baseB) {
-        if (a == null || target == null) return;
-        target.setPadding(baseL, baseT, baseR, baseB);
+                                             int l,int t,int r,int b) {
+        target.setPadding(l,t,r,b);
+        a.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         if (android.os.Build.VERSION.SDK_INT < 30) return;
-        try {
-            android.view.Window w = a.getWindow();
-            if (w != null) {
-                w.setDecorFitsSystemWindows(false);
-                w.setStatusBarColor(android.graphics.Color.TRANSPARENT);
-                w.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
-                android.view.View dv = w.getDecorView();
-                if (dv != null) {
-                    dv.setBackgroundColor(BG);
-                    android.view.WindowInsetsController ctrl = dv.getWindowInsetsController();
-                    if (ctrl != null) {
-                        int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                        ctrl.setSystemBarsAppearance(light ? mask : 0, mask);
-                    }
-                }
-            }
-            if (target instanceof ViewGroup) {
-                ((ViewGroup) target).setClipToPadding(false);
-            }
-            int fallbackTop = 0;
-            try {
-                int id = a.getResources().getIdentifier("status_bar_height", "dimen", "android");
-                if (id > 0) fallbackTop = a.getResources().getDimensionPixelSize(id);
-            } catch (Throwable ignore) { }
-            if (fallbackTop > 0) {
-                target.setPadding(baseL, baseT + fallbackTop, baseR, baseB);
-            }
-            target.setOnApplyWindowInsetsListener((v, insets) -> {
-                android.graphics.Insets sys = insets.getInsets(
-                        android.view.WindowInsets.Type.statusBars()
-                                | android.view.WindowInsets.Type.displayCutout()
-                                | android.view.WindowInsets.Type.navigationBars()
-                                | android.view.WindowInsets.Type.ime());
-                v.setPadding(baseL + sys.left, baseT + sys.top, baseR + sys.right, baseB + sys.bottom);
-                return insets;
-            });
-            target.requestApplyInsets();
-        } catch (Throwable ignore) { }
+        target.setOnApplyWindowInsetsListener((v,insets) -> {
+            android.graphics.Insets sys = insets.getInsets(android.view.WindowInsets.Type.systemBars()
+                    | android.view.WindowInsets.Type.displayCutout() | android.view.WindowInsets.Type.ime());
+            v.setPadding(l+sys.left,t+sys.top,r+sys.right,b+sys.bottom);
+            return insets;
+        });
+        target.requestApplyInsets();
     }
 
-    /**
-     * 新版页面骨架：可滚动 + 返回胶囊 + 22sp 大标题 + 一行副标题，左右 16dp。
-     * 和旧的 {@link #page} 并存；往返回的容器里 addView 即可。
-     */
     public static LinearLayout scaffold(android.app.Activity a, String title, String subtitle,
                                         View.OnClickListener back) {
+        LinearLayout frame = fixedPage(a,title,subtitle,back);
         ScrollView scroll = new ScrollView(a);
-        scroll.setBackgroundColor(BG);
         scroll.setFillViewport(true);
+        frame.addView(scroll,new LinearLayout.LayoutParams(MATCH,0,1f));
         LinearLayout root = new LinearLayout(a);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(a, 16), dp(a, 12), dp(a, 16), dp(a, 28));
+        root.setPadding(0,0,0,dp(a,18));
         scroll.addView(root);
-        if (back != null) root.addView(backChip(a, back));
-        if (title != null) root.addView(pageHeader(a, title, subtitle));
-        a.setContentView(scroll);
-        applyEdgeToEdgePage(a, scroll, 0, 0, 0, 0);
         return root;
     }
 
-    /**
-     * 不滚动的页面骨架（内部有 ListView / GridView 自己吃剩余空间的页用）：
-     * 顶部是返回胶囊 + 大标题 + 副标题，其余由调用方 addView。
-     */
     public static LinearLayout fixedPage(android.app.Activity a, String title, String subtitle,
                                          View.OnClickListener back) {
         LinearLayout root = new LinearLayout(a);
         root.setBackgroundColor(BG);
         root.setOrientation(LinearLayout.VERTICAL);
-        int h = dp(a, 16), v = dp(a, 12);
-        root.setPadding(h, v, h, v);
-        if (back != null) root.addView(backChip(a, back));
-        if (title != null) root.addView(pageHeader(a, title, subtitle));
+        if (title != null || back != null) {
+            LinearLayout nav = navigation(a,title,subtitle,back);
+            root.addView(nav);
+            if (nav.getChildCount() > 1) {
+                View description = nav.getChildAt(1);
+                root.addOnLayoutChangeListener((view,l,t,r,b,ol,ot,or,ob) -> {
+                    int h = b-t-view.getPaddingTop()-view.getPaddingBottom();
+                    description.setVisibility(h < dp(a,420) ? View.GONE : View.VISIBLE);
+                });
+            }
+        }
+        int h = dp(a,16);
         a.setContentView(root);
-        applyEdgeToEdgePage(a, root, h, v, h, v);
+        applyEdgeToEdgePage(a,root,h,dp(a,4),h,dp(a,8));
         return root;
+    }
+
+    /** In landscape or with the keyboard open, keep filters scrollable above a usable list. */
+    static LinearLayout listControls(LinearLayout root) {
+        Context c = root.getContext();
+        ScrollView viewport = new ScrollView(c) {
+            @Override protected void onMeasure(int width,int height) {
+                int available = root.getMeasuredHeight();
+                if (MeasureSpec.getMode(height) != MeasureSpec.UNSPECIFIED)
+                    available = MeasureSpec.getSize(height);
+                int limit = Math.max(dp(c,52),available/2);
+                super.onMeasure(width,MeasureSpec.makeMeasureSpec(limit,MeasureSpec.AT_MOST));
+            }
+        };
+        LinearLayout controls = new LinearLayout(c);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        viewport.addView(controls);
+        root.addView(viewport,new LinearLayout.LayoutParams(MATCH,WRAP));
+        return controls;
     }
 
     public static int dp(Context c, float v) {
@@ -640,7 +632,7 @@ public final class Ui {
      * <p>为什么不写死一个灰：深底色上的灰根本看不见，而白底上的白也看不见。
      */
     private static int pressColor() {
-        return light ? 0x1F2F6FEB : 0x26FFFFFF;
+        return light ? 0x1f596572 : 0x25a6bcde;
     }
 
     /**
@@ -659,7 +651,7 @@ public final class Ui {
      * @param radiusDp 圆角半径，**必须和背景的圆角一致**，否则波纹会溢出到方块四角
      */
     public static void press(View v, float radiusDp) {
-        if (v == null) return;
+        if (v == null || v.getBackground() instanceof android.graphics.drawable.RippleDrawable) return;
         try {
             android.graphics.drawable.Drawable bg = v.getBackground();
             if (bg == null) bg = new android.graphics.drawable.ColorDrawable(0x00000000);
@@ -673,60 +665,16 @@ public final class Ui {
         }
     }
 
-    /** 页面骨架：深色底 + 可滚动 + 左右留白。往返回的容器里 addView 就行。 */
     public static LinearLayout page(android.app.Activity a, String title, View.OnClickListener back) {
-        ScrollView scroll = new ScrollView(a);
-        scroll.setBackgroundColor(BG);
-        scroll.setFillViewport(true);
-
-        LinearLayout root = new LinearLayout(a);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int p = dp(a, 16);
-        root.setPadding(p, p, p, dp(a, 28));
-        scroll.addView(root);
-
-        if (title != null) {
-            LinearLayout head = new LinearLayout(a);
-            head.setOrientation(LinearLayout.HORIZONTAL);
-            head.setGravity(Gravity.CENTER_VERTICAL);
-            head.setPadding(0, dp(a, 4), 0, dp(a, 16));
-
-            if (back != null) {
-                TextView b = new TextView(a);
-                b.setText("‹ 返回");
-                b.setTextSize(14f);
-                b.setTextColor(TEXT);
-                b.setPadding(dp(a, 12), dp(a, 7), dp(a, 12), dp(a, 7));
-                b.setBackground(round(0x00000000, STROKE, 10, a));
-                b.setOnClickListener(back);
-                press(b, 10);
-                head.addView(b);
-                TextView spacer = new TextView(a);
-                spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
-                head.addView(spacer);
-            }
-
-            TextView t = new TextView(a);
-            t.setText(title);
-            t.setTextSize(22f);
-            t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
-            t.setTextColor(TEXT);
-            if (back == null) head.addView(t);
-            else head.addView(t);   // 标题靠右也能看；保持简单
-            root.addView(head);
-        }
-
-        a.setContentView(scroll);
-        applyEdgeToEdgePage(a, scroll, 0, 0, 0, 0);
-        return root;
+        return scaffold(a,title,null,back);
     }
 
     /** 一张卡片：可选标题 + 可选一行说明，返回卡片容器（line=vertical）。 */
     public static LinearLayout card(Context c, String title, String desc) {
         LinearLayout box = new LinearLayout(c);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(round(CARD, STROKE, 18, c));
-        int p = dp(c, 16);
+        box.setBackground(round(CARD, 0, RADIUS, c));
+        int p = dp(c, 19);
         box.setPadding(p, dp(c, 14), p, dp(c, 14));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -736,7 +684,7 @@ public final class Ui {
         if (title != null) {
             TextView t = new TextView(c);
             t.setText(title);
-            t.setTextSize(15f);
+            t.setTextSize(BODY);
             t.setTextColor(TEXT);
             t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
             box.addView(t);
@@ -744,7 +692,7 @@ public final class Ui {
         if (desc != null) {
             TextView d = new TextView(c);
             d.setText(desc);
-            d.setTextSize(12.5f);
+            d.setTextSize(CAPTION);
             d.setTextColor(SUB);
             d.setPadding(0, dp(c, 6), 0, 0);
             d.setLineSpacing(dp(c, 3), 1f);
@@ -774,25 +722,21 @@ public final class Ui {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView t = new TextView(c);
         t.setText(title);
-        t.setTextSize(15f);
-        t.setTextColor(TEXT);
+        t.setTextSize(BODY);
+        t.setTextColor(title != null && title.startsWith("删除") ? WARN : TEXT);
         col.addView(t);
         if (desc != null) {
             TextView d = new TextView(c);
             d.setText(desc);
-            d.setTextSize(12.5f);
+            d.setTextSize(CAPTION);
             d.setTextColor(SUB);
             d.setPadding(0, dp(c, 3), 0, 0);
             col.addView(d);
         }
         r.addView(col);
 
-        TextView arrow = new TextView(c);
-        arrow.setText("›");
-        arrow.setTextSize(18f);
-        arrow.setTextColor(SUB);
-        arrow.setPadding(dp(c, 10), 0, dp(c, 2), 0);
-        r.addView(arrow);
+        r.addView(chevron(c));
+        r.setMinimumHeight(dp(c,52));
 
         if (click != null) {
             r.setOnClickListener(click);
@@ -803,7 +747,7 @@ public final class Ui {
         return r;
     }
 
-    /** 主按钮（强调色描边，不填充，跟 DSH 的次级按钮一致）。 */
+    /** Full-width primary or secondary action. */
     public static TextView button(Context c, String text, boolean primary, View.OnClickListener click) {
         return primary ? primaryButton(c, text, click) : secondaryButton(c, text, click);
     }
@@ -833,7 +777,7 @@ public final class Ui {
      * <p>已经建好的输入框用 {@link #styleInput}，新写的可以直接拿它当 background。
      */
     public static android.graphics.drawable.GradientDrawable inputBg(Context c) {
-        return round(FIELD, STROKE, 8, c);
+        return round(FIELD, 0, 17, c);
     }
 
     /**
@@ -843,14 +787,42 @@ public final class Ui {
      * 来自系统主题（深色），只改底不改字就会变成"浅底白字"，同样看不见。
      * 用户在「中转站」页截图报的"黑底看不见字"就是漏了这一组。
      */
+    static ScrollView logViewport(Context c) {
+        return new ScrollView(c) {
+            @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+                if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN
+                        && (canScrollVertically(1) || canScrollVertically(-1)))
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                return super.dispatchTouchEvent(event);
+            }
+        };
+    }
+
+    static void codeBlock(TextView t) {
+        Context c = t.getContext();
+        t.setBackground(inputBg(c));
+        int p = dp(c,14);
+        t.setPadding(p,p,p,p);
+        t.setTextColor(TEXT);
+    }
+
     public static void styleInput(android.widget.EditText et) {
         if (et == null) return;
         Context c = et.getContext();
-        et.setBackground(inputBg(c));
+        android.graphics.drawable.StateListDrawable field = new android.graphics.drawable.StateListDrawable();
+        field.addState(new int[]{android.R.attr.state_focused},round(FIELD,ACCENT,17,c));
+        field.addState(new int[]{},inputBg(c));
+        et.setBackground(field);
+        et.setMinHeight(dp(c,48));
+        et.setPadding(dp(c,14),dp(c,10),dp(c,14),dp(c,10));
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            android.graphics.drawable.Drawable cursor = et.getTextCursorDrawable();
+            if (cursor != null) { cursor.mutate().setTint(ACCENT); et.setTextCursorDrawable(cursor); }
+        }
         et.setTextColor(TEXT);
         et.setHintTextColor(SUB);
         try {
-            et.setHighlightColor(0x552F6FEB);
+            et.setHighlightColor(tint(ACCENT,78));
         } catch (Throwable ignore) { }
     }
 

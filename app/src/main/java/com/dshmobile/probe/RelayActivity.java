@@ -102,7 +102,7 @@ public class RelayActivity extends Activity {
             t.setTextSize(16);
             col.addView(t);
             TextView d = new TextView(this);
-            d.setText(r.apiLabel() + " · " + r.models.size() + " 个模型");
+            d.setText(r.apiLabel());
             d.setTextColor(Ui.SUB);
             d.setTextSize(12);
             d.setPadding(0, Ui.dp(this, 3), 0, 0);
@@ -114,22 +114,17 @@ public class RelayActivity extends Activity {
             addr.setPadding(0, Ui.dp(this, 2), 0, 0);
             col.addView(addr);
             head.addView(col);
+            head.addView(Ui.pill(this,r.models.isEmpty() ? "待配置" : r.models.size()+" 个模型",Ui.ACCENT));
             card.addView(head);
 
-            LinearLayout btns = new LinearLayout(this);
-            btns.setOrientation(LinearLayout.HORIZONTAL);
             TextView edit = Ui.button(this, "编辑", false, v -> {
                 draft = r;
                 creating = false;
                 editing = true;
                 render();
             });
-            edit.setLayoutParams(btnLp());
-            btns.addView(edit);
             TextView del = Ui.button(this, "删除", false, v -> confirmDelete(r));
-            del.setLayoutParams(btnLp());
-            btns.addView(del);
-            card.addView(btns);
+            card.addView(Ui.pair(this,edit,del));
             root.addView(card);
         }
 
@@ -146,7 +141,7 @@ public class RelayActivity extends Activity {
             editing = true;
             render();
         });
-        root.addView(add);
+        
 
         root.addView(Ui.card(this, "协议说明",
                 "OpenAI Chat Completions：适用于绝大多数中转站。\n"
@@ -160,7 +155,7 @@ public class RelayActivity extends Activity {
          * 生效方式：DSH 是在启动时读设置的，改完必须重启它。
          * 这里给一个一键按钮 —— 否则用户会以为"保存了但没用"。
          */
-        TextView restart = Ui.button(this, "重启 DSH 让它生效", false, v -> {
+        TextView restart = Ui.operation(this,"🔌","重启 DSH 让它生效", v -> {
             DshService.requestRestart();
             Toast.makeText(this, "正在重启 DSH，界面会自己回来", Toast.LENGTH_LONG).show();
             appendReport("  [中转站] 用户手动重启 DSH 以加载新的提供方\n");
@@ -171,20 +166,16 @@ public class RelayActivity extends Activity {
         root.addView(statusLine);
 
         // 用户要求的署名
-        TextView credit = Ui.status(this, "界面灵感来自「小眼睛」", 0xFF6B7076);
+        TextView credit = Ui.status(this, "界面灵感来自「小眼睛」", Ui.SUB);
         credit.setGravity(Gravity.END);
         root.addView(credit);
+        root.addView(add);
     }
 
-    private LinearLayout.LayoutParams btnLp() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp.rightMargin = Ui.dp(this, 8);
-        return lp;
-    }
+
 
     private void confirmDelete(final Relay.Route r) {
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("删除这个提供方？")
                 .setMessage((r.name == null || r.name.isEmpty() ? r.id : r.name)
                         + "\n\n会从 DSH 的设置里移除它（模型选择器里不再出现），"
@@ -286,9 +277,9 @@ public class RelayActivity extends Activity {
         manual.setTextColor(Ui.TEXT);
         manual.setHintTextColor(Ui.SUB);
         manual.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        manual.setBackground(Ui.inputBg(this));
+        Ui.styleInput(manual);
         models.addView(manual);
-        models.addView(Ui.button(this, "+ 添加", false, v -> {
+        models.addView(Ui.operation(this,"🔌","+ 添加", v -> {
             String id = manual.getText().toString().trim();
             if (id.isEmpty()) return;
             for (Relay.Model m : r.models) if (m.id.equals(id)) return;
@@ -297,7 +288,7 @@ public class RelayActivity extends Activity {
         }));
 
         final TextView discoverState = Ui.status(this, "", Ui.SUB);
-        models.addView(Ui.button(this, "↻ 获取可用模型", false, v -> {
+        models.addView(Ui.operation(this,"🔌","↻ 获取可用模型", v -> {
             if (r.baseUrl == null || r.baseUrl.trim().isEmpty()) {
                 discoverState.setText("先填 API 地址");
                 return;
@@ -383,7 +374,7 @@ public class RelayActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         int p = Ui.dp(this, 16);
         box.setPadding(p, Ui.dp(this, 12), p, Ui.dp(this, 12));
-        box.setBackground(Ui.round(Ui.CARD, Ui.STROKE, 16, this));
+        box.setBackground(Ui.round(Ui.CARD, 0, Ui.RADIUS, this));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = Ui.dp(this, 12);
@@ -400,7 +391,7 @@ public class RelayActivity extends Activity {
         et.setInputType(secret
                 ? InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
                 : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        et.setBackground(Ui.inputBg(this));
+        Ui.styleInput(et);
         box.addView(et);
         et.setOnFocusChangeListener((v, has) -> { if (!has) cb.on(et.getText().toString()); });
         // 编辑态里也可能直接点"保存"而输入框还没失焦，所以再兜一层
@@ -467,7 +458,7 @@ public class RelayActivity extends Activity {
                     }
                 }));
 
-        card.addView(Ui.button(this, "测试官方 API 能不能连上", true, v -> {
+        card.addView(Ui.operation(this,"🔌","测试官方 API 能不能连上", v -> {
             final String k = DshService.getApiKey(this);
             if (k == null || k.trim().isEmpty()) {
                 state.setText("先在上面填一个 Key 再测。");
@@ -492,7 +483,7 @@ public class RelayActivity extends Activity {
         }));
         card.addView(state);
 
-        card.addView(Ui.button(this, "保存并重启 DSH 让它生效", false, v -> {
+        card.addView(Ui.operation(this,"🔌","保存并重启 DSH 让它生效", v -> {
             DshService.requestRestart();
             toast("正在重启 DSH，界面会自己回来");
         }));
@@ -561,13 +552,12 @@ public class RelayActivity extends Activity {
             lab.setTextSize(14);
             lab.setLayoutParams(new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            row.addView(lab);
+            card.addView(lab,new LinearLayout.LayoutParams(-1,-2));
             for (final int n : new int[]{0, 3, 5, 10}) {
-                TextView b = Ui.button(this, String.valueOf(n), r.retryMax == n, v -> {
+                TextView b = Ui.chip(this, String.valueOf(n), r.retryMax == n, v -> {
                     r.retryMax = n;
                     render();
                 });
-                b.setLayoutParams(wrapLp());
                 row.addView(b);
             }
             card.addView(row);
@@ -584,19 +574,18 @@ public class RelayActivity extends Activity {
         lab2.setTextSize(14);
         lab2.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row2.addView(lab2);
+        card.addView(lab2,new LinearLayout.LayoutParams(-1,-2));
         int[] delays = {500, 1000, 2000, 5000};
         String[] delayNames = {"0.5s", "1s", "2s", "5s"};
         for (int i = 0; i < delays.length; i++) {
             final int d = delays[i];
-            TextView b = Ui.button(this, delayNames[i], r.retryDelayMs == d, v -> {
+            TextView b = Ui.chip(this, delayNames[i], r.retryDelayMs == d, v -> {
                 // 选默认（-1）之后的第一次点击才算"我改过"
                 r.retryDelayMs = d;
                 if (r.retryMaxDelayMs < 0) r.retryMaxDelayMs = Math.max(d * 10, 10000);
                 if ((r.retryMode == null || r.retryMode.isEmpty())) r.retryMode = "normal";
                 render();
             });
-            b.setLayoutParams(wrapLp());
             row2.addView(b);
         }
         card.addView(row2);
@@ -618,8 +607,8 @@ public class RelayActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         int p = Ui.dp(this, 12);
         box.setPadding(p, Ui.dp(this, 10), p, Ui.dp(this, 10));
-        box.setBackground(Ui.round(selected ? Ui.CARD : 0x00000000,
-                selected ? Ui.ACCENT : Ui.STROKE, 12, this));
+        box.setBackground(Ui.round(selected ? Ui.selectedFill() : Ui.FIELD,
+                selected ? Ui.ACCENT : 0, 18, this));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
@@ -637,6 +626,8 @@ public class RelayActivity extends Activity {
             d.setPadding(0, Ui.dp(this, 4), 0, 0);
             box.addView(d);
         }
+        Ui.press(box,18);
+        box.setSelected(selected);
         box.setOnClickListener(v -> pick.run());
         return box;
     }

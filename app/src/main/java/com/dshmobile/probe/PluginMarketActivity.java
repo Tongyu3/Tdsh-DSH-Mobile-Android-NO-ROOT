@@ -33,19 +33,7 @@ import java.util.List;
  * 直接问 npm registry 的 {@code keywords:dsh-plugin} —— 这正是 DSH 官方的
  * 插件发现机制（发布时给仓库/包打这个标签）。自己维护一份清单会很快过期。
  *
- * <h3>这一版改了什么（用户反馈"过于杂乱"）</h3>
- * <ul>
- *   <li><b>一行两个卡片</b>：原来是 ListView 一行一个"文字 + 按钮"，
- *       屏幕利用率很低，一屏看不到几个；换成 2 列 GridView。</li>
- *   <li><b>分类抽屉</b>：可以按「记忆 / 主题皮肤 / 预设 / 界面 / 工具 / 其它」筛。
- *       npm **没有** category 字段，分类是从包的 {@code keywords} 里推出来的
- *       （创作者都会给 dsh 插件打能力词），推不出来就归「其它」——不猜。</li>
- *   <li><b>分页</b>：原来是 {@code size=25} 写死、没有 {@code from}，
- *       界面永远只有 25 条，而 npm 上带这个标签的包实测有 8000+ 条。
- *       现在 40 条一页 + 「加载更多」。</li>
- *   <li><b>配色</b>：行文字原来是 {@code Color.DKGRAY} 配深底，
- *       对比度极差；统一改用 {@link Ui} 的卡片与文字色。</li>
- * </ul>
+ * 单列卡片，每页 40 条。横向分类只筛选已载入的包。
  *
  * <h3>⚠️ 安全上必须说清楚的事</h3>
  * 装一个第三方插件 = **让它的代码在用户手机上跑**，而且是在容器里、
@@ -85,14 +73,13 @@ public class PluginMarketActivity extends Activity {
 
     private EditText search;
     private TextView status;
-    private LinearLayout drawer;          // 分类按钮区（可收起）
-    private View drawerToggle;            // Ui.row 返回的是 View，不是 TextView
     private TextView moreBtn;             // Ui.button 返回的是 TextView，不是 Button
 
     private final List<PhoneBridge.PluginHit> loaded = new ArrayList<>();   // 已加载的原始结果
     private final List<PhoneBridge.PluginHit> shown = new ArrayList<>();    // 当前分类筛出来的
     private int total = 0;
     private int category = CAT_ALL;
+    private int requestId;
     private String lastQuery = "";
 
     private List<String> installed = new ArrayList<>();
@@ -108,8 +95,9 @@ public class PluginMarketActivity extends Activity {
         Ui.applySystemBars(this);
         LinearLayout root = Ui.fixedPage(this, "插件市场", "从 npm 搜索并安装 DSH 插件", v -> finish());
 
+        LinearLayout controls = Ui.listControls(root);
         status = Ui.status(this, "正在读取已安装列表…", Ui.SUB);
-        root.addView(status);
+        controls.addView(status);
 
         // ── 搜索行 ──
         LinearLayout srow = new LinearLayout(this);
@@ -119,38 +107,60 @@ public class PluginMarketActivity extends Activity {
         search.setHint("搜索插件（留空 = 全部）");
         Ui.styleInput(search);
         search.setTextSize(14f);
-        search.setMinHeight(Ui.dp(this, 46));
+        srow.setBackground(Ui.round(Ui.CARD,Ui.STROKE,24,this));
+        srow.setBaselineAligned(false);
+        search.setBackground(null);
+        search.setMinHeight(0);
+        search.setGravity(Gravity.CENTER_VERTICAL);
         search.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
         search.setTextColor(Ui.TEXT);
         search.setHintTextColor(Ui.SUB);
         search.setSingleLine(true);
         srow.addView(search, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                0, Ui.dp(this,48), 1f));
         TextView go = Ui.button(this, "搜索", true, v -> {
             loaded.clear();
+            total = 0;
+            applyCategory();
             doSearch(0);
         });
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        glp.leftMargin = Ui.dp(this, 8);
+        glp.height = Ui.dp(this,48);
+        go.setPadding(Ui.dp(this,18),0,Ui.dp(this,18),0);
+        go.setBackground(null);
+        Ui.press(go,24);
+        go.setTextColor(Ui.ACCENT);
+        search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        search.setOnEditorActionListener((v,id,event) -> id == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH && go.performClick());
         go.setLayoutParams(glp);
         srow.addView(go);
-        root.addView(srow);
+        controls.addView(srow);
 
         // ── 分类抽屉 ──
-        LinearLayout drawerHead = Ui.card(this, null, null);
-        drawerToggle = Ui.row(this, "分类：全部", "点一下展开 / 收起筛选", v -> toggleDrawer());
-        drawerHead.addView(drawerToggle);
-        drawer = new LinearLayout(this);
-        drawer.setOrientation(LinearLayout.VERTICAL);
-        drawer.setVisibility(View.GONE);
-        buildCategoryChips(drawer);
-        drawerHead.addView(drawer);
-        root.addView(drawerHead);
+        android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(this);
+        strip.setHorizontalScrollBarEnabled(false);
+        LinearLayout chips = new LinearLayout(this);
+        chips.setPadding(0,Ui.dp(this,10),0,Ui.dp(this,12));
+        strip.addView(chips);
+        controls.addView(strip);
+        for (int i=0;i<CAT_NAMES.length;i++) {
+            final int index = i;
+            TextView chip = Ui.inlineButton(this,CAT_NAMES[i],false,v -> {
+                category = index;
+                selectCategory(chips);
+                applyCategory();
+            });
+            chip.setPadding(Ui.dp(this,16),0,Ui.dp(this,16),0);
+            chip.setMinHeight(Ui.dp(this,38));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2,-2);
+            lp.rightMargin = Ui.dp(this,7);
+            chips.addView(chip,lp);
+        }
+        selectCategory(chips);
 
-        // ── 结果网格（一行两个）──
         GridView grid = new GridView(this);
-        grid.setNumColumns(2);
+        grid.setNumColumns(1);
         grid.setHorizontalSpacing(Ui.dp(this, 10));
         grid.setVerticalSpacing(Ui.dp(this, 10));
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
@@ -161,11 +171,14 @@ public class PluginMarketActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // ── 底部：加载更多 + 刷新已装 ──
-        moreBtn = Ui.button(this, "加载更多", false, v -> doSearch(loaded.size()));
+        LinearLayout footer = Ui.buttonRow(this);
+        moreBtn = Ui.inlineButton(this, "加载更多", false, v -> doSearch(loaded.size()));
         moreBtn.setVisibility(View.GONE);
-        root.addView(moreBtn);
+        footer.addView(moreBtn);
 
-        root.addView(Ui.button(this, "刷新已安装列表", false, v -> refreshInstalled()));
+        footer.addView(Ui.inlineButton(this, "刷新已安装", false, v -> refreshInstalled()));
+        ((LinearLayout.LayoutParams)footer.getChildAt(1).getLayoutParams()).rightMargin = 0;
+        root.addView(footer);
 
         refreshInstalled();
         doSearch(0);
@@ -173,59 +186,17 @@ public class PluginMarketActivity extends Activity {
 
     /* ─────────────── 分类 ─────────────── */
 
-    private void buildCategoryChips(LinearLayout box) {
-        // 每行 3 个，避免一列拉太长；用 chip 而不是下拉菜单，点起来更快
-        LinearLayout row = null;
-        for (int i = 0; i < CAT_NAMES.length; i++) {
-            if (i % 3 == 0) {
-                row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setPadding(0, Ui.dp(this, 6), 0, 0);
-                box.addView(row);
-            }
-            final int cat = i;
-            boolean on = cat == category;
-            TextView t = new TextView(this);
-            t.setText(CAT_NAMES[i]);
-            t.setTextSize(13f);
-            t.setGravity(Gravity.CENTER);
-            t.setTextColor(on ? Color.WHITE : Ui.TEXT);
-            t.setBackground(Ui.round(on ? Ui.ACCENT : 0x00000000,
-                    on ? 0 : Ui.STROKE, 20, this));
-            t.setPadding(0, Ui.dp(this, 9), 0, Ui.dp(this, 9));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            lp.rightMargin = Ui.dp(this, 6);
-            t.setLayoutParams(lp);
-            t.setOnClickListener(v -> {
-                category = cat;
-                rebuildDrawer();
-                applyCategory();
-            });
-            row.addView(t);
+    private void selectCategory(LinearLayout chips) {
+        for (int i=0;i<chips.getChildCount();i++) {
+            TextView chip = (TextView)chips.getChildAt(i);
+            boolean selected = i == category;
+            chip.setSelected(selected);
+            chip.setTextColor(selected ? Ui.BG : Ui.TEXT);
+            chip.setBackground(Ui.round(selected ? Ui.ACCENT : Ui.CARD,0,20,this));
+            Ui.press(chip,20);
         }
     }
 
-    /** 重建分类按钮区（选中态变了就重画）。 */
-    private void rebuildDrawer() {
-        boolean open = drawer.getVisibility() == View.VISIBLE;
-        drawer.removeAllViews();
-        buildCategoryChips(drawer);
-        drawer.setVisibility(open ? View.VISIBLE : View.GONE);
-        drawerToggle = null;   // 标题行不用变（下面 applyCategory 会更新 status）
-    }
-
-    private void toggleDrawer() {
-        boolean open = drawer.getVisibility() == View.VISIBLE;
-        drawer.setVisibility(open ? View.GONE : View.VISIBLE);
-    }
-
-    /**
-     * 从 keywords / 名字 / 描述里推分类。
-     *
-     * <p>顺序敏感：先命中先赢。所以"记忆"这类辨识度高的词排在 "ui"、"file"
-     * 这些很泛的词前面 —— 否则一个叫 "xxx-ui-memory" 的插件会被泛词抢走。
-     */
     private int categoryOf(PhoneBridge.PluginHit h) {
         StringBuilder sb = new StringBuilder();
         for (String k : h.keywords) sb.append(k).append(' ');
@@ -261,7 +232,9 @@ public class PluginMarketActivity extends Activity {
     }
 
     private void doSearch(final int from) {
-        final String q = search.getText().toString();
+        final String q = from == 0 ? search.getText().toString() : lastQuery;
+        final int request = ++requestId;
+        moreBtn.setEnabled(false);
         if (from == 0) {
             lastQuery = q;
             status.setText("正在搜索 npm…");
@@ -273,13 +246,19 @@ public class PluginMarketActivity extends Activity {
                 final PhoneBridge.MarketPage page =
                         PhoneBridge.marketSearch(this, q, from, PAGE_SIZE);
                 ui.post(() -> {
+                    if (request != requestId) return;
+                    moreBtn.setEnabled(true);
                     total = page.total;
                     loaded.addAll(page.hits);
                     applyCategory();
                 });
             } catch (Throwable t) {
-                ui.post(() -> status.setText("搜索失败：" + t.getMessage()
-                        + "\n（需要联网；容器里装插件同样需要联网）"));
+                ui.post(() -> {
+                    if (request != requestId) return;
+                    moreBtn.setEnabled(true);
+                    status.setText("搜索失败：" + t.getMessage()
+                        + "\n（需要联网；容器里装插件同样需要联网）");
+                });
             }
         }, "market-search").start();
     }
@@ -293,7 +272,7 @@ public class PluginMarketActivity extends Activity {
                 + "（跑在 App 的 Linux 容器内）。\n\n"
                 + "请只安装你信任的来源。装完需要重启 DSH 才会生效。\n\n"
                 + "确定安装吗？";
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("确认安装插件")
                 .setMessage(warn)
                 .setPositiveButton("安装", (d, w) -> doInstall(pkg))
@@ -302,14 +281,14 @@ public class PluginMarketActivity extends Activity {
     }
 
     private void doInstall(final String pkg) {
-        final ProgressDialog pd = ProgressDialog.show(this, "正在安装",
+        final ProgressDialog pd = Panels.progress(this, "正在安装",
                 pkg + "\n\n第一次装可能会慢一些（要下依赖）", true, false);
         new Thread(() -> {
             final String r = PhoneBridge.marketAdd(this, pkg);
             ui.post(() -> {
                 try { pd.dismiss(); } catch (Throwable ignore) { }
                 boolean ok = r.startsWith("OK");
-                new AlertDialog.Builder(this)
+                Panels.alert(this)
                         .setTitle(ok ? "安装完成" : "安装失败")
                         .setMessage(r + (ok ? "\n\n要现在重启 DSH 吗？" : ""))
                         .setPositiveButton(ok ? "重启 DSH" : "好", (d, w) -> {
@@ -327,11 +306,11 @@ public class PluginMarketActivity extends Activity {
     }
 
     private void confirmRemove(final String pkg) {
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("卸载插件")
                 .setMessage("确定卸载 " + pkg + " 吗？\n\n重启 DSH 后生效。")
                 .setPositiveButton("卸载", (d, w) -> {
-                    final ProgressDialog pd = ProgressDialog.show(this, "正在卸载", pkg, true, false);
+                    final ProgressDialog pd = Panels.progress(this, "正在卸载", pkg, true, false);
                     new Thread(() -> {
                         final String r = PhoneBridge.marketRemove(this, pkg);
                         ui.post(() -> {
@@ -355,17 +334,19 @@ public class PluginMarketActivity extends Activity {
 
         public View getView(int position, View convertView, ViewGroup parent) {
             LinearLayout card;
-            TextView name, desc, btn;
+            TextView name, desc, btn, version;
             if (convertView instanceof LinearLayout
                     && ((LinearLayout) convertView).getChildCount() == 3) {
                 card = (LinearLayout) convertView;
-                name = (TextView) card.getChildAt(0);
+                LinearLayout heading = (LinearLayout)card.getChildAt(0);
+                name = (TextView)heading.getChildAt(0);
+                version = (TextView)heading.getChildAt(1);
                 desc = (TextView) card.getChildAt(1);
                 btn = (TextView) card.getChildAt(2);
             } else {
                 card = new LinearLayout(PluginMarketActivity.this);
                 card.setOrientation(LinearLayout.VERTICAL);
-                card.setBackground(Ui.round(Ui.CARD, Ui.STROKE, 18, PluginMarketActivity.this));
+                card.setBackground(Ui.round(Ui.CARD, 0, 26, PluginMarketActivity.this));
                 int p = Ui.dp(PluginMarketActivity.this, 12);
                 card.setPadding(p, p, p, p);
                 card.setLayoutParams(new android.widget.AbsListView.LayoutParams(
@@ -375,24 +356,36 @@ public class PluginMarketActivity extends Activity {
                 name.setTextSize(14.5f);
                 name.setTypeface(name.getTypeface(), android.graphics.Typeface.BOLD);
                 name.setMaxLines(2);
-                card.addView(name);
+                LinearLayout heading = new LinearLayout(PluginMarketActivity.this);
+                heading.setGravity(Gravity.CENTER_VERTICAL);
+                name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                heading.addView(name,new LinearLayout.LayoutParams(0,-2,1));
+                version = Ui.pill(PluginMarketActivity.this,"",Ui.ACCENT);
+                version.setMaxWidth(Ui.dp(PluginMarketActivity.this,104));
+                version.setSingleLine();
+                version.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                heading.addView(version);
+                card.addView(heading);
 
                 desc = new TextView(PluginMarketActivity.this);
                 desc.setTextSize(12f);
                 desc.setTextColor(Ui.SUB);
                 desc.setPadding(0, Ui.dp(PluginMarketActivity.this, 6), 0, 0);
-                desc.setMaxLines(3);
+                desc.setMaxLines(2);
+                desc.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 desc.setLineSpacing(Ui.dp(PluginMarketActivity.this, 2), 1f);
                 card.addView(desc);
 
                 btn = new TextView(PluginMarketActivity.this);
                 btn.setTextSize(12f);
                 btn.setGravity(Gravity.CENTER);
-                btn.setMinHeight(Ui.dp(PluginMarketActivity.this, 40));
+                btn.setMinHeight(Ui.dp(PluginMarketActivity.this, 36));
                 btn.setPadding(0, Ui.dp(PluginMarketActivity.this, 8),
                         0, Ui.dp(PluginMarketActivity.this, 8));
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                blp.width = Ui.dp(PluginMarketActivity.this,96);
+                blp.gravity = Gravity.END;
                 blp.topMargin = Ui.dp(PluginMarketActivity.this, 10);
                 btn.setLayoutParams(blp);
                 card.addView(btn);
@@ -407,19 +400,21 @@ public class PluginMarketActivity extends Activity {
             String d = h.description == null || h.description.isEmpty()
                     ? "（作者没写描述）" : h.description;
             if (d.length() > 80) d = d.substring(0, 80) + "…";
-            desc.setText(h.version + " · " + d);
+            version.setText(h.version);
+            desc.setText(d);
 
             if (isInstalled) {
-                btn.setText("已装 · 卸载");
+                btn.setText("已安装 · 卸载");
                 btn.setTextColor(Ui.WARN);
-                btn.setBackground(Ui.round(0x00000000, Ui.STROKE, 12, PluginMarketActivity.this));
+                btn.setBackground(Ui.round(Ui.tint(Ui.WARN,22), 0, 24, PluginMarketActivity.this));
                 btn.setOnClickListener(v -> confirmRemove(h.name));
             } else {
                 btn.setText("安装");
-                btn.setTextColor(Color.WHITE);
-                btn.setBackground(Ui.round(Ui.ACCENT, 0, 12, PluginMarketActivity.this));
+                btn.setTextColor(Ui.ACCENT);
+                btn.setBackground(Ui.round(Ui.tint(Ui.ACCENT,24), Ui.tint(Ui.ACCENT,70), 24, PluginMarketActivity.this));
                 btn.setOnClickListener(v -> confirmInstall(h.name));
             }
+            Ui.press(btn,24);
             return card;
         }
     }

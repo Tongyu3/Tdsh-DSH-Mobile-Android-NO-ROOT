@@ -49,13 +49,14 @@ public class BallSettingsActivity extends Activity {
         }
 
         // ── 顶部：三选一互斥模式切换 ──
-        LinearLayout cMode = Ui.card(this, "当前浮窗模式",
-                ballOn ? "已开启悬浮球（原子岛已自动关闭）"
-                       : hudOn ? "已开启原子岛（悬浮球已自动关闭）"
-                               : "当前已关闭悬浮球与原子岛");
+        LinearLayout cMode = Ui.card(this, "浮窗模式", null);
         LinearLayout modeBar = new LinearLayout(this);
         modeBar.setOrientation(LinearLayout.HORIZONTAL);
-        modeBar.setPadding(0, Ui.dp(this, 10), 0, 0);
+        Ui.badge(cMode,hudOn ? "原子岛" : ballOn ? "悬浮球" : "已关闭");
+        modeBar.setBackground(Ui.round(Ui.FIELD,0,24,this));
+        int inset = Ui.dp(this,4);
+        modeBar.setPadding(inset,inset,inset,inset);
+        cMode.addView(Ui.gap(this,10));
 
         addModeChip(modeBar, "关闭", !ballOn && !hudOn, false, v -> {
             BallWindow.hide(this);
@@ -63,7 +64,7 @@ public class BallSettingsActivity extends Activity {
             Toast.makeText(this, "已关闭悬浮球与原子岛", Toast.LENGTH_SHORT).show();
             recreate();
         });
-        addModeChip(modeBar, "🔵 悬浮球", ballOn, false, v -> {
+        addModeChip(modeBar, "悬浮球", ballOn, false, v -> {
             if (!BallWindow.canDraw(this)) {
                 BallWindow.requestPermission(this);
                 Toast.makeText(this, "请先授予「显示在其他应用上层」权限", Toast.LENGTH_LONG).show();
@@ -75,7 +76,7 @@ public class BallSettingsActivity extends Activity {
             Toast.makeText(this, "已切换为悬浮球（原子岛已关闭）", Toast.LENGTH_SHORT).show();
             recreate();
         });
-        addModeChip(modeBar, "🏝 原子岛", hudOn, true, v -> {
+        addModeChip(modeBar, "原子岛", hudOn, true, v -> {
             if (!BallWindow.canDraw(this)) {
                 BallWindow.requestPermission(this);
                 Toast.makeText(this, "请先授予「显示在其他应用上层」权限", Toast.LENGTH_LONG).show();
@@ -94,7 +95,7 @@ public class BallSettingsActivity extends Activity {
         root.addView(cMode);
 
         // ── 长按语音指令卡片（悬浮球 & 原子岛通用）──
-        LinearLayout cVoice = Ui.card(this, "🎙 长按语音指令",
+        LinearLayout cVoice = Ui.card(this, "长按语音指令",
                 Env.IS_SU
                         ? "任意界面长按悬浮球或原子岛，在屏幕下方浮出极简语音/文字气泡：支持硬件真麦收音、离线转写或直接打字，后台静默发给 DSH 不跳回主界面。"
                         : "任意界面长按悬浮球或原子岛即可进入收音，实时显示识别文本与意图分析，倒计时自动或一键命令 DSH 执行。");
@@ -139,13 +140,13 @@ public class BallSettingsActivity extends Activity {
 
     private void addHudSection(LinearLayout root, boolean active) {
         root.addView(Ui.section(this,
-                active ? "🏝 原子岛设置（使用中）" : "🏝 原子岛设置",
+                active ? "原子岛设置（使用中）" : "原子岛设置",
                 "屏幕顶部紧凑胶囊，实时显示当前任务进度，不挡手势与正文"));
 
         // 显示时机
         final boolean always = HudOverlayService.alwaysShow(this);
         LinearLayout cShow = Ui.card(this, "显示时机", null);
-        cShow.addView(Ui.row(this,
+        cShow.addView(Ui.toggle(this,always,
                 always ? "常驻显示" : "仅任务时显示（默认）",
                 always ? "空闲时也在顶部显示待命胶囊，方便微调位置"
                        : "仅后台有任务或有 HUD 进度时浮现，空闲自动收起",
@@ -180,7 +181,7 @@ public class BallSettingsActivity extends Activity {
         // 触摸交互
         final boolean tap = HudOverlayService.tapToOpen(this);
         LinearLayout cTap = Ui.card(this, "手势与触摸交互", null);
-        cTap.addView(Ui.row(this,
+        cTap.addView(Ui.toggle(this,tap,
                 tap ? "交互模式（默认开启）" : "只读穿透模式",
                 tap ? "点一下展开思考过程 · 拖拉边缘缩小收起 · 连点两下返回 Tdsh"
                     : "完全不拦截触摸与下拉手势（无法点击展开）",
@@ -203,7 +204,7 @@ public class BallSettingsActivity extends Activity {
 
     private void addBallSection(LinearLayout root, boolean active) {
         root.addView(Ui.section(this,
-                active ? "🔵 悬浮球设置（使用中）" : "🔵 悬浮球设置",
+                active ? "悬浮球设置（使用中）" : "悬浮球设置",
                 "可拖动贴边图标，单击展开气泡、双击回到 Tdsh"));
 
         // 图标
@@ -218,7 +219,7 @@ public class BallSettingsActivity extends Activity {
         final boolean face = BallWindow.autoFace(this);
         LinearLayout cFace = Ui.card(this, "随任务阶段换表情",
                 "开着时，球会跟着 DSH 的真实任务阶段自动换表情；关掉就固定用上面手选的那张。");
-        cFace.addView(Ui.row(this, face ? "已开启（默认）" : "已关闭",
+        cFace.addView(Ui.toggle(this,face, face ? "已开启（默认）" : "已关闭",
                 face ? "球会随阶段自动变脸" : "只用你手动选的那张",
                 v -> {
                     BallWindow.setAutoFace(this, !face);
@@ -251,7 +252,7 @@ public class BallSettingsActivity extends Activity {
         // 什么时候出现
         final boolean auto = BallWindow.autoMode(this);
         LinearLayout cAuto = Ui.card(this, "什么时候出现", null);
-        cAuto.addView(Ui.row(this, auto ? "自动（默认）" : "常驻",
+        cAuto.addView(Ui.toggle(this,auto, auto ? "自动（默认）" : "常驻",
                 auto ? "退到后台、容器正在干活时才出现；回到 Tdsh 或任务结束就消失"
                      : "离开 Tdsh 后球会一直在屏幕上",
                 v -> {

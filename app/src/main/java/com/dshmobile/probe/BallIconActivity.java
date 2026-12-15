@@ -23,7 +23,7 @@ import android.widget.Toast;
  */
 public class BallIconActivity extends Activity {
 
-    private static final int PER_ROW = 4;
+    
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -43,6 +43,7 @@ public class BallIconActivity extends Activity {
         tip.setLineSpacing(Ui.dp(this, 2), 1f);
         tip.setText("「uu 投稿的图」是群里大家发来的图，和「桌面图标」用的是同一批。\n"
                 + "想加自己的图：把图片发给开发者即可，加进去之后这里会多一张。");
+        Ui.fold(tip);
         root.addView(tip);
 
         final BallIcon.Option cur = BallIcon.current(this);
@@ -64,11 +65,12 @@ public class BallIconActivity extends Activity {
             if (row == null) {
                 row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setWeightSum(Ui.columns(this));
                 root.addView(row);
                 inRow = 0;
             }
             row.addView(buildCell(o, cur));
-            if (++inRow % PER_ROW == 0) row = null;
+            if (++inRow % Ui.columns(this) == 0) row = null;
         }
 
     }
@@ -79,13 +81,16 @@ public class BallIconActivity extends Activity {
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        int margin = Ui.dp(this,3);
+        lp.setMargins(margin,margin,margin,margin);
         cell.setLayoutParams(lp);
         int p = Ui.dp(this, 4);
         cell.setPadding(p, Ui.dp(this, 8), p, Ui.dp(this, 8));
 
         boolean selected = o.id.equals(cur.id);
-        cell.setBackground(Ui.round(selected ? Ui.CARD : 0x00000000,
-                selected ? Ui.ACCENT : 0x00000000, 14, this));
+        cell.setSelected(selected);
+        cell.setBackground(Ui.round(selected ? Ui.selectedFill() : Ui.CARD,
+                selected ? Ui.ACCENT : 0x00000000, 22, this));
 
         ImageView iv = new ImageView(this);
         /*
@@ -106,8 +111,11 @@ public class BallIconActivity extends Activity {
         label.setTextColor(selected ? Ui.TEXT : Ui.SUB);
         label.setGravity(Gravity.CENTER);
         label.setPadding(0, p, 0, 0);
+        label.setMinLines(2);
+        label.setPadding(0,Ui.dp(this,6),0,0);
         cell.addView(label);
 
+        Ui.press(cell,22);
         cell.setOnClickListener(v -> {
             BallIcon.set(this, o.id);
             Toast.makeText(this, "已换成「" + o.label + "」", Toast.LENGTH_SHORT).show();

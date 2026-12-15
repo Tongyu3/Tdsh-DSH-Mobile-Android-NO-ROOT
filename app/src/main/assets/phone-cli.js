@@ -33,7 +33,7 @@ function readToken() {
 
 const TOKEN = readToken();
 
-function call(apiPath, params, cb, timeoutMs) {
+function call(apiPath, params, cb, timeoutMs, postBody) {
   if (!TOKEN) {
     console.error('ERROR: 读不到控制桥 token（App 是否在运行？）');
     process.exit(2);
@@ -41,8 +41,11 @@ function call(apiPath, params, cb, timeoutMs) {
   const qs = Object.entries(Object.assign({ token: TOKEN }, params || {}))
     .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v))
     .join('&');
+  const payload = postBody != null ? Buffer.from(String(postBody), 'utf8') : null;
+  const headers = payload ? { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': String(payload.length) } : {};
   const req = http.request({
-    host: '127.0.0.1', port: PORT, path: apiPath + '?' + qs, method: 'GET', timeout: timeoutMs || 15000,
+    host: '127.0.0.1', port: PORT, path: apiPath + '?' + qs,
+    method: payload ? 'POST' : 'GET', headers, timeout: timeoutMs || 15000,
   }, (res) => {
     let body = '';
     res.setEncoding('utf8');
@@ -51,6 +54,7 @@ function call(apiPath, params, cb, timeoutMs) {
   });
   req.on('error', (e) => cb(e));
   req.on('timeout', () => { req.destroy(new Error('请求超时')); });
+  if (payload) req.write(payload);
   req.end();
 }
 
@@ -71,6 +75,8 @@ const USAGE = `phone —— 操作手机（受 App 白名单限制）
   phone text "内容"                 往当前焦点输入框写文字（微信会自动改用输入法）
   phone ime [activate|restore]     输入法状态 / 切过来 / 还回去
   phone key back|home|recents|notifications
+  phone splash [status|set <html文件>|mode <cosmic|mono|html>|template|reset]
+                                   查看/设置/切换自定义 HTML 开屏动画
 
 注意: 只能操作**白名单里**的应用。前台不在白名单时，所有操作（含 phone ui）都会被拒绝。
 phone open 也只能启动白名单内的应用。
@@ -131,6 +137,32 @@ switch (cmd) {
     if (!rest.length) { console.error('用法: phone open "应用名或包名"'); process.exit(1); }
     call('/open', { q: rest.join(' ') }, done);
     break;
+  case 'splash': {
+    const sub = (rest[0] || 'status').toLowerCase();
+    if (sub === 'status') {
+      call('/splash', { op: 'status' }, done);
+    } else if (sub === 'mode') {
+      if (!rest[1]) { console.error('用法: phone splash mode cosmic|mono|html'); process.exit(1); }
+      call('/splash', { op: 'mode', mode: rest[1] }, done);
+    } else if (sub === 'template') {
+      call('/splash', { op: 'template' }, done);
+    } else if (sub === 'reset' || sub === 'clear') {
+      call('/splash', { op: 'reset' }, done);
+    } else if (sub === 'set') {
+      const f = rest[1];
+      if (!f) { console.error('用法: phone splash set <html文件路径>'); process.exit(1); }
+      try {
+        const html = fs.readFileSync(f, 'utf8');
+        call('/splash', { op: 'set', activate: '1' }, done, 15000, html);
+      } catch (e) {
+        call('/splash', { op: 'set', file: f, activate: '1' }, done, 15000);
+      }
+    } else {
+      console.error('用法: phone splash [status|set <html文件>|mode <cosmic|mono|html>|template|reset]');
+      process.exit(1);
+    }
+    break;
+  }
   default:
     process.stdout.write(USAGE);
     process.exit(cmd ? 1 : 0);

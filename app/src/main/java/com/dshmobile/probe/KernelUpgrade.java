@@ -294,7 +294,7 @@ public final class KernelUpgrade {
      * {@link Tags#newest} 也不再返回 alpha；用户要试 alpha 请自己在「内核升级」里指定。
      * 已经被升到 alpha 的机器由 {@code MainActivity} 的页面失败自愈按基线重装回来。
      */
-    public static final String BUNDLED_VERSION = "0.3.0-rc.1";
+    public static final String BUNDLED_VERSION = "0.3.0-rc.2";
 
     /** 容器里的 dsh 启动器（npm 的 bin 软链；离线包只带 node_modules，不会自动生成）。 */
     public static File dshBinFile(Context c) {

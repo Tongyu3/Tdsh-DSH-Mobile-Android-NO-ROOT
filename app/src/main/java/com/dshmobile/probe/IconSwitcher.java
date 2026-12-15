@@ -21,8 +21,9 @@ import java.util.List;
  * 每个带不同图标，运行时用 {@link PackageManager#setComponentEnabledSetting}
  * 只启用其中一个。所以这里做的是"预置一套，用户选一套"。
  *
- * <p>可选的有两类：
+ * <p>可选分组：
  * <ul>
+ *   <li>{@link #GROUP_ORBIT}：航迹鲸鱼（仅正式版）；</li>
  *   <li>{@link #GROUP_COLOR}：8 套配色，共用同一张前景图（那只鲸鱼），只换背景色；</li>
  *   <li>{@link #GROUP_UU}：群里 uu 们投稿的图（26 张），由
  *       {@code tools/make-user-icons.ps1} 在打包时转成图标资源。</li>
@@ -42,6 +43,7 @@ public final class IconSwitcher {
     private static final String KEY = "icon_variant";
 
     /** 分组名：预置配色。 */
+    public static final String GROUP_ORBIT = "航迹鲸鱼";
     public static final String GROUP_COLOR = "配色";
     /** 分组名：用户投稿的图片。 */
     public static final String GROUP_UU = "uu们添加的图标";
@@ -51,7 +53,7 @@ public final class IconSwitcher {
         public final String id;
         public final String label;
         public final String alias;        // 完整的组件名
-        /** 所属分组，见 {@link #GROUP_COLOR} / {@link #GROUP_UU}。 */
+        /** 所属分组，见 {@link #GROUP_ORBIT} / {@link #GROUP_COLOR} / {@link #GROUP_UU}。 */
         public final String group;
         public final int bgColorRes;
         public final int accentColorRes;
@@ -87,6 +89,9 @@ public final class IconSwitcher {
                     ? IconSwitcher.class.getPackage().getName()
                     : "com.dshmobile.probe";
             List<Variant> l = new ArrayList<>();
+            l.add(v(c, "cosmic", "宇宙晨昏", GROUP_ORBIT, p, R.color.icon_bg_cosmic, R.color.icon_accent_cosmic));
+            l.add(v(c, "obsidian", "曜石纯黑", GROUP_ORBIT, p, R.color.icon_bg_obsidian, R.color.icon_accent_obsidian));
+            l.add(v(c, "paper", "温润纸白", GROUP_ORBIT, p, R.color.icon_bg_paper, R.color.icon_accent_paper));
             // ── 预置配色：同一只鲸鱼，换背景色 ──
             l.add(v(c, "white", "经典白", GROUP_COLOR, p, R.color.icon_bg_white, R.color.icon_accent_white));
             l.add(v(c, "sky", "天空蓝", GROUP_COLOR, p, R.color.icon_bg_sky, R.color.icon_accent_sky));
@@ -132,6 +137,8 @@ public final class IconSwitcher {
             l.add(v(c, "uu28", "困困女仆", GROUP_UU, p, R.color.icon_bg_uu28, R.color.icon_accent_white));
             l.add(v(c, "uu29", "举蒲公英", GROUP_UU, p, R.color.icon_bg_uu29, R.color.icon_accent_white));
             l.add(v(c, "uu30", "端茶女仆", GROUP_UU, p, R.color.icon_bg_uu30, R.color.icon_accent_white));
+            l.add(v(c, "uu31", "肥鱼", GROUP_UU, p, R.color.icon_bg_uu31, R.color.icon_accent_white));
+            l.add(v(c, "uu32", "暗夜鲸尾", GROUP_UU, p, R.color.icon_bg_uu32, R.color.icon_accent_white));
             sAll = l;
         }
         return sAll;
@@ -143,9 +150,10 @@ public final class IconSwitcher {
     }
 
     public static Variant current(Context c) {
-        String id = prefs(c).getString(KEY, "white");
+        String id = prefs(c).getString(KEY, "cosmic");
         for (Variant x : all(c)) if (x.id.equals(id)) return x;
-        return all(c).get(0);
+        for (Variant x : all(c)) if ("cosmic".equals(x.id)) return x;
+        throw new IllegalStateException("Missing default icon");
     }
 
     private static SharedPreferences prefs(Context c) {

@@ -240,7 +240,8 @@ public final class PhoneBridge {
             }
         }
         String postBody = null;
-        if ("POST".equalsIgnoreCase(method) && contentLen > 0 && contentLen <= 32768) {
+        int maxPostBytes = "/splash".equals(path) ? (512 * 1024) : 32768;
+        if ("POST".equalsIgnoreCase(method) && contentLen > 0 && contentLen <= maxPostBytes) {
             byte[] buf = new byte[contentLen];
             int off = 0;
             while (off < contentLen) {
@@ -268,6 +269,9 @@ public final class PhoneBridge {
         } else if ("/notify".equals(path)) {
             // 宿主原生安卓通知快路径（供容器脚本/插件/通知桥直接向通知栏发可点击提醒）
             body = handleNotifyBridge(ctx, p);
+        } else if ("/splash".equals(path)) {
+            // 自定义 HTML 开屏动画快路径（供智能体读取状态、写入 HTML、切换风格或重置）
+            body = handleSplashBridge(ctx, p);
         } else {
             /*
              * 关键：dispatch 放到工作线程里跑，本线程最多等 timeoutMs。
@@ -1974,6 +1978,92 @@ public final class PhoneBridge {
             return 0x44530000 | (tag.trim().hashCode() & 0xFFFF);
         }
         return 0x44540000 | (int) (System.currentTimeMillis() & 0xFFFF);
+    }
+
+    private static String handleSplashBridge(Context ctx, java.util.Map<String, String> p) {
+        try {
+            String op = p.get("op");
+            if (op == null || op.trim().isEmpty()) {
+                op = (p.get("__body") != null || p.get("file") != null || p.get("html") != null) ? "set" : "status";
+            }
+            op = op.trim().toLowerCase(java.util.Locale.ROOT);
+            if ("status".equals(op) || "get".equals(op)) {
+                return CustomSplash.statusJson(ctx);
+            }
+            if ("mode".equals(op)) {
+                String mode = p.get("mode");
+                if (mode == null) mode = "";
+                mode = mode.trim().toLowerCase(java.util.Locale.ROOT);
+                if ("html".equals(mode) && !CustomSplash.hasCustomHtml(ctx)) {
+                    return "ERROR 尚未写入自定义 HTML 开屏文件，请先调用 op=set 上传或写入 "
+                            + CustomSplash.sharedHtmlFile().getAbsolutePath() + "\n";
+                }
+                if (!CustomSplash.STYLE_COSMIC.equals(mode)
+                        && !CustomSplash.STYLE_MONO.equals(mode)
+                        && !CustomSplash.STYLE_HTML.equals(mode)) {
+                    return "ERROR 无效模式，仅支持 cosmic / mono / html\n";
+                }
+                CustomSplash.setStyle(ctx, mode);
+                return "OK 已切换开屏动画风格为：" + CustomSplash.styleLabel(mode) + "（" + mode + "）\n";
+            }
+            if ("template".equals(op)) {
+                String err = CustomSplash.installStarterTemplate(ctx, true);
+                if (err != null) return "ERROR " + err + "\n";
+                return "OK 已生成示例 HTML 开屏并启用：" + CustomSplash.sharedHtmlFile().getAbsolutePath() + "\n";
+            }
+            if ("reset".equals(op) || "clear".equals(op)) {
+                CustomSplash.clear(ctx);
+                return "OK 已清除自定义 HTML 开屏并恢复默认宇宙色彩风格\n";
+            }
+            if ("set".equals(op)) {
+                boolean activate = !"0".equals(p.get("activate")) && !"false".equalsIgnoreCase(p.get("activate"));
+                String html = p.get("html");
+                String body = p.get("__body");
+                if ((html == null || html.trim().isEmpty()) && body != null && !body.trim().isEmpty()) {
+                    String trimmed = body.trim();
+                    if (trimmed.startsWith("{")) {
+                        try {
+                            org.json.JSONObject o = new org.json.JSONObject(trimmed);
+                            if (o.has("html")) html = o.optString("html", "");
+                            if (o.has("activate")) activate = o.optBoolean("activate", activate);
+                        } catch (Throwable ignore) {
+                            html = body;
+                        }
+                    } else {
+                        html = body;
+                    }
+                }
+                if (html != null && !html.trim().isEmpty()) {
+                    String err = CustomSplash.saveHtml(ctx, html, activate);
+                    if (err != null) return "ERROR " + err + "\n";
+                    return "OK 已写入自定义 HTML 开屏（" + html.getBytes("UTF-8").length + " 字节"
+                            + (activate ? "，已自动启用" : "") + "）："
+                            + CustomSplash.sharedHtmlFile().getAbsolutePath() + "\n";
+                }
+                String filePath = p.get("file");
+                if (filePath != null && !filePath.trim().isEmpty()) {
+                    File src = resolveBridgeInputFile(ctx, filePath.trim());
+                    String err = CustomSplash.importFromFile(ctx, src, activate);
+                    if (err != null) return "ERROR " + err + "\n";
+                    return "OK 已导入自定义 HTML 开屏" + (activate ? "并启用" : "") + "："
+                            + CustomSplash.sharedHtmlFile().getAbsolutePath() + "\n";
+                }
+                return "ERROR 缺少 HTML 内容（请 POST HTML 正文，或传 file=<路径>）\n";
+            }
+            return "ERROR 未知 op，支持 status / set / mode / template / reset\n";
+        } catch (Throwable t) {
+            return "ERROR " + t.getMessage() + "\n";
+        }
+    }
+
+    private static File resolveBridgeInputFile(Context ctx, String path) {
+        File direct = new File(path);
+        if (direct.isFile()) return direct;
+        if (path.startsWith("/")) {
+            File inRootfs = new File(Env.base(ctx), "rootfs" + path);
+            if (inRootfs.isFile()) return inRootfs;
+        }
+        return direct;
     }
 
     private static String handleNotifyBridge(Context ctx, java.util.Map<String, String> p) {

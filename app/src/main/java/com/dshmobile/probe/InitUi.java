@@ -26,10 +26,9 @@ final class InitUi {
         View errCard;
         TextView errReason;
         TextView heroSub;
-        View heroDot;
         TextView logTag;
-        View progressTrack;
-        View progressFill;
+        Progress progress;
+        TextView percent;
         View[] stepDots;
         TextView[] stepLabels;
         View[] stepLines;
@@ -50,23 +49,12 @@ final class InitUi {
                 (int) (Color.blue(base) * a + Color.blue(over) * k));
     }
 
-    static int ink(boolean light) { return light ? 0xFF111315 : 0xFFFFFFFF; }
-
-    static int dim(boolean light) { return light ? 0xFF5A625F : 0xFF9AA3A8; }
-
-    static int ok(boolean light) { return light ? 0xFF15803D : 0xFF4ADE80; }
-
-    static int accent(boolean light) {
-        return Ui.isLight() == light ? Ui.ACCENT : (light ? 0xFF2F6FEB : 0xFF4C8DFF);
-    }
-
-    static int warn(boolean light) {
-        return Ui.isLight() == light ? Ui.WARN : (light ? 0xFFC2410C : 0xFFFF8A65);
-    }
-
-    static int cardFill(int bg, boolean light) {
-        return blend(bg, ink(light), light ? 0.035f : 0.07f);
-    }
+    static int ink(boolean light) { return light ? 0xff121318 : 0xfff1f2f5; }
+    static int dim(boolean light) { return light ? 0xff60636a : 0xffa8afba; }
+    static int ok(boolean light) { return light ? 0xff206b4a : 0xff82cba5; }
+    static int accent(boolean light) { return light ? 0xff345477 : 0xffadc8e5; }
+    static int warn(boolean light) { return light ? 0xffad343a : 0xffff9496; }
+    static int cardFill(int bg, boolean light) { return light ? 0xfffdfdfc : 0xff14171d; }
 
     static GradientDrawable round(int fill, int stroke, float radius, int strokePx) {
         final GradientDrawable g = new GradientDrawable();
@@ -83,7 +71,7 @@ final class InitUi {
         card.setOrientation(LinearLayout.HORIZONTAL);
         card.setGravity(Gravity.CENTER_VERTICAL);
         card.setBackground(round(cardFill(bg, light),
-                blend(bg, ink(light), light ? 0.13f : 0.16f), dp(c, 16), hair(c)));
+                0, dp(c, 26), 0));
         card.setPadding(dp(c, 14), dp(c, 4), dp(c, 6), dp(c, 4));
         card.setMinimumHeight(dp(c, 46));
         return card;
@@ -137,15 +125,14 @@ final class InitUi {
         b.setTextSize(13f);
         b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         b.setSingleLine(true);
-        b.setMinHeight(dp(c, 36));
+        b.setMinHeight(dp(c, 48));
         b.setMinWidth(dp(c, 52));
         b.setPadding(dp(c, 12), dp(c, 7), dp(c, 12), dp(c, 7));
         final int fill = solid ? tint : blend(cardFill, tint, 0.14f);
-        final int line = solid ? tint : blend(cardFill, tint, 0.36f);
-        b.setTextColor(solid ? 0xFFFFFFFF : tint);
+        b.setTextColor(solid ? (light ? Color.WHITE : Color.BLACK) : tint);
         final int ripple = (blend(fill, ink(light), 0.25f) & 0x00FFFFFF) | 0x55000000;
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple),
-                round(fill, line, dp(c, 18), hair(c)), round(0xFFFFFFFF, 0, dp(c, 18), 0)));
+                round(fill, 0, dp(c, 24), 0), round(0xFFFFFFFF, 0, dp(c, 24), 0)));
     }
 
     static void styleSettings(TextView b, int bg, boolean light) {
@@ -162,6 +149,52 @@ final class InitUi {
     }
 
     /** 同步更新初始化面板里的进度条与 3 步步骤条（0f..1f）。 */
+    /** Animate a single scalar, keeping the view's measured width stable. */
+    static final class Progress extends View {
+        private final android.graphics.Paint pen = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.animation.ValueAnimator animator = new android.animation.ValueAnimator();
+        private final int color;
+        private float value;
+        public Progress(Context c) { this(c,Ui.isLight()); }
+        Progress(Context c, boolean light) {
+            super(c);
+            color = ink(light);
+            pen.setStrokeWidth(Math.max(1,dp(c,1.5f)));
+            pen.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            animator.setDuration(250);
+            animator.setInterpolator(new android.view.animation.DecelerateInterpolator());
+            animator.addUpdateListener(a -> {
+                value = (float)a.getAnimatedValue();
+                invalidate();
+            });
+        }
+        void set(float next) {
+            animator.cancel();
+            if (!isShown() || HighFps.isPowerSave(getContext())) {
+                value = next;
+                invalidate();
+                return;
+            }
+            animator.setFloatValues(value,next);
+            animator.start();
+        }
+        @Override protected void onDetachedFromWindow() {
+            animator.cancel();
+            super.onDetachedFromWindow();
+        }
+        @Override protected void onDraw(android.graphics.Canvas canvas) {
+            float mid = getHeight()*.5f, end = getWidth()-mid;
+            float pos = mid + (end-mid)*value;
+            pen.setColor(Ui.tint(color,42));
+            canvas.drawLine(mid,mid,end,mid,pen);
+            pen.setColor(color);
+            canvas.drawLine(mid,mid,pos,mid,pen);
+            canvas.drawCircle(pos,mid,mid*.37f,pen);
+            pen.setAlpha(30);
+            canvas.drawCircle(pos,mid,mid*.93f,pen);
+        }
+    }
+
     static void progress(TextView t, float p, boolean light) {
         if (t == null) return;
         final Object tag = t.getTag();
@@ -170,19 +203,8 @@ final class InitUi {
         final float clamped = Math.max(0.06f, Math.min(1f, p));
         r.lastProgress = clamped;
 
-        if (r.progressTrack != null && r.progressFill != null) {
-            final int tw = r.progressTrack.getWidth();
-            if (tw > 0) {
-                ViewGroup.LayoutParams lp = r.progressFill.getLayoutParams();
-                int targetW = Math.max(dp(t.getContext(), 12), Math.round(tw * clamped));
-                if (lp.width != targetW) {
-                    lp.width = targetW;
-                    r.progressFill.setLayoutParams(lp);
-                }
-            } else {
-                r.progressTrack.post(() -> progress(t, r.lastProgress, light));
-            }
-        }
+        if (r.progress != null) r.progress.set(clamped);
+        if (r.percent != null) r.percent.setText(t.getContext().getString(R.string.panel_percent,Math.round(100*clamped)));
         int activeIdx = clamped < 0.36f ? 0 : (clamped < 0.84f ? 1 : 2);
         updateStepper(r, activeIdx, light);
     }
@@ -228,22 +250,18 @@ final class InitUi {
             r.errCard.setVisibility(View.GONE);
         }
         if (r.heroSub != null) {
-            r.heroSub.setText(sb);
+            r.heroSub.setText(head);
         }
         if (r.logTag != null && step != null && !step.isEmpty()) {
             r.logTag.setText(step.length() > 14 ? step.substring(0, 14) + "…" : step);
         }
+        if (r.dot == null || !r.dot.isShown() || HighFps.isPowerSave(t.getContext())) return;
         r.tick++;
         float alpha = (r.tick & 1) == 1 ? 0.35f : 1f;
         if (r.dot != null) {
             tint(r.dot, accent(light));
             r.dot.animate().cancel();
             r.dot.animate().alpha(alpha).setDuration(850).start();
-        }
-        if (r.heroDot != null) {
-            tint(r.heroDot, accent(light));
-            r.heroDot.animate().cancel();
-            r.heroDot.animate().alpha(alpha).setDuration(850).start();
         }
     }
 
@@ -257,11 +275,6 @@ final class InitUi {
             r.dot.animate().cancel();
             r.dot.setAlpha(1f);
             tint(r.dot, wc);
-        }
-        if (r.heroDot != null) {
-            r.heroDot.animate().cancel();
-            r.heroDot.setAlpha(1f);
-            tint(r.heroDot, wc);
         }
         if (r.heroSub != null) {
             r.heroSub.setText("初始化暂停 · 请查看日志或点重试");

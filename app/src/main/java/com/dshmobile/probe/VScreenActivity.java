@@ -44,14 +44,16 @@ public class VScreenActivity extends Activity {
                 "后台开应用、截屏、按坐标点按", v -> finish());
 
         // ── 状态卡 ──
-        LinearLayout cStatus = Ui.card(this, "当前状态", null);
+        LinearLayout cStatus = Ui.card(this, "虚拟屏守护", null);
+        health = Ui.badge(cStatus,"查询中");
         statusView = new TextView(this);
-        statusView.setTextSize(13f);
+        statusView.setTextSize(14f);
         statusView.setTextColor(Ui.SUB);
         statusView.setLineSpacing(Ui.dp(this, 3), 1f);
+        health.setText("查询中");
         statusView.setText("正在查询…");
         cStatus.addView(statusView);
-        cStatus.addView(Ui.button(this, "重新查询", false, v -> refresh()));
+        cStatus.addView(Ui.operation(this,"restart","重新查询", v -> refresh()));
         root.addView(cStatus);
 
         // ── 一键装 ──
@@ -60,9 +62,9 @@ public class VScreenActivity extends Activity {
                         + "· 走 Shizuku（推荐）：它已经是 shell 身份，点一下就好；\n"
                         + "· 没有 Shizuku：下面「没有 Shizuku？」里有现成的 adb 命令，插一次线跑一遍即可。\n"
                         + "· 手机重启后要重新点一次 —— 守护的命绑在 adb 调试通道上，这是方案的固有边界。");
-        cInstall.addView(Ui.button(this, "一键安装并启动", true, v -> doInstall()));
-        cInstall.addView(Ui.button(this, "只重启虚拟屏守护", false, v -> doRestart()));
-        cInstall.addView(Ui.button(this, "停止全部守护", false, v -> doStop()));
+        cInstall.addView(Ui.operation(this,"▶","一键安装并启动", v -> doInstall()));
+        cInstall.addView(Ui.operation(this,"restart","只重启虚拟屏守护", v -> doRestart()));
+        cInstall.addView(Ui.operation(this,"close","停止全部守护", v -> doStop()));
         root.addView(cInstall);
 
         // ── 身份选择（root / Shizuku）──
@@ -74,13 +76,14 @@ public class VScreenActivity extends Activity {
         // ── 执行输出 ──
         LinearLayout cLog = Ui.card(this, "执行输出", "守护自己打的启动日志也在这里，失败时把它发给开发者。");
         logView = new TextView(this);
-        logView.setTextSize(11.5f);
-        logView.setTextColor(Ui.SUB);
+        Ui.codeBlock(logView);
+        logView.setTextSize(12f);
+        Ui.console(logView);
         logView.setLineSpacing(Ui.dp(this, 2), 1f);
         logView.setTextIsSelectable(true);
         logView.setText("（还没执行过）");
         cLog.addView(logView);
-        cLog.addView(Ui.button(this, "复制输出", false, v -> {
+        cLog.addView(Ui.operation(this,"📋","复制输出", v -> {
             android.content.ClipboardManager cm = (android.content.ClipboardManager)
                     getSystemService(CLIPBOARD_SERVICE);
             cm.setPrimaryClip(android.content.ClipData.newPlainText("vscreen", logView.getText()));
@@ -92,7 +95,7 @@ public class VScreenActivity extends Activity {
         LinearLayout cAdb = Ui.card(this, "没有 Shizuku？用 adb 跑一次",
                 "把手机插上电脑、打开 USB 调试，然后在电脑上执行下面这些命令。\n"
                         + "两个 dex 在本机 APK 里：解压 APK 的 assets/vsd/ 就是。");
-        cAdb.addView(Ui.button(this, "查看 / 复制 adb 命令", false, v -> showAdb()));
+        cAdb.addView(Ui.operation(this,"terminal","查看 / 复制 adb 命令", v -> showAdb()));
         root.addView(cAdb);
 
         // ── 这是什么 ──
@@ -131,11 +134,17 @@ public class VScreenActivity extends Activity {
 
     // ── 动作 ──────────────────────────────────────────────────
 
+    private TextView health;
+
     private void refresh() {
         statusView.setText("正在查询…");
         io.execute(() -> {
             final String s = VScreen.statusText(this);
-            ui.post(() -> statusView.setText(s));
+            ui.post(() -> {
+                statusView.setText(s);
+                boolean ready = s.matches("(?s).*虚拟屏守护：[0-9]+ 块屏.*");
+                Ui.stylePill(health,ready ? "屏幕可用" : "未就绪",ready ? Ui.ACCENT : Ui.SUB);
+            });
         });
     }
 
@@ -186,7 +195,7 @@ public class VScreenActivity extends Activity {
                         ? (rootKnown ? "优先用 root" : "已选 root，但 su 不可用（会回落到 Shizuku）")
                         : "用 Shizuku（" + ShizukuBridge.statusText(this) + "）"));
 
-        card.addView(Ui.button(this, prefer ? "关掉 root，改用 Shizuku" : "试试用 root 拉起", true, v -> {
+        card.addView(Ui.operation(this,"🔑",prefer ? "关掉 root，改用 Shizuku" : "试试用 root 拉起", v -> {
             if (prefer) {
                 ShizukuBridge.setPreferRoot(this, false);
                 Toast.makeText(this, "已改为用 Shizuku", Toast.LENGTH_SHORT).show();
@@ -194,7 +203,7 @@ public class VScreenActivity extends Activity {
                 return;
             }
             // 先讲清楚"马上会弹 root 授权框"，否则用户会以为弹窗是流氓行为
-            new android.app.AlertDialog.Builder(this)
+            Panels.alert(this)
                     .setTitle("用 root 拉起守护")
                     .setMessage("接下来会执行 `su -c id` 探测一次 root。\n\n"
                             + "如果你装了 Magisk 之类的授权管理，会弹一个授权框，"
@@ -223,7 +232,7 @@ public class VScreenActivity extends Activity {
 
     private void doStop() {
         if (!ensureBackend("停止守护")) return;
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("停止全部守护？")
                 .setMessage("守护一停，虚拟屏上正在跑的应用会被系统一起收掉，之后要重新「一键安装并启动」。")
                 .setPositiveButton("停", (d, w) -> run("停止守护", () -> VScreen.stop(this)))
@@ -255,7 +264,7 @@ public class VScreenActivity extends Activity {
 
     private void showAdb() {
         final String cmds = VScreen.adbCommands(this);
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("adb 命令")
                 .setMessage("在电脑上依次执行（dex 从 APK 的 assets/vsd/ 里解出来）：\n\n" + cmds)
                 .setPositiveButton("复制全部", (d, w) -> {

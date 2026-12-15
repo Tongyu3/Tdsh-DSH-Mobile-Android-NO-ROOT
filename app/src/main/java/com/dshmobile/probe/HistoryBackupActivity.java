@@ -48,8 +48,8 @@ public class HistoryBackupActivity extends Activity {
         // ── 当前状态 ──
         LinearLayout cInfo = Ui.card(this, "当前历史", null);
         summary = new TextView(this);
-        summary.setTextSize(13f);
-        summary.setTextColor(Ui.SUB);
+        summary.setTextSize(15f);
+        summary.setTextColor(Ui.TEXT);
         summary.setLineSpacing(Ui.dp(this, 3), 1f);
         cInfo.addView(summary);
         root.addView(cInfo);
@@ -60,7 +60,7 @@ public class HistoryBackupActivity extends Activity {
                         + HistoryArchive.zipDir().getAbsolutePath() + "\n"
                         + "· 插电脑就能拷走，换机也能带过去；\n"
                         + "· 只读历史，不动容器里的任何东西。");
-        cAct.addView(Ui.button(this, "📦 一键备份历史（压缩）", true, v -> confirmBackup()));
+        cAct.addView(Ui.button(this, "一键备份历史（压缩）", true, v -> confirmBackup()));
         status = new TextView(this);
         status.setTextSize(12f);
         status.setTextColor(Ui.SUB);
@@ -72,6 +72,7 @@ public class HistoryBackupActivity extends Activity {
         // ── 备份列表 ──
         LinearLayout cList = Ui.card(this, "备份列表",
                 "点一项可以「拆开还原」或「删除」。还原默认只补缺的，同名会话不覆盖。");
+        archiveCount = Ui.badge(cList,"读取中");
         listBox = new LinearLayout(this);
         listBox.setOrientation(LinearLayout.VERTICAL);
         listBox.setLayoutParams(new LinearLayout.LayoutParams(
@@ -89,11 +90,13 @@ public class HistoryBackupActivity extends Activity {
 
     // ── 状态与列表 ────────────────────────────────────────────
 
+    private TextView archiveCount;
+
     private void refreshSummary() {
         int n = HistoryArchive.leafSessions(new File(HistoryArchive.dotDsh(this), "sessions"));
         int a = HistoryArchive.leafSessions(new File(HistoryArchive.dotDsh(this), "dsh-session-archive"));
-        summary.setText("活跃会话：" + n + " 个　归档会话：" + a + " 个"
-                + "\n备份列表：" + HistoryArchive.list().size() + " 份");
+        summary.setText("活跃  " + n + "     ·     归档  " + a);
+        archiveCount.setText(HistoryArchive.list().size() + " 份");
     }
 
     private void refreshList() {
@@ -109,7 +112,12 @@ public class HistoryBackupActivity extends Activity {
             return;
         }
         for (HistoryArchive.Item it : items) {
-            listBox.addView(Ui.row(this, it.title(), it.desc(), v -> openItem(it)));
+            if (listBox.getChildCount()>0) listBox.addView(Ui.divider(this));
+            LinearLayout entry = Ui.item(this,"📂",Ui.ACCENT,it.title(),it.desc(),
+                    Ui.pill(this,"还原",Ui.ACCENT),v -> openItem(it));
+            entry.setPadding(0,Ui.dp(this,10),0,Ui.dp(this,10));
+            Ui.itemRight(entry).setOnClickListener(v -> confirmRestore(it,false));
+            listBox.addView(entry);
         }
     }
 
@@ -119,7 +127,7 @@ public class HistoryBackupActivity extends Activity {
         if (busy) { toast("上一个任务还在跑"); return; }
         int n = HistoryArchive.leafSessions(new File(HistoryArchive.dotDsh(this), "sessions"))
                 + HistoryArchive.leafSessions(new File(HistoryArchive.dotDsh(this), "dsh-session-archive"));
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("一键备份历史")
                 .setMessage("会把当前的 " + n + " 个会话（含归档）压成一个 zip：\n"
                         + HistoryArchive.zipDir().getAbsolutePath() + "\n\n"
@@ -159,7 +167,7 @@ public class HistoryBackupActivity extends Activity {
 
     private void openItem(final HistoryArchive.Item it) {
         final String[] opts = {"拆开还原（合并，保留现有）", "拆开还原（覆盖同名会话）", "删除这份备份"};
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle(it.title())
                 .setItems(opts, (d, which) -> {
                     if (which == 0) confirmRestore(it, false);
@@ -178,7 +186,7 @@ public class HistoryBackupActivity extends Activity {
                 + "\n" + it.desc()
                 + "\n\n还原前会自动把当前历史再压一份 zip，出问题还能反悔。\n"
                 + "还原完成后会重启 DSH，回到界面就能看到会话。";
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle(overwrite ? "覆盖还原？" : "合并还原？")
                 .setMessage(msg)
                 .setPositiveButton("开始还原", (d, w) -> doRestore(it, overwrite))
@@ -206,7 +214,7 @@ public class HistoryBackupActivity extends Activity {
                 refreshSummary();
                 refreshList();
                 if (!m.startsWith("还原失败")) {
-                    new AlertDialog.Builder(this)
+                    Panels.alert(this)
                             .setTitle("还原完成")
                             .setMessage(m + "\n\n要让 DSH 重新读会话列表，需要重启它。现在重启？")
                             .setPositiveButton("重启 DSH", (d, w) -> {
@@ -223,7 +231,7 @@ public class HistoryBackupActivity extends Activity {
     }
 
     private void confirmDelete(final HistoryArchive.Item it) {
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("删除这份备份？")
                 .setMessage(it.title() + "\n" + it.desc()
                         + "\n\n只删这份备份文件，不动容器里的会话。")

@@ -11,7 +11,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
+import android.widget.Switch;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -71,6 +71,7 @@ public class WhitelistActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         
 
+        LinearLayout controls = Ui.listControls(root);
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -82,15 +83,16 @@ public class WhitelistActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         count = new TextView(this);
         Ui.stylePill(count, "已选 0", Ui.ACCENT);
+        count.setMaxWidth(Ui.dp(this,210));
         head.addView(count);
-        root.addView(head);
+        controls.addView(head);
 
         TextView tip = new TextView(this);
         tip.setTextSize(12.5f);
         tip.setTextColor(Ui.SUB);
         tip.setPadding(0, pad / 2, 0, pad / 2);
         tip.setText("名单之外的应用，agent 既看不到界面、也点不动，连截图都会被拒绝。");
-        root.addView(tip);
+        controls.addView(tip);
 
         // 两个批量按钮并排放：一个全加、一个全清，语义对称，用户不用在两页之间找
         LinearLayout bulk = new LinearLayout(this);
@@ -105,19 +107,45 @@ public class WhitelistActivity extends Activity {
         ((LinearLayout.LayoutParams) clearAll.getLayoutParams()).rightMargin = 0;
         bulk.addView(clearAll);
 
-        root.addView(bulk);
+        controls.addView(bulk);
 
         filter = new EditText(this);
-        filter.setHint("搜索应用…");
+        filter.setHint("搜索应用名称或包名");
         /*
          * ⚠️ 必须显式设颜色。这个 App 不引 appcompat，EditText 的文字色来自系统主题
          * （深色 → 白字）；跟随 DSH 切成浅色主题后，白字落在浅灰底上就是**一片空白**。
          * 用户报的"输入框看不见字"就是这一类。统一走 Ui.styleInput。
          */
         Ui.styleInput(filter);
-        root.addView(filter);
+        filter.setSingleLine(true);
+        filter.setBackground(Ui.round(Ui.CARD,Ui.STROKE,24,this));
+        filter.setHeight(Ui.dp(this,48));
+        filter.setCompoundDrawablesRelative(new android.graphics.drawable.Drawable() {
+            final android.graphics.Paint pen = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            {
+                setBounds(0,0,Ui.dp(WhitelistActivity.this,18),Ui.dp(WhitelistActivity.this,18));
+                pen.setColor(Ui.SUB);
+                pen.setStyle(android.graphics.Paint.Style.STROKE);
+                pen.setStrokeWidth(Ui.dp(WhitelistActivity.this,1.5f));
+            }
+            @Override public void draw(android.graphics.Canvas canvas) {
+                float u = getBounds().width()/18f;
+                canvas.drawCircle(7.5f*u,7.5f*u,5.8f*u,pen);
+                canvas.drawLine(12*u,12*u,16.5f*u,16.5f*u,pen);
+            }
+            @Override public void setAlpha(int alpha) { pen.setAlpha(alpha); }
+            @Override public void setColorFilter(android.graphics.ColorFilter f) { pen.setColorFilter(f); }
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        },null,null,null);
+        filter.setCompoundDrawablePadding(Ui.dp(this,8));
+        controls.addView(filter);
+        controls.addView(Ui.gap(this,10));
 
         ListView list = new ListView(this);
+        list.setBackground(Ui.round(Ui.CARD,0,Ui.RADIUS,this));
+        list.setClipToOutline(true);
+        list.setPadding(0,0,0,0);
+        list.setDivider(null);
         adapter = new AppAdapter();
         list.setAdapter(adapter);
         // 列表吃掉所有剩余空间 —— 这正是把它拆出来的目的
@@ -192,7 +220,7 @@ public class WhitelistActivity extends Activity {
      * 否则一键添加会立刻生效，而提示却让用户去点保存，两者说的不是一件事。
      */
     private void confirmAddAll() {
-        new android.app.AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("把所有应用加入白名单？")
                 .setMessage("这会把手机上所有已安装的应用都加进白名单，"
                         + "也就是 DSH 之后可以读取和操作任何一个应用。\n\n"
@@ -215,7 +243,7 @@ public class WhitelistActivity extends Activity {
      * 确认后也只是把勾去掉，还要再点「保存白名单」才真正生效 —— 点错了还有得救。
      */
     private void confirmClearAll() {
-        new android.app.AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle("取消全部勾选？")
                 .setMessage("保存之后，agent 将无法再操作任何一个应用。")
                 .setPositiveButton("确定清空", (d, w) -> {
@@ -317,18 +345,21 @@ public class WhitelistActivity extends Activity {
         public long getItemId(int position) { return position; }
 
         public View getView(int position, View convertView, ViewGroup parent) {
-            CheckBox cb = (convertView instanceof CheckBox)
-                    ? (CheckBox) convertView : new CheckBox(WhitelistActivity.this);
+            Switch cb = (convertView instanceof Switch)
+                    ? (Switch) convertView : new Switch(WhitelistActivity.this);
             int i = shown.get(position);
             final String pkg = allPkgs.get(i);
             // 不在桌面列表里的包标注一下，用户才知道这行为什么长得不一样（仍可正常勾选）
             String note = notOnLauncher.contains(pkg) ? "（不在桌面列表）" : "";
+            if (convertView == null) Ui.styleSwitch(cb);
+            cb.setMinHeight(Ui.dp(WhitelistActivity.this,56));
             cb.setText(allLabels.get(i) + note + "\n" + pkg);
             // 勾选区域做大一点：行高、字距、内边距都放开，手指不容易点错
             cb.setTextSize(14f);
             cb.setTextColor(Ui.TEXT);
             int v = (int) (10 * getResources().getDisplayMetrics().density);
-            cb.setPadding(cb.getPaddingLeft(), v, cb.getPaddingRight(), v);
+            int side = Ui.dp(WhitelistActivity.this,16);
+            cb.setPadding(side,v,side,v);
 
             /*
              * ⚠️ 顺序至关重要：ListView 会复用行视图，而 setChecked() 会触发

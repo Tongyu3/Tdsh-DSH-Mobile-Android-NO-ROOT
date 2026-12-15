@@ -68,21 +68,18 @@ public class TerminalActivity extends Activity {
         // 否则会拿到上一个页面留下的颜色。
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
-        LinearLayout root = Ui.scaffold(this, "容器终端", "在容器里以 root 身份直接敲命令", v -> finish());
-
-        // ── 说明 ──
-        root.addView(Ui.card(this, null,
-                (Env.IS_SU
-                        ? "当前为 Tdsh—su 零 proot 直跑终端（工作目录 $HOME，与 DSH 共用同一套 glibc 与 Node 运行时）。\n"
-                        : "命令在容器里以 root 身份执行（工作目录 /root），和 DSH 用的是同一份 rootfs。\n")
-                        + "· 只读命令随便跑；会改容器的命令（npm install / dsh plugin add）建议先停掉 DSH 再跑；\n"
-                        + "· 每条命令最多跑 " + (TIMEOUT_MS / 1000) + " 秒，执行中可随时点「中止」结束；\n"
-                        + "· 不支持交互式程序（vi / top 这类需要 TTY 的），要退出请按返回键。"));
-
-        // ── 手动重启 DSH（2026-11-27 取消自动重启，由用户手动控制）──
-        LinearLayout cCtl = Ui.card(this, "🔄 DSH 容器控制",
-                "已取消后台自动重启（不会再打断长任务或反复拉起）。需要重启容器或更新配置后生效，请点下方按钮手动重启。");
-        cCtl.addView(Ui.button(this, "手动重启 DSH", true, v -> {
+        LinearLayout root = Ui.scaffold(this,"容器终端",null,v -> finish());
+        String version = KernelUpgrade.installedVersion(this);
+        LinearLayout cCtl = Ui.card(this,null,null);
+        LinearLayout summary = new LinearLayout(this);
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        String mode = Env.IS_SU ? "su 直跑" : "proot";
+        summary.addView(Ui.hint(this,mode + "  ·  内核 " + (version == null ? "未知" : version)),
+                new LinearLayout.LayoutParams(0,-2,1));
+        service = Ui.pill(this,"DSH",Ui.SUB);
+        summary.addView(service);
+        cCtl.addView(summary);
+        cCtl.addView(Ui.button(this, "手动重启 DSH", false, v -> {
             DshService.requestManualRestart(this);
             out.append("\n$ 手动重启 DSH\n已发送手动重启指令，正在重新拉起容器（约十余秒）…\n");
             outScroll.post(() -> outScroll.fullScroll(ScrollView.FOCUS_DOWN));
@@ -91,60 +88,69 @@ public class TerminalActivity extends Activity {
         root.addView(cCtl);
 
         // ── 一键修复（放在最上面：容器真坏了的时候，用户第一眼要能看到它）──
-        LinearLayout cFix = Ui.card(this, "🛠 一键修复容器",
-                "容器不对劲（命令失败、插件失灵、连不上、内核报错）时先点这里。\n"
-                        + "· 动手前会自动备份历史对话到 " + Env.SHARED_DIR + "/backup/；\n"
-                        + "· 自动修复运行时、可执行权限、实时 DNS、预加载脚本、0.3.x 内核热修补（order 缺陷）与全部钩子探针；\n"
-                        + "· 配置损坏时从健康快照回滚；\n"
-                        + "· 「深度修复」额外重建内核：优先本地快照 / 离线包，不行则用纯 Java 零 SIGBUS 引擎原地重装。");
-        cFix.addView(Ui.button(this, "一键修复容器（快，不联网）", true,
-                v -> confirmRepair(false)));
-        cFix.addView(Ui.button(this, "深度修复：内核也能修（不联网优先）", false,
-                v -> confirmRepair(true)));
-        cFix.addView(Ui.button(this, "只体检：看看钩子断没断（不改任何东西）", false,
-                v -> doCheck()));
+        LinearLayout cFix = Ui.card(this,"诊断与修复","修复前自动备份会话，深度修复会重建内核。");
+        LinearLayout actions = Ui.buttonRow(this);
+        TextView repair = Ui.inlineButton(this,"一键修复",true,v -> confirmRepair(false));
+        repair.setBackground(Ui.round(Ui.ACCENT,0,22,this));
+        repair.setTextColor(Ui.BG);
+        Ui.press(repair,22);
+        actions.addView(repair);
+        actions.addView(Ui.inlineButton(this,"深度修复",false,v -> confirmRepair(true)));
+        actions.addView(Ui.inlineButton(this,"只体检",false,v -> doCheck()));
+        cFix.addView(actions);
         root.addView(cFix);
 
-        // ── 输出区 ──
-        LinearLayout cOut = Ui.card(this, "输出", null);
+        LinearLayout cOut = Ui.card(this,null,null);
+        cOut.setBackground(Ui.round(0xff0b1220,0xff233147,18,this));
+        cOut.setPadding(Ui.dp(this,14),0,Ui.dp(this,8),Ui.dp(this,12));
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        TextView caption = Ui.hint(this,"●   TERMINAL");
+        caption.setTextColor(0xff99dfcd);
+        caption.setTypeface(android.graphics.Typeface.MONOSPACE);
+        bar.addView(caption,new LinearLayout.LayoutParams(0,-2,1));
+        cOut.addView(bar);
         out = new TextView(this);
-        out.setTextSize(11.5f);
-        out.setTextColor(Ui.TEXT);
+        out.setTextSize(12f);
+
         out.setTypeface(android.graphics.Typeface.MONOSPACE);
         out.setTextIsSelectable(true);
         out.setLineSpacing(Ui.dp(this, 2), 1f);
-        String initVer = KernelUpgrade.installedVersion(this);
-        String initUrl = DshService.getUrl();
-        out.setText("[" + (Env.IS_SU ? "Tdsh—su 零 proot" : "Tdsh proot")
-                + " · 内核 " + (initVer == null ? "未检测到" : initVer)
-                + " · DSH " + (initUrl != null ? "运行中 " + initUrl : DshService.getState()) + "]\n"
-                + "可直接点下方常用命令测试，或输入任意 shell 命令执行。\n");
-        outScroll = new ScrollView(this);
+        out.setTextColor(0xffd7e4f5);
+        out.setText((Env.IS_SU ? "$HOME" : "/root") + "  ·  非交互模式  ·  限时 " + TIMEOUT_MS/1000 + " 秒\n"
+                + "修改容器前建议先停止 DSH。\n");
+        String url = DshService.getUrl();
+        if (url != null) out.append(url + "\n");
+        outScroll = Ui.logViewport(this);
         outScroll.addView(out);
         LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 320));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 236));
         outScroll.setLayoutParams(olp);
-        outScroll.setBackground(Ui.inputBg(this));
-        int p = Ui.dp(this, 10);
-        outScroll.setPadding(p, p, p, p);
+        outScroll.setSmoothScrollingEnabled(true);
+        outScroll.setPadding(0,0,Ui.dp(this,6),0);
         cOut.addView(outScroll);
-        cOut.addView(Ui.button(this, "复制输出", false, v -> {
+        bar.addView(logAction("📋","复制输出", v -> {
             android.content.ClipboardManager cm = (android.content.ClipboardManager)
                     getSystemService(CLIPBOARD_SERVICE);
             cm.setPrimaryClip(android.content.ClipData.newPlainText("terminal", out.getText()));
             Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
         }));
-        cOut.addView(Ui.button(this, "清屏", false, v -> out.setText("")));
+        bar.addView(logAction("close","清屏", v -> out.setText("")));
         root.addView(cOut);
 
         // ── 输入 ──
-        LinearLayout cIn = Ui.card(this, "命令", null);
+        LinearLayout cIn = Ui.card(this,null,null);
+        cIn.setOrientation(LinearLayout.HORIZONTAL);
+        cIn.setGravity(Gravity.CENTER_VERTICAL);
+        cIn.setBaselineAligned(false);
+        int pad = Ui.dp(this,5);
+        cIn.setPadding(pad,pad,pad,pad);
         input = new EditText(this);
         input.setHint(Env.IS_SU ? "例如：ls -la \"$HOME\"" : "例如：ls -la /root");
         input.setTextSize(13f);
         input.setTextColor(Ui.TEXT);
         input.setHintTextColor(Ui.SUB);
-        input.setBackground(Ui.inputBg(this));      // 底色随主题（原来吃系统默认下划线）
+        Ui.styleInput(input);      // 底色随主题（原来吃系统默认下划线）
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         input.setTypeface(android.graphics.Typeface.MONOSPACE);
         input.setImeOptions(EditorInfo.IME_ACTION_GO);
@@ -152,7 +158,10 @@ public class TerminalActivity extends Activity {
             if (actionId == EditorInfo.IME_ACTION_GO) { run(input.getText().toString()); return true; }
             return false;
         });
-        cIn.addView(input);
+        input.setSingleLine(true);
+        input.setBackground(null);
+        input.setPadding(pad,0,pad,0);
+        cIn.addView(input,new LinearLayout.LayoutParams(0,-2,1));
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
         btns.setGravity(Gravity.CENTER_VERTICAL);
@@ -175,22 +184,72 @@ public class TerminalActivity extends Activity {
             }
         });
         btns.addView(stop);
-        cIn.addView(btns);
+        for (int i=0;i<btns.getChildCount();i++) {
+            TextView action = (TextView)btns.getChildAt(i);
+            action.setTextSize(12);
+            action.setPadding(pad,0,pad,0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2,-2);
+            lp.leftMargin = pad;
+            action.setMinWidth(Ui.dp(this,44));
+            action.setLayoutParams(lp);
+        }
+        cIn.addView(btns,new LinearLayout.LayoutParams(-2,-2));
         root.addView(cIn);
 
         // ── 常用命令 ──
-        LinearLayout cQ = Ui.card(this, "常用", null);
+        android.widget.HorizontalScrollView quick = new android.widget.HorizontalScrollView(this);
+        quick.setHorizontalScrollBarEnabled(false);
+        LinearLayout cQ = new LinearLayout(this);
+        quick.addView(cQ);
         for (String[] q : QUICK) {
-            cQ.addView(Ui.row(this, q[0], q[1], v -> {
+            TextView shortcut = Ui.inlineButton(this,q[0],false,v -> {
                 input.setText(q[2]);
                 input.setSelection(input.getText().length());
                 run(q[2]);
-            }));
+            });
+            shortcut.setContentDescription(q[0]+"，"+q[1]);
+            shortcut.setPadding(pad*3,0,pad*3,0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2,-2);
+            lp.rightMargin = pad;
+            cQ.addView(shortcut,lp);
         }
-        root.addView(cQ);
+        root.addView(quick);
     }
 
-    /** 一排"点一下就懂"的常用命令：名字 / 说明 / 实际命令。 */
+    private TextView service;
+    private final Runnable statusTick = new Runnable() {
+        @Override public void run() {
+            boolean up = DshService.isAlive() && DshService.getUrl()!=null && !DshService.isUserStopped(TerminalActivity.this);
+            String label = up ? "DSH 运行中" : "DSH " + DshService.getState();
+            if (!label.contentEquals(service.getText())) Ui.stylePill(service,label,up ? Ui.ok() : Ui.SUB);
+            ui.postDelayed(this,2000);
+        }
+    };
+
+    @Override protected void onStart() {
+        super.onStart();
+        statusTick.run();
+    }
+
+    @Override protected void onStop() {
+        ui.removeCallbacks(statusTick);
+        super.onStop();
+    }
+
+    private android.widget.ImageView logAction(String key,String label,android.view.View.OnClickListener click) {
+        android.widget.ImageView button = new android.widget.ImageView(this);
+        int side = Ui.dp(this,46);
+        button.setLayoutParams(new LinearLayout.LayoutParams(side,side));
+        int pad = Ui.dp(this,13);
+        button.setPadding(pad,pad,pad,pad);
+        button.setImageDrawable(new LineIcon(this,key,0xffb6cce8,20));
+        button.setContentDescription(label);
+        if (android.os.Build.VERSION.SDK_INT >= 26) button.setTooltipText(label);
+        button.setOnClickListener(click);
+        Ui.press(button,22);
+        return button;
+    }
+
     private static final String[][] QUICK = {
             {"容器版本", "node 与 DSH 内核版本", "node -v && dsh --version"},
             {"工作目录", "主目录里有什么", Env.IS_SU ? "ls -la \"$HOME\"" : "ls -la /root"},
@@ -228,7 +287,7 @@ public class TerminalActivity extends Activity {
                   + "不会动的：历史对话、API Key、你自己的文件和插件。\n"
                   + "动手前会先把历史对话备份到 " + Env.SHARED_DIR + "/backup/。\n\n"
                   + "不联网，一般 10~30 秒（最后会等 dsh 起来）。";
-        new AlertDialog.Builder(this)
+        Panels.alert(this)
                 .setTitle(deep ? "深度修复（内核也能修）" : "一键修复容器")
                 .setMessage(msg)
                 .setPositiveButton("开始", (d, w) -> doRepair(deep))
