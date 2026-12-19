@@ -1,292 +1,205 @@
-# DeepSeek Harness for Android
+<p align="center">
+  <img src="docs/img/showcase/hero-banner.jpg" alt="Tdsh — DeepSeek Harness for Android" width="840" />
+</p>
 
-**把 [DeepSeek Harness](https://github.com/deepseek-ai)（DSH）完整装进安卓手机里运行的 App。**
-
-装好之后 DSH 就跑在手机本地的一个 Linux 容器里 —— 不需要电脑、不需要服务器、不需要 root。
-
-> [!TIP]
-> ### ⚡ 极速尝鲜：独立测试版 **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)** 已单开仓库！
-> 想要 **0 proot、零 Ubuntu 容器、约 3 秒级冷启动秒开**？欢迎体验全新极速架构分支 **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)**：
-> - **0 proot 原生直跑**：内置 Android 补丁版精简 arm64 glibc 直接运行 Node 24 与 DSH，彻底告别 proot / ptrace 拦截开销，响应更快、发热更低；
-> - **秒级冷启动**：跳过传统 Linux 容器层与开屏动画，冷启动实测约 **3 秒直达对话界面**；
-> - **同机并存互不干扰**：独立包名、独立端口与独立存储目录，可与本正式版 Tdsh 同时安装使用，**不会覆盖正式版任何数据与会话**。
-> 👉 前往下载与体验：**https://github.com/Tongyu3/Tdsh-su**（[Releases 下载页](https://github.com/Tongyu3/Tdsh-su/releases)）
-
-> ### ⚠️ 非官方声明
-> 本项目是**第三方非官方封装**，与 DeepSeek **没有任何隶属、合作或背书关系**。
-> "DeepSeek"、"DeepSeek Harness" 等名称归其权利人所有，此处仅用于说明兼容对象。
-> 本项目按 MIT 发布，**不提供任何担保**，请自行判断风险。
+<h1 align="center">Tdsh · DeepSeek Harness for Android</h1>
 
 <p align="center">
-  <img src="docs/img/03-workspace.png" width="240">
-  <img src="docs/img/05-allowlist.png" width="240">
+  <strong>把 <a href="https://github.com/deepseek-ai">DeepSeek Harness</a>（DSH）完整装进安卓手机里运行的开源本地工作台</strong><br/>
+  免 Root · 免电脑 · 免服务器 · 随包支持 <code>DSH 0.3.0-rc.4</code> + <code>Node v24.22.3</code> · 安装包仅约 <strong>19.3 MB</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Tongyu3/Tdsh-DSH-Mobile-Android-NO-ROOT/releases">
+    <img src="https://img.shields.io/badge/Tdsh-v0.4.10.6--r4-4f8cff?style=flat-square" alt="Tdsh Version" />
+  </a>
+  <a href="https://github.com/Tongyu3/Tdsh-su/releases">
+    <img src="https://img.shields.io/badge/Tdsh—su-v0.1.3--su--r4%20(零%20proot)-e2c28b?style=flat-square" alt="Tdsh-su Version" />
+  </a>
+  <img src="https://img.shields.io/badge/DSH%20Kernel-0.3.0--rc.4-82cba5?style=flat-square" alt="DSH Kernel" />
+  <img src="https://img.shields.io/badge/Android-7.0%2B%20(arm64--v8a)-2b3137?style=flat-square" alt="Android 7.0+" />
+  <img src="https://img.shields.io/badge/License-MIT-6e7681?style=flat-square" alt="MIT License" />
+</p>
+
+> [!TIP]
+> ### ⚡ 双版本选择：正式版 `Tdsh` vs 零 proot 极速版 **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)**
+> 想要摆脱 proot 系统调用开销、体验 **零 Ubuntu 容器、秒级冷启动**？欢迎同步体验独立极速分支 **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)**：
+> - **零 proot 原生直跑**：内置 4 MB 精简 arm64 glibc 2.39 + busybox，通过 `ld-linux-aarch64.so.1` 直接原速拉起 Node 24 与 DSH `0.3.0-rc.4`；
+> - **全套新体验同步**：同样具备全新宇宙极简原生 UI、120Hz 宇宙双模式与自定义 HTML 开屏、Service Worker 系统提醒、跨设备互联 `dsh-anywhere` 与私有目录免 Root 直读（SAF）；
+> - **同机并存互不覆盖**：独立包名（`com.dshmobile.su`）、独立端口（`3088 / 3199`）与独立共享目录（`/sdcard/.dsh-su`），可与正式版同时安装使用。
+> 👉 仓库与下载：**https://github.com/Tongyu3/Tdsh-su**（[Releases 下载页](https://github.com/Tongyu3/Tdsh-su/releases)）
+
+> [!IMPORTANT]
+> ### ⚠️ 非官方声明
+> 本项目是**第三方非官方安卓封装**，与 DeepSeek **没有任何隶属、合作或背书关系**。
+> "DeepSeek"、"DeepSeek Harness" 等名称归其权利人所有，此处仅用于说明兼容对象。
+> 本项目自研代码按 MIT 开源发布，**不提供任何担保**，请自行判断风险。
+
+---
+
+## 界面一览（`v0.4.10.6` 新版宇宙科技 UI）
+
+<p align="center">
+  <img src="docs/img/showcase/01-cosmic-splash.jpg" width="205" alt="120Hz 宇宙双模式开屏" />
+  <img src="docs/img/showcase/02-cosmic-ui.jpg" width="205" alt="全新重构手机权限页与动态品牌头" />
+  <img src="docs/img/showcase/03-plugin-market.jpg" width="205" alt="重构后的插件市场" />
+  <img src="docs/img/showcase/04-chat-dark.jpg" width="205" alt="真机深色主对话界面" />
+</p>
+
+<p align="center">
+  <sub>左起：120Hz 宇宙开屏动画 · 手机权限页与 120Hz 动态 OrbitView 品牌头 · 新版插件市场 · 真全屏深色对话实机截图</sub>
 </p>
 
 ---
 
 ## 这是什么
 
-一个把「proot + Ubuntu + Node.js + DSH + WebView」打包在一起的安卓 App：
+一个将「`proot` + `Ubuntu rootfs` + `Node v24.22.3` + `DSH 0.3.0-rc.4` + 定制移动端 WebView 与原生能力桥」打包进单个 APK 的本地 AI 工作台：
 
+```text
+┌─────────────────────────── Tdsh 安卓客户端 (免 Root) ───────────────────────────┐
+│  MainActivity (120Hz 宇宙 / 自定义 HTML 开屏 + WebView 真全屏 + 底部设置抽屉)    │
+│       │                                                                         │
+│       ├─► http://127.0.0.1:3080  (DSH 0.3.0-rc.4 Web UI + dsh-mobile-ui@1.0.13) │
+│       ├─► DshService 前台保活 + PureKernelInstall (纯 Java 零 SIGBUS 并发直装)   │
+│       │       └─ proot ── Ubuntu arm64 ── Node v24.22.3 + su-preload.cjs        │
+│       ├─► PhoneBridge (127.0.0.1:3099，随机 token 只读挂载)                      │
+│       │       └─ 无障碍/Shizuku 手机控制 · /notify · /splash · /net/resolve      │
+│       └─► 原子岛 & 底部语音气泡 (SenseVoice) · 本地离线 TTS (sherpa-onnx)       │
+└─────────────────────────────────────────────────────────────────────────────────┘
 ```
-┌─────────────────── 安卓 App (本仓库) ───────────────────┐
-│  MainActivity ── WebView ──► http://127.0.0.1:3080      │
-│       │                                                  │
-│       └─ DshService（前台服务，保活）                    │
-│              └─ proot ── Ubuntu rootfs ── Node ── dsh web│
-│                                                          │
-│  可选：无障碍服务 + 回环控制桥 → 让 agent 操作指定 App   │
-│  可选：本地 TTS（sherpa-onnx）→ 离线把回复念出来          │
-└──────────────────────────────────────────────────────────┘
-```
 
-**首次启动**会自动下载并解压约 150 MB（Ubuntu base + Node.js + `npm i -g @deepseek-ai/dsh`），
-大约 1~3 分钟。之后就是秒开。
+**首次启动**会自动下载并部署运行环境与最新 DSH `0.3.0-rc.4`（纯 Java 8 线程直装，彻底绕开 Android 16 / proot 下 `npm install` 的 `SIGBUS` 崩溃），约 1~3 分钟；之后热启动 `< 0.5s` 秒开，覆盖升级**不丢容器、不丢历史会话、不丢 API Key 与插件**。
 
-## 能力
+<p align="center">
+  <img src="docs/img/showcase/05-dual-edition.jpg" width="460" alt="Tdsh 正式版与 Tdsh—su 零 proot 极速版对比" />
+</p>
 
-- 完整 DSH Web UI，对话 / 工作区切换 / 会话管理
-- **附件**：图片、视频、音频、文档都能加进会话（从「最近 / 图片 / 相册 / 文件管理」哪个入口选都一样）
-- **语音朗读**：回复生成完自动念出来（输入框下面的小喇叭开关）。四种引擎可切 ——
-  **系统语音**（离线/免费/最快）、**本地模型**（手机自己跑开源 TTS，全程离线，见下）、
-  **云端 TTS**（OpenAI 兼容，如硅基流动 CosyVoice）、**自定义接口**（GPT-SoVITS / RVC 那类）
-- **本地 TTS 模型**：内置**纳西妲音色**（ZipVoice 零样本克隆，中英双语，点一下装好）；
-  也可以把自己的开源模型链接（`.tar.bz2` / `.zip`）粘进去，自动下载解包、自动认类型（VITS / Matcha / ZipVoice）。
-  推理只在你按朗读时才占 CPU、只用 2 个核心、念完 3 分钟把模型卸出内存 —— 不做常驻线程
-- 读写手机文件（`/sdcard` 即内部存储）
-- **右侧栏「手机文件」插件**：像文件管理器一样浏览手机存储，多选后一键把路径加进会话（只读，不删改你的文件）
-- **插件市场**：在手机上搜索、一键安装社区写的 DSH 插件
-- **插件自救**：装到与当前 DSH 不兼容的插件、界面进不去时，App 会**自动停用第三方插件并重启**，界面自己回来（可一键恢复）
-- **界面自愈**：白屏/断线自动恢复 —— 容器掉了会自动重连、界面渲染进程被系统回收会自动重建
-- **可选**：让 agent 操作你指定的 App（无障碍 + 白名单，名单外一律拒绝）
-- **无障碍守护**：厂商把无障碍开关关掉时自动写回（实测约 0.3 秒恢复，**无次数上限**）；
-  连「设置显示已开启、服务其实没绑上」这种也会认出来并强制重挂
-- **两种操作后端可切换**：无障碍（快）或 直接命令 / Shizuku（不被厂商策略影响）
-- **兼容老 WebView**：内置垫片补齐 `Iterator` / `AbortSignal.any` 等新 API
-- **手机与平板同一个包**：平板上会话列表常驻可见，本机设置入口一个不少
-- **内核一键升级**：在手机上检测并升级容器里的 DSH
-- **常驻服务**：给 CLIProxyAPI 这类本地代理配自启
-- **桌面图标 + 通知图标配色**：8 套可选
-- 全部离线自持：容器、Node、DSH 都在手机本地
+---
 
-## 限制（请先看这里）
+## 核心特性
 
-| 限制 | 说明 |
+### 1. 全新极简宇宙科技原生 UI & 开屏定制
+- **14 个原生页面全面重构**：引入 `OrbitView`、`LineIcon`、`Panels` 原生组件体系与 Michroma / Jost Light 融合字体，深空玄黑 / 暖纸白双主题无缝切换，全面重构「手机权限」「初始化启动终端」「32dp 圆角设置底部抽屉」以及手机控制、插件市场、容器终端、悬浮球与原子岛、内核升级、中转站、常驻服务、历史备份、虚拟屏、白名单、桌面图标与更新日志。
+- **120Hz 动态品牌头 & 宇宙双模式开屏**：`OrbitView` 与 `TdshSplashView` 均由 `Choreographer` 驱动（省电模式自动降帧、不可见自动停帧），支持「宇宙色彩 / 黑白简约」双风格切换与全屏实时预览。
+- **自定义 HTML 开屏（支持用户上传与 AI 现场编写）**：可在设置中上传任意单文件 `.html` 或一键生成内置 120Hz 星云示例；同时开放 `/splash` 控制桥与 `phone splash` 命令，**可直接在对话里让智能体按需求设计并修改开屏动画**。
+- **35+ 款自适应桌面图标**：默认采用居中校准的「宇宙航迹鲸鱼」，提供 3 款轨道鲸鱼变体及 30+ 款社区投稿图标（含「肥鱼」「暗夜鲸尾」等）。
+
+### 2. 专为手机打磨的 DSH 0.3.0 主界面体验
+- **真全屏与灵活显示选项**：默认全屏壁纸穿透状态栏零黑条，内置「顶部安全区」「隐藏状态栏」「前台常亮」开关；平板默认预留顶部安全区并保持宽屏侧栏常驻。
+- **丝滑手势与输入法优化**：支持**左半屏右滑呼出历史抽屉**；修复输入法弹出时点发送要按两次的问题，实现**一点直发**；点 `+` 选附件不再误弹软键盘；兼容老版本 WebView 垫片（修复 Chrome 104 等老内核空回复与设置页错位）。
+- **系统提醒与原生能力桥**：补齐 `window.Notification` 与页面侧 Service Worker 通知接口（支持 `dsh-notify-me` 发送/静默/按标签替换与关闭，点按直返应用）；开放免手势媒体播放与 `AudioContext` 自动唤醒（支持 DSH 0.3.0 官方朗读与语音输入）、`navigator.share` 分享桥与原生剪贴板兜底。
+
+### 3. 原子岛、静默语音气泡与离线语音朗读
+- **升级版原子岛（`HudOverlayService`）**：与悬浮球二选一互斥，单击即可在任意应用上方展开实时查看 AI 思考与工具流。
+- **任意界面长按静默语音下指令**：在其他 App 中长按原子岛或悬浮球，屏幕正下方弹出极简语音/文字气泡（全程不跳回主界面），支持硬件真麦收音 + SenseVoice 本地离线中文转写。
+- **四引擎语音朗读（TTS）**：支持系统语音、**本地离线开源模型**（`sherpa-onnx`：内置纳西妲 ZipVoice 零样本克隆音色，也可粘贴任意 VITS / Matcha / ZipVoice 链接导入，按需加载、用完 3 分钟自动卸载防发烫）、云端 OpenAI 兼容 TTS 与自定义 GPT-SoVITS 接口。
+
+### 4. 硬核底层自愈、数据安全与高阶扩展
+- **纯 Java 零 SIGBUS 内核引擎 + 自动热修补**：659 包精确锁表（3,084 条依赖边 0 冲突）8 线程直装 `DSH 0.3.0-rc.4` + 无损迁移 `Node v24.22.3`；内置 `dsh-system-prompt` 幂等 `order` 热修补与官方直连 DSML 异常工具标记兜底提示（发送「继续」即可重试，保留本地记录与工具审批）。
+- **自动修复、钩子体检与容器终端**：内置 11 项钩子体检、一键快速修复（不联网）、深度修复、历史对话一键打包备份/无损还原、退出黑匣子 `crash-last.log` 与熔断自动恢复；容器终端支持真实退出码、Node `fetch` 网络自检与一键中止；WebView 渲染进程退出时单独重建页面。
+- **网络与 DNS 加固**：容器 DNS 采用 `timeout:1 attempts:1`、支持「公共 DNS 优先」与宿主 `/net/resolve` 兜底，切网自动回收僵尸连接。
+- **权限边界清晰的手机控制与扩展**：无障碍（支持 4 秒自动重挂守护）或 Shizuku 直接命令双后端，严格白名单隔离；内置 20,524+ 插件市场与插件崩溃自动安全模式；支持可选的**手机感知 `/body/now`**（默认关闭，只读元数据）与**本地启动扩展**（默认关闭，支持 `~/.dsh/.env.user` 与 `~/.dsh/preload.user.cjs`）。
+
+---
+
+## 安装与文档
+
+普通用户直接前往 [**Releases**](../../releases) 下载最新的 `Tdsh-*.apk`，传到手机点击安装即可（同签名直接覆盖升级，保留全部数据）。
+
+| 文档 | 内容说明 |
 |---|---|
-| **仅 arm64** | 只带了 arm64 的 proot、Node 与 TTS 原生库 |
-| **Android 7.0+** | `minSdk 24` |
-| **安装包约 38 MB** | 0.4.8 之前是 6.9 MB，多出来的是本地 TTS 的原生推理库（ONNX Runtime + sherpa-onnx），不加就没法在手机上跑模型；只保留 arm64 |
-| **`targetSdk` 固定 28** | Android 10+ 的 W^X 禁止 targetSdk≥29 的应用执行自己数据目录里的二进制。这是硬要求，**因此永远无法上架 Google Play**，只能侧载 |
-| **QQ / 微信的界面读不出来** | 实测这两个 App 对 `uiautomator` 和无障碍**两条路都返回空树**（微信只有 407 字节的根节点），是它们自己屏蔽的。所以这两者目前无法自动化，其他 App 不受影响 |
-| **vivo / iQOO 会关无障碍** | 这类 App 一进前台，vivo 会把无障碍主开关置 0。App 会**自动补回**（见下），但补回后仍受上一条限制 |
-| **第三方插件可能与当前 DSH 不兼容** | 老插件（为 0.1.x 写的）会让界面起不来。App 会自动把可疑插件停掉并恢复界面，停用清单可在「手机权限 → 插件安全模式」里一键恢复 |
-| **本地 TTS 模型要单独下载** | 内置的纳西妲音色是「点安装时下载一次」（约 160 MB，含声码器），不下也能用系统语音 / 云端 TTS |
-| 首次启动需联网 | 约 150 MB，且需要自备 DeepSeek API Key |
+| [docs/安装与使用说明.md](docs/安装与使用说明.md) | 图文安装教程、vivo 超级守护处理、API Key 配置与常见问题排查 |
+| [docs/插件市场说明.md](docs/插件市场说明.md) | 插件搜索/安装/卸载、安全边界与插件安全模式自救 |
+| [docs/Shizuku授权教程.md](docs/Shizuku授权教程.md) | 免电脑完成 `WRITE_SECURE_SETTINGS` 一次性授权 |
+| [docs/第三方插件清单.md](docs/第三方插件清单.md) | 第三方插件清单与免责声明 |
+| [CHANGELOG.md](CHANGELOG.md) | 完整逐版本更新日志（`v0.1.x` → `v0.4.10.6-r4`） |
 
-### 关于无障碍守护需要的一次性授权
+### 限制与注意事项（安装前建议先看）
 
-要自动把无障碍开关写回去，需要 `WRITE_SECURE_SETTINGS`。它的保护级别带
-`development` 标志，因此**可以用 `pm grant` 单独授予一次，且永久有效**
-（写进 `packages.xml`，重启手机、更新 App 都不会掉）：
-
-```bash
-adb shell pm grant com.dshmobile.probe android.permission.WRITE_SECURE_SETTINGS
-```
-
-没有电脑的用户可以走 **Shizuku**（它以 shell 身份代跑这条命令），
-详见 [docs/Shizuku授权教程.md](docs/Shizuku授权教程.md)。
-
-> ⚠️ **任何 APK 都不可能"自带最高权限"** —— Shizuku 的权限来自 ADB 或 root，
-> 是从应用外部拿进来的。详见上面那份教程的开头。
->
-> 没有这个授权也能正常用，只是无障碍被关掉后需要手动去设置里重开。
-
-## 安装（普通用户）
-
-去 [**Releases**](../../releases) 下载最新的 `Tdsh-*.apk`，传到手机点击安装。
-
-详细的图文步骤（含 vivo「超级守护」怎么过、API Key 填在哪、工作区怎么选）见
-👉 **[docs/安装与使用说明.md](docs/安装与使用说明.md)**
-
-## 文档索引
-
-| 文档 | 给谁看 |
+| 项目 | 说明 |
 |---|---|
-| [docs/安装与使用说明.md](docs/安装与使用说明.md) | 普通用户：怎么装、怎么填 Key、常见问题（白屏 / 加不上附件 / 平板找不到设置…） |
-| [docs/插件市场说明.md](docs/插件市场说明.md) | 插件怎么装怎么卸、安全边界、插件安全模式 |
-| [docs/Shizuku授权教程.md](docs/Shizuku授权教程.md) | 没有电脑时怎么完成那一次授权 |
-| [docs/第三方插件清单.md](docs/第三方插件清单.md) | 第三方插件清单与免责声明（装之前建议看一眼） |
-| [CHANGELOG.md](CHANGELOG.md) | 每个版本到底改了什么（含真机验证记录） |
+| **架构与系统** | 仅 `arm64-v8a`，支持 Android 7.0+（`minSdk 24`） |
+| **安装包体积** | 约 **19.3 MB**（已通过 `useLegacyPackaging` 压缩 `sherpa-onnx` / ONNX Runtime 原生库，功能零删减） |
+| **`targetSdk` 固定 28** | Android 10+ 的 W^X 策略禁止 `targetSdk >= 29` 执行私有目录二进制（与 Termux 相同），因此只能侧载分发、无法上架 Google Play |
+| **微信 / QQ 自动化限制** | 这两款应用主动对无障碍与 `uiautomator` 屏蔽控件树；vivo/iQOO 厂商会强制关闭无障碍开关（完成一次性授权后 App 会自动补回，其他应用不受影响） |
+| **首次运行** | 需联网下载约 150 MB 运行环境与 DSH 内核，并自备 DeepSeek API Key（或中转站） |
+
+> **无障碍自动守护一次性授权命令**（重启与升级后永久有效；无电脑可按 [Shizuku 教程](docs/Shizuku授权教程.md) 操作）：
+> ```bash
+> adb shell pm grant com.dshmobile.probe android.permission.WRITE_SECURE_SETTINGS
+> ```
+
+---
 
 ## 从源码构建
 
-需要 **JDK 17** 和 Android SDK（`compileSdk 36`、`build-tools 36.0.0`）。
+需要 **JDK 17** 与 Android SDK（`compileSdk 36`、`build-tools 36.0.0`）。
 
 ```bash
 git clone https://github.com/Tongyu3/Tdsh-DSH-Mobile-Android-NO-ROOT.git
 cd Tdsh-DSH-Mobile-Android-NO-ROOT
 
-# 指向你的 Android SDK
+# 指定 Android SDK 路径
 echo "sdk.dir=/path/to/Android/Sdk" > local.properties
 
-# 打一个可分发（release 签名）的包
-./gradlew assembleRelease
-# 产物：app/build/outputs/apk/release/app-release.apk
+# 构建 Tdsh 正式版 Release APK
+./gradlew assembleTdshRelease
+# 产物：app/build/outputs/apk/tdsh/release/app-tdsh-release.apk
 ```
 
-> ⚠️ **0.4.9 起构建还差一个文件：`app/libs/sherpa-onnx.aar`（约 47 MB）不随仓库分发。**
-> 它是 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) v2.0.1 官方
-> `sherpa-onnx-v2.0.1-android.tar.bz2` 里的 `jniLibs`（只要 `arm64-v8a`）+ `classes.jar`
-> 打成的 AAR。缺这个文件时 Gradle 会在依赖解析阶段直接报错。
-> 只保留 arm64 才能把安装包压在 38 MB 左右。
+> [!NOTE]
+> - 构建本地语音模块需自行放入 `app/libs/sherpa-onnx.aar`（约 47 MB，由 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) v2.0.1 Android 官方包的 `arm64-v8a` `jniLibs` + `classes.jar` 组成，不随仓库分发）。
+> - 仓库不含任何签名密钥；如需自签发布包，请在项目根目录配置 `keystore.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`）。
+> - 中国大陆网络下 Gradle Wrapper 默认使用腾讯镜像，境外可按需改为官方 `services.gradle.org`。
 
-**发布签名**：仓库**不含**任何密钥。要出正式包，在项目根放一个 `keystore.properties`：
+### 核心源码目录速查
 
-```properties
-storeFile=release.keystore
-storePassword=你的口令
-keyAlias=dshmobile
-keyPassword=你的口令
-```
-
-没有这个文件也能构建，只是 release 包不会被签名（等同于未签名包）。
-
-> `debug` 与 `release` 共用同一签名配置，所以两者可以互相覆盖安装、不会清空 App 数据
-> （方便排查界面问题）。详见 `app/build.gradle`。
-
-### 中国大陆用户
-
-Gradle wrapper 默认指向腾讯镜像（`mirrors.cloud.tencent.com`），开箱可用。
-境外用户若觉得慢，改 `gradle/wrapper/gradle-wrapper.properties` 里的 `distributionUrl`
-为 `https://services.gradle.org/distributions/gradle-8.14.5-bin.zip` 即可。
-
-### 目录说明
-
-| 路径 | 作用 |
+| 路径 | 职责 |
 |---|---|
-| `app/src/main/java/.../Env.java` | 容器环境：proot 参数、挂载、DSH 启动命令、自带的 DSH 插件安装 |
-| `app/src/main/java/.../DshService.java` | 前台服务 + 监督循环（容器挂了会自己拉起来） |
-| `app/src/main/java/.../MainActivity.java` | WebView、自检、附件选择、界面自愈、JS 桥 |
-| `app/src/main/java/.../Attach.java` | 附件：从系统选择器拿到内容 → 拷进 cache → 交给 WebView |
-| `app/src/main/java/.../PhonePermActivity.java` | 「手机权限」大类（白名单 / 插件市场 / 安全模式 / 复制运行日志…） |
-| `app/src/main/java/.../PhoneBridge.java` | 手机控制回环桥（token + 白名单） |
-| `app/src/main/java/.../DshAccessibilityService.java` | 无障碍服务（动作 + 界面树） |
-| `app/src/main/java/.../Priv.java` | 无障碍开关的读/写/重绑（自愈的能力层） |
-| `app/src/main/java/.../A11yGuard.java` | 无障碍守护看门狗（事件驱动 + 轮询，含「设置开着但没绑上」的识别与重挂） |
-| `app/src/main/java/.../ShizukuBridge.java` | Shizuku 客户端（权限流 + 执行入口） |
-| `app/src/main/java/.../ShellUserService.java` | 以 shell 身份跑在独立进程里的命令服务 |
-| `app/src/main/aidl/.../IShellService.aidl` | 上面那个服务的接口（`destroy()` 事务码必须是 16777114） |
-| `app/src/main/java/.../ShellControl.java` | 「直接命令」后端（`uiautomator dump` + `input`，不依赖无障碍） |
-| `app/src/main/java/.../BallStage.java` | 悬浮球气泡的「阶段判定」纯逻辑类（带 PC 端离线自测） |
-| `app/src/main/java/.../AutoBall.java` | 悬浮球的进程/CPU 采样与热力判据 |
-| `app/src/main/java/.../Tts.java` | 语音朗读调度：系统语音 / 云端 / 自定义接口 / 交给本地引擎 |
-| `app/src/main/java/.../TtsLocal.java` | 本地 TTS 推理（sherpa-onnx `OfflineTts` + AudioTrack 播放，按需加载、用完卸载） |
-| `app/src/main/java/.../TtsModels.java` | 本地模型的下载 / 解包 / 类型识别 / 清单，以及内置纳西妲参考音色 |
-| **`plugin/dsh-phone/`** | 自带插件「手机控制」的源码（打包成 tgz 放进 APK） |
-| **`plugin/dsh-phone-files/`** | 自带插件「手机文件」的源码（右侧栏文件浏览） |
-| **`plugin/dsh-tts/`** | 自带插件「语音朗读」的源码（设置面板 + 本地模型管理，`plugin/dsh-tts-1.1.0.tgz`） |
-| **`tools/patch.js`** | **前端补丁的源文件**（构建时自动同步成 `app/src/main/assets/dsh-mobile.js`） |
-| **`app/src/main/assets/webview-shim.js`** | **WebView 兼容垫片**（补齐 `Iterator` / `AbortSignal.any` 等新 API） |
-| `app/src/main/assets/nahida.wav` | 内置的纳西妲参考音色（8 秒，ZipVoice 零样本克隆用） |
-| `app/libs/sherpa-onnx.aar` | 本地 TTS 的原生推理库（**不随仓库分发**，见上） |
-| `tools/cdp.mjs` | 用 Chrome DevTools 协议在 PC 上调试 WebView 的小工具（`--crash` 可用来验证渲染进程自愈） |
-| `tools/make-source-package.ps1` | 重新生成可上传的源码包 |
-| `tools/make-share-package.ps1` | 生成"分享包"（APK + 三份说明 + 截图 + Shizuku，发给朋友用的整包） |
+| `app/src/main/java/.../Env.java` / `DshService.java` | proot 容器环境、前台监督保活、插件部署与端口路由 |
+| `app/src/main/java/.../PureKernelInstall.java` / `KernelUpgrade.java` | 纯 Java 零 SIGBUS 659 包并发安装器、DSH `0.3.0-rc.4` 清单与热修补 |
+| `app/src/main/java/.../ContainerRepair.java` / `Hooks.java` / `Healthy.java` | 自动修复、11 项钩子体检、配置健康快照与黑匣子熔断 |
+| `app/src/main/java/.../MainActivity.java` / `PhoneBridge.java` | 真全屏 WebView、Service Worker/通知桥、`/splash` 与本机控制桥 |
+| `app/src/main/java/.../Ui.java` / `OrbitView.java` / `LineIcon.java` / `Panels.java` | 宇宙极简原生 UI 组件库、120Hz 动态品牌头与 32dp 底部设置抽屉 |
+| `app/src/main/java/.../TdshSplashView.java` / `CustomSplash.java` / `CustomSplashView.java` | 120Hz 宇宙双模式开屏与自定义 HTML 开屏引擎 |
+| `app/src/main/java/.../HudOverlayService.java` / `VoiceCommandOverlay.java` | 原子岛实时思考浮窗与任意界面长按底部语音气泡 |
+| `app/src/main/java/.../Tts.java` / `TtsLocal.java` / `TtsModels.java` | 四引擎朗读与 `sherpa-onnx` 本地离线语音推理 |
+| `tools/patch.js` & `app/src/main/assets/webview-shim.js` | 移动端前端适配补丁真源与老 WebView / 0.3.0 垫片 |
+| `plugin/` | 随包开源插件源码（`dsh-mobile-ui`、`dsh-phone`、`dsh-phone-files`、`dsh-tts`、`dsh-vscreen` 等） |
 
-> `tools/patch.js` 是**单一事实来源**：`app/src/main/assets/dsh-mobile.js` 由 Gradle 的
-> `syncMobilePatch` 任务在构建时自动生成，**不要直接改 assets 里那份**。
-> 补丁全部是注入式的，不修改容器里 DSH 的任何文件，所以 DSH 升级后依然有效。
+---
 
-> ⚠️ **`webview-shim.js` 必须在 `onPageStarted` 里真的注入进去。**
-> 它曾经因为注入语句漏掉变量而**长期没有生效**（文件在仓库里、编译无警告、
-> 只在老机器上表现为 `Iterator is not defined` / `AbortSignal.any is not a function`）。
-> 改动这段注入逻辑后，请用 `SIMULATE_OLD_WEBVIEW` 做一次对照实验：
-> 先删掉这些 API 复现故障，再确认垫片能把它们补回来。
-> 正式构建前 `SIMULATE_OLD_WEBVIEW` 必须复位为空字符串。
+## 隐私与安全边界
 
-## 改名（去掉品牌）
-
-只需要改一行 `app/src/main/res/values/strings.xml`：
-
-```xml
-<string name="app_name">DSH Mobile</string>
-```
-
-改显示名不影响包名，因此不会导致容器里的 rootfs / Node / DSH 需要重装。
-
-## 隐私与安全
-
-这个 App 要的权限看着吓人，所以说清楚它到底做什么：
-
-| 权限/能力 | 用途 | 边界 |
-|---|---|---|
-| 存储读写 | 容器通过 proot 绑定 `/storage/emulated/0`，才能读写你的文件 | 只访问你指定路径；App 不主动上传任何文件 |
-| 无障碍 | 让 agent 读取界面并点击 | **只对你自己勾选的白名单应用生效**；名单外连界面树都读不到 |
-| 前台服务 | 让容器在后台存活 | 通知栏常驻 |
-| 联网（仅在你点「朗读」且选本地模型时） | 下载 TTS 模型文件 | 模型跑在手机本地，**朗读内容不出设备**；只有下载模型时才联网 |
-
-- **API Key 只存在手机本地的 App 私有目录**，由 App 作为环境变量传给容器里的 DSH，
-  最终由 DSH 直接请求 `api.deepseek.com`。本项目没有任何自有服务器，代码可自行审计。
-- 控制桥只监听 `127.0.0.1:3099`，需带随机 token；token 通过**只读绑定**进容器，
-  不放共享存储（否则其他 App 能读到）。
-- 不 root、不改系统设置。
+- **本地直连，无自建中转服务器**：API Key 仅保存在 App 私有目录（`0600`），由本地容器内 DSH 直接请求目标模型接口；共享目录日志与 `surface.md/json` 自动脱敏。
+- **控制桥最小权限**：仅监听回环地址 `127.0.0.1:3099`，强制随机 token 校验（只读挂载进容器，不落共享存储）。
+- **显式授权开关**：无障碍严格受限于手动勾选的白名单应用；「手机感知 `/body/now`」与「本地启动扩展」均默认关闭。
 
 ## 许可证
 
-- 本仓库自身代码：**MIT**，见 [LICENSE](LICENSE)
-- 打包进 APK 的第三方二进制（**proot 为 GPLv2**、**sherpa-onnx / ONNX Runtime 为 Apache-2.0** 等）：
-  见 [THIRD-PARTY.md](THIRD-PARTY.md) 与 [LICENSES/](LICENSES/)
+- 本仓库自研代码：**MIT**，见 [LICENSE](LICENSE)
+- 随包第三方二进制（**proot 为 GPLv2**、**sherpa-onnx / ONNX Runtime 为 Apache-2.0** 等）：见 [THIRD-PARTY.md](THIRD-PARTY.md) 与 [LICENSES/](LICENSES/)
 
 ---
 
 # English
 
-**Run [DeepSeek Harness](https://github.com/deepseek-ai) (DSH) entirely on an Android phone.**
-No PC, no server, no root — DSH runs inside a local Linux container (proot + Ubuntu + Node.js)
-and its web UI is shown in a WebView.
+**Run [DeepSeek Harness](https://github.com/deepseek-ai) (DSH) natively on an Android phone — no PC, no server, no root.**
 
-> ### ⚠️ Unofficial
-> This is a **third-party, unofficial packaging**. It is **not affiliated with, endorsed by,
-> or connected to DeepSeek** in any way. "DeepSeek" and "DeepSeek Harness" are trademarks of
-> their respective owners and are used here only to describe what this app runs.
-> Provided as-is, **with no warranty**.
+> **⚠️ Unofficial:** This is an independent, unofficial Android packaging and is **not affiliated with, endorsed by, or connected to DeepSeek**. Provided as-is under MIT with no warranty.
 
-**Requirements:** arm64 device, Android 7.0+, ~150 MB free space, your own DeepSeek API key.
-On first launch the app downloads and unpacks Ubuntu base + Node.js + DSH (~1–3 min).
-
-**Highlights:** full DSH web UI · attachments (images / video / docs) · a built-in
-"phone files" tab in the right sidebar · plugin marketplace · **self-healing UI**
-(reconnects when the container dies, rebuilds the renderer when Android reclaims it) ·
-**auto-recovers from incompatible plugins** by disabling them and restarting ·
-optional app automation behind an allow-list · accessibility self-repair on vivo/iQOO ·
-**read-aloud TTS** with four engines — system voice, **fully on-device models**
-(sherpa-onnx: VITS / Matcha / ZipVoice zero-shot cloning, a bundled Nahida voice, or any
-open model you paste a link to), OpenAI-compatible cloud TTS, or a custom GPT-SoVITS-style
-endpoint · phone and tablet share one APK.
-
-**Install:** grab the latest APK from [Releases](../../releases).
-See [docs/安装与使用说明.md](docs/安装与使用说明.md) for a step-by-step guide (screenshots included).
-
-**Build:**
-
-```bash
-echo "sdk.dir=/path/to/Android/Sdk" > local.properties
-./gradlew assembleRelease
-```
-
-> Note: since 0.4.9 the build also needs `app/libs/sherpa-onnx.aar` (~47 MB, arm64 only),
-> which is **not** committed — see the Chinese section above for how to assemble it from the
-> official sherpa-onnx v2.0.1 Android package.
-
-**Known limitations:**
-
-- `targetSdk` is pinned to **28** on purpose — Android 10+ W^X forbids apps with
-  `targetSdk >= 29` from executing binaries in their own data directory (Termux does the same).
-  Consequence: **this app can never ship on Google Play**, sideload only.
-- On **vivo/iQOO**, the system force-disables accessibility services when QQ/WeChat come to the
-  foreground (anti-fraud policy), so those two apps can't be automated there. Other apps are fine.
-- arm64 only. The APK is ~38 MB since on-device TTS was added (native inference libs).
-
-**License:** MIT for this repository's own code; bundled third-party binaries
-(**proot is GPLv2**, **sherpa-onnx / ONNX Runtime are Apache-2.0**) are covered in
-[THIRD-PARTY.md](THIRD-PARTY.md).
+- **Latest Release:** `Tdsh v0.4.10.6-r4` (`arm64-v8a`, Android 7.0+, **~19.3 MB** APK) bundling **`DSH 0.3.0-rc.4`** and **`Node v24.22.3`**.
+- **Zero-proot Edition:** Looking for instant startup without proot/Ubuntu? Check out the sibling repo **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)** (`v0.1.3-su-r4`), which runs Node 24 + DSH directly on a 4 MB patched arm64 glibc and coexists cleanly alongside Tdsh.
+- **Highlights:**
+  - **Redesigned Cosmic Minimalist Native UI** across all 14 native screens, animated 120Hz `OrbitView` header, 32dp rounded bottom settings drawer, dark/light themes, and 35+ adaptive launcher icons.
+  - **120Hz Dual-Mode & Custom HTML Splash:** upload your own `.html` splash animation or ask the in-app AI agent to author/edit it via `phone splash`.
+  - **Pure-Java Zero-SIGBUS Kernel Installer:** bypasses Android 16 / proot `npm install` `SIGBUS` crashes with a verified 659-package lock manifest, atomic swap, DSML/order hotfixes, 11-point hook health checks, and one-tap conversation backup/restore.
+  - **Mobile-First Chat & Overlays:** edge-to-edge fullscreen (zero black bar), left-edge swipe history drawer, 1-tap send while IME is open, Service Worker & `window.Notification` bridge (`dsh-notify-me`), Atomic Island live thinking overlay, silent bottom voice bubble (SenseVoice offline ASR), and 4-engine TTS (`sherpa-onnx` on-device models included).
+- **Install:** Download `Tdsh-*.apk` from [Releases](../../releases).
+- **Build:**
+  ```bash
+  echo "sdk.dir=/path/to/Android/Sdk" > local.properties
+  ./gradlew assembleTdshRelease
+  ```
+  *(Place arm64 `app/libs/sherpa-onnx.aar` from official sherpa-onnx v2.0.1 before building; `targetSdk` is intentionally pinned to **28** due to Android 10+ W^X restrictions, sideload only.)*
