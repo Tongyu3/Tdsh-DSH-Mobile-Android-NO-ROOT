@@ -1062,6 +1062,198 @@ if (IS_BARE) {
   } catch (_e) {}
 })();
 
+// Official DSH Messages only. Install before the su HUD tee so both readers
+// see the same text. Never interpret model text as a tool or replay a request.
+(function guardMessages() {
+  if (typeof globalThis.fetch !== 'function' || typeof TransformStream !== 'function') return;
+  const send = globalThis.fetch.bind(globalThis);
+  const endpoint = 'https://api.deepseek.com/anthropic/v1/messages';
+  const notice = '这段工具请求被模型写成了普通文字，其中的命令未执行。请发送“继续”，让模型重新调用工具。';
+  const recovery = 'The previous tool request was emitted as text and did not run. Use the provided tool interface for calls, never print call markup.';
+  const opens = ['<|DSML|tool_calls>', '<||DSML||tool_calls>'];
+  const close = /<\\?\/[|｜]{1,2}DSML[|｜]{1,2}tool_calls>/;
+  // Only a block beginning with both protocol tags qualifies. Fenced code,
+  // quoted examples, thinking, tool inputs and tool results stay untouched.
+  function classify(text) {
+    const start = text.slice(0, 384).trimStart().replace(/｜/g, '|');
+    for (const open of opens) {
+      const head = open.replace('tool_calls>', 'invoke');
+      if (open.startsWith(start)) return 'pending';
+      if (!start.startsWith(open)) continue;
+      const call = start.slice(open.length).trimStart();
+      if (head.startsWith(call)) return 'pending';
+      if (!call.startsWith(head)) return 'plain';
+      const attr = call.slice(head.length).trimStart();
+      if ('name='.startsWith(attr)) return 'pending';
+      return /^name=["']/.test(attr) ? 'leak' : 'plain';
+    }
+    return 'plain';
+  }
+
+  // Repair only the outgoing copy of old failed assistant turns. Do not edit
+  // the local transcript, the system prompt, user input or structured calls.
+  function prepare(init) {
+    if (!init || init.method !== 'POST' || typeof init.body !== 'string' ||
+        !Object.hasOwn(init.headers || {}, 'x-deepseek-harness-user-id') ||
+        !init.body.includes('"tools":[{')) return null;
+    // Normal requests may carry a long context or inline images. Avoid making
+    // a second copy of those unless the transcript needs inspection.
+    if (!init.body.includes('"stream":true')) return null;
+    if (!init.body.includes('DSML') && !init.body.includes(notice) &&
+        !init.body.includes('"tool_choice"')) return init;
+    const body = JSON.parse(init.body);
+    if (!body.stream || !body.tools?.length || body.tool_choice?.type === 'none' ||
+        !Array.isArray(body.messages)) return null;
+    const last = body.messages.findLast(m => m.role === 'user');
+    if (last?.content?.some(b => b.type === 'text' && b.text.includes('DSML'))) return null;
+    let changed = false;
+    for (const message of body.messages) {
+      if (message.role !== 'assistant' || !Array.isArray(message.content)) continue;
+      for (const block of message.content) {
+        if (block.type !== 'text' || typeof block.text !== 'string') continue;
+        if (block.text === notice) {
+          block.text = recovery;
+          changed = true;
+        } else if (classify(block.text) === 'leak') {
+          const end = close.exec(block.text);
+          if (!end || block.text.slice(end.index + end[0].length).trim()) continue;
+          block.text = recovery;
+          changed = true;
+        }
+      }
+    }
+    return changed ? { ...init, body: JSON.stringify(body) } : init;
+  }
+
+  function filter(body) {
+    const states = new Map();
+    // Keep only a possible opening prefix for each text block. Emit an empty
+    // delta while undecided so the adapter's idle watchdog still sees activity.
+    function inspect(event) {
+      const i = event.index;
+      if (event.type === 'content_block_start' && event.content_block?.type === 'text') {
+        states.set(i, { prefix: '', dropping: false, tail: '' });
+      }
+      const state = states.get(i);
+      if (!state) return;
+      if (event.type === 'content_block_stop') {
+        states.delete(i);
+        return state.prefix;
+      }
+      const part = event.type === 'content_block_start' ? event.content_block :
+        event.type === 'content_block_delta' && event.delta?.type === 'text_delta' ? event.delta : null;
+      if (!part || typeof part.text !== 'string') return;
+      let text = part.text;
+      if (!state.dropping) {
+        text = state.prefix + text;
+        state.prefix = '';
+        const kind = classify(text);
+        if (kind === 'pending' && text.length < 384) {
+          state.prefix = text;
+          part.text = '';
+          return;
+        }
+        if (kind !== 'leak') {
+          states.delete(i);
+          part.text = text;
+          return;
+        }
+        state.dropping = true;
+        part.text = notice;
+      } else {
+        part.text = '';
+      }
+      const scan = state.tail + text;
+      const end = close.exec(scan);
+      if (end) {
+        part.text += scan.slice(end.index + end[0].length);
+        states.delete(i);
+      } else state.tail = scan.slice(-32);
+    }
+
+    let pending = '', skipLF = false, passthrough = false;
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    function frame(raw) {
+      if (!states.size && !raw.includes('content_block_start')) return raw;
+      const lines = raw.split('\n');
+      const data = lines.filter(line => line.startsWith('data:'));
+      let event;
+      try { event = JSON.parse(data.map(line => line.slice(5)).join('\n')); }
+      catch (_) { return raw; } // Original adapter reports malformed frames.
+      if (!event || !Number.isSafeInteger(event.index)) return raw;
+      const part = event.content_block || event.delta;
+      const previous = part?.text;
+      const flush = inspect(event);
+      if (flush) {
+        const delta = { type: 'content_block_delta', index: event.index, delta: { type: 'text_delta', text: flush } };
+        return 'event: content_block_delta\ndata: ' + JSON.stringify(delta) + '\n\n' + raw;
+      }
+      if (previous === part?.text) return raw;
+      let written = false;
+      return lines.flatMap(line => {
+        if (!line.startsWith('data:')) return [line];
+        if (written) return [];
+        written = true;
+        return ['data: ' + JSON.stringify(event)];
+      }).join('\n');
+    }
+
+    return body.pipeThrough(new TransformStream({
+      transform(bytes, controller) {
+        if (passthrough) return controller.enqueue(bytes);
+        let chunk = decoder.decode(bytes, { stream: true });
+        if (!chunk) return;
+        if (skipLF && chunk.startsWith('\n')) chunk = chunk.slice(1);
+        skipLF = chunk.endsWith('\r');
+        const offset = Math.max(0, pending.length - 1);
+        pending += chunk.replace(/\r\n?/g, '\n');
+        let start = 0, end = pending.indexOf('\n\n', offset);
+        while (end >= 0) {
+          controller.enqueue(encoder.encode(frame(pending.slice(start, end + 2))));
+          start = end + 2;
+          end = pending.indexOf('\n\n', start);
+        }
+        pending = pending.slice(start);
+        // Some gateways send single comment lines during long thinking pauses.
+        // Forward them immediately for the DSH idle watchdog.
+        if (pending.startsWith(':')) {
+          const comments = /^(?::[^\n]*\n)+/.exec(pending);
+          if (comments) {
+            controller.enqueue(encoder.encode(comments[0]));
+            pending = pending.slice(comments[0].length);
+          }
+        }
+        // Leave oversized or unterminated frames to the original adapter.
+        if (pending.length > 1024 * 1024) {
+          controller.enqueue(encoder.encode(pending + decoder.decode()));
+          pending = '';
+          states.clear();
+          passthrough = true;
+        }
+      },
+      flush(controller) {
+        const rest = pending + decoder.decode();
+        if (rest) controller.enqueue(encoder.encode(rest));
+      }
+    }));
+  }
+
+  globalThis.fetch = async function tdshMessages(input, init) {
+    if (input !== endpoint) return send(input, init);
+    let prepared;
+    try { prepared = prepare(init); } catch (_) { /* Unknown request shape: pass through. */ }
+    if (!prepared) return send(input, init);
+    const response = await send(input, prepared);
+    if (!response.ok || !response.body || !/^text\/event-stream\b/i.test(response.headers.get('content-type'))) return response;
+    const headers = new Headers(response.headers);
+    headers.delete('content-length');
+    headers.delete('content-encoding');
+    return new Response(filter(response.body), { status: response.status, statusText: response.statusText, headers });
+  };
+})();
+
+
 // ============================================================================
 // MODULE 4: FETCH BRIDGE REDIRECT + PASSIVE DSH THINKING STREAM TAP (Tdsh—su)
 // ============================================================================
@@ -1350,3 +1542,16 @@ if (IS_BARE) {
 try {
   mod.syncBuiltinESMExports();
 } catch (_e) {}
+
+// 仅主进程按需加载一次，子进程不继承开关。自定义脚本与随包脚本分离。
+if (process.env.TDSH_USER_PRELOAD === '1') {
+  delete process.env.TDSH_USER_PRELOAD;
+  const userFile = path.join(IS_BARE ? ROOTFS : '/', 'root/.dsh/preload.user.cjs');
+  try {
+    if (fs.existsSync(userFile) && fs.realpathSync(userFile) === userFile && fs.statSync(userFile).isFile()) {
+      require(userFile);
+    }
+  } catch (_e) {
+    console.warn('[Tdsh] 未能加载 ~/.dsh/preload.user.cjs，已跳过');
+  }
+}

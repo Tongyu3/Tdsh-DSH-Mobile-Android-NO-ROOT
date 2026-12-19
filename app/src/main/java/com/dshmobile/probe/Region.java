@@ -127,8 +127,8 @@ public final class Region {
      */
     public static String resolvConf(Context c) {
         return isCn(c)
-                ? "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n"
-                : "nameserver 8.8.8.8\nnameserver 1.1.1.1\nnameserver 223.5.5.5\n";
+                ? "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\noptions timeout:1 attempts:1\n"
+                : "nameserver 8.8.8.8\nnameserver 1.1.1.1\nnameserver 223.5.5.5\noptions timeout:1 attempts:1\n";
     }
 
     // ── 容器内 apt 源 ───────────────────────────────────────────

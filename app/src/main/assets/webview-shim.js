@@ -548,6 +548,63 @@
     def(g, 'Notification', AndroidNotification);
   });
 
+  // Android WebView 可注册 Service Worker，但通常缺少通知方法。只补本机页面缺失的能力。
+  // 使用作用域和 tag 替换同名通知。Android 通知栏不保存会话数据或审批内容作为标识。
+  (function () {
+    var bridge = g.DshAndroid, reg = g.ServiceWorkerRegistration;
+    if (!bridge || !reg || !reg.prototype || typeof bridge.showWorkerNotification !== 'function' ||
+        !g.location || !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(g.location.hostname)) return;
+    var proto = reg.prototype;
+    if (typeof proto.showNotification === 'function') return;
+    var notes = new Map(), serial = 0;
+    function scopeOf(registration) {
+      var scope = String(registration.scope || '');
+      if (scope.indexOf(g.location.origin + '/') !== 0) throw new Error('Invalid notification scope');
+      return scope;
+    }
+    function listActive() {
+      if (!notes.size) return;
+      var active = JSON.parse(String(bridge.activeWorkerKeys(JSON.stringify(Array.from(notes.keys())))));
+      if (Array.isArray(active)) {
+        notes.forEach(function (item, key) {
+          if (active.indexOf(key) < 0 && Date.now() - item.at > 1500) notes.delete(key);
+        });
+      }
+    }
+    def(proto, 'showNotification', function (title, options) {
+      var registration = this, opts = options || {};
+      return Promise.resolve().then(function () {
+        var scope = scopeOf(registration);
+        var tag = String(opts.tag == null ? '' : opts.tag);
+        var key = JSON.stringify([scope, tag, tag ? null : Date.now() + '-' + (++serial)]);
+        var note = { title: String(title), body: String(opts.body || ''), tag: tag,
+          data: opts.data, silent: !!opts.silent, close: function () {
+            var current = notes.get(key);
+            if (!current || current.note !== note) return;
+            bridge.closeWorkerNotification(key);
+            notes.delete(key);
+          } };
+        if (notes.size >= 48) listActive();
+        if (notes.size >= 96 && !notes.has(key)) throw new Error('Too many active notifications');
+        var result = String(bridge.showWorkerNotification(note.title, note.body, key, note.silent));
+        if (result.indexOf('OK:') !== 0) throw new Error(result || 'Notification failed');
+        notes.set(key, {scope: scope, note: note, at: Date.now()});
+      });
+    });
+    def(proto, 'getNotifications', function (filter) {
+      var registration = this;
+      return Promise.resolve().then(function () {
+        var scope = scopeOf(registration), result = [];
+        listActive();
+        notes.forEach(function (item) {
+          if (item.scope === scope && (!filter || !filter.tag || filter.tag === item.note.tag))
+            result.push(item.note);
+        });
+        return result;
+      });
+    });
+  })();
+
   // 2) Clipboard writeText 兜底 -> DshAndroid.copyText（解决 http://127.0.0.1 下远程登录链接/代码复制拒权）
   try {
     if (typeof navigator !== 'undefined' && g.DshAndroid && typeof g.DshAndroid.copyText === 'function') {

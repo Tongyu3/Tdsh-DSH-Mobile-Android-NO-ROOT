@@ -1284,6 +1284,30 @@ public class DshService extends Service {
         }
     }
 
+    static final String USER_EXTENSIONS = "local_startup_extensions";
+
+    // 只接受私有目录内的普通文件。值是字面量，不 source 文件，不把内容写入日志。
+    static void appendUserEnv(File base, java.util.List<String> env) {
+        File file = new File(base, "rootfs/root/.dsh/.env.user");
+        if (!file.isFile() || file.length() > 65536) return;
+        try {
+            if (!file.getCanonicalFile().equals(file.getAbsoluteFile())) return;
+            java.util.Set<String> keys = new java.util.HashSet<>();
+            for (String kv : env) {
+                int eq = kv.indexOf('=');
+                if (eq > 0) keys.add(kv.substring(0, eq));
+            }
+            for (String line : Env.readFileText(file).split("\\r?\\n")) {
+                int eq = line.indexOf('=');
+                if (eq <= 0 || line.indexOf('\0') >= 0) continue;
+                String name = line.substring(0, eq).trim();
+                if (!name.matches("[A-Za-z_][A-Za-z0-9_]*") || !keys.add(name)
+                        || name.matches("TDSH_.*|DSH_.*|LD_.*|UV_.*|NODE_OPTIONS|NODE_PATH|HOME|PATH|SHELL|BASH_ENV|ENV|DEEPSEEK_API_KEY")) continue;
+                env.add(name + "=" + line.substring(eq + 1).trim());
+            }
+        } catch (java.io.IOException ignored) { }
+    }
+
     private void startDsh() {
         try {
             sManualStartPending = false;
@@ -1474,6 +1498,10 @@ public class DshService extends Service {
             if (!relayEnv.isEmpty()) {
                 appendReport("  中转站密钥注入 " + relayEnv.size() + " 个（"
                         + Providers.load(this).size() + " 个自定义提供方）\n");
+            }
+            if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(USER_EXTENSIONS, false)) {
+                appendUserEnv(base, relayEnv);
+                relayEnv.add("TDSH_USER_PRELOAD=1");
             }
             // Node 24 在 proot/Android 上禁用 io_uring 并给 V8 堆设合理上限（合并进 NODE_OPTIONS，绝不覆盖 --require 预加载脚本）
             int heapMb = Math.max(1024, Math.min(3072, defaultMemLimitMb()));

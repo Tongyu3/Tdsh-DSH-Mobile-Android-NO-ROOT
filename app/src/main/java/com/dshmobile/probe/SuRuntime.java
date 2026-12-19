@@ -40,7 +40,6 @@ public final class SuRuntime {
 
     private static final String TAG = "TDSH_SU";
     private static final String BUNDLE_ASSET = "su-glibc-arm64.tgz";
-    private static final String PRELOAD_ASSET = "su-preload.cjs";
     private static final String MARKER_VERSION = "su-glibc-v2-android";
     private static final String PNPM_VERSION = "9.15.9";
     private static final String PNPM_TARBALL_PATH = "/pnpm/-/pnpm-" + PNPM_VERSION + ".tgz";
@@ -271,7 +270,7 @@ public final class SuRuntime {
         mkdirs(new File(rf, "bin"));
 
         // 总是同步最新版 su-preload.cjs，确保升级 APK 立即生效
-        copyAsset(ctx, PRELOAD_ASSET, preloadFile(base));
+        if (!Env.ensurePreload(ctx, base)) throw new java.io.IOException("同步预加载脚本失败");
 
         // 写 bin/bash、bin/node、bin/dsh 包装脚本（兼容外部脚本直接调用）
         writeWrappers(base);
@@ -674,17 +673,6 @@ public final class SuRuntime {
             }
         } catch (Throwable ignore) { }
         return false;
-    }
-
-    private static void copyAsset(Context ctx, String assetName, File dest) throws Exception {
-        File parent = dest.getParentFile();
-        if (parent != null) mkdirs(parent);
-        byte[] buf = new byte[16384];
-        try (InputStream in = ctx.getAssets().open(assetName);
-             FileOutputStream out = new FileOutputStream(dest)) {
-            int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        }
     }
 
     private static void writeUtf8(File f, String s) throws Exception {

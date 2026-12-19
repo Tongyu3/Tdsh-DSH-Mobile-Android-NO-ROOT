@@ -57,6 +57,8 @@ public final class NetworkEpochMonitor {
 
     private NetworkEpochMonitor() { }
 
+    static final String PUBLIC_FIRST = "dns_public_first";
+
     public static String dnsMode(Context c) {
         SharedPreferences sp = c.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE);
         String v = sp.getString(KEY_DNS_MODE, DNS_AUTO);
@@ -227,7 +229,7 @@ public final class NetworkEpochMonitor {
         return new ArrayList<>(ips);
     }
 
-    private static void writeResolvConf(Context ctx, File base, List<String> systemDns) {
+    private static synchronized void writeResolvConf(Context ctx, File base, List<String> systemDns) {
         try {
             File f = resolvFile(base);
             File parent = f.getParentFile();
@@ -235,29 +237,24 @@ public final class NetworkEpochMonitor {
                 //noinspection ResultOfMethodCallIgnored
                 parent.mkdirs();
             }
-            // glibc resolv.conf 最多只读前 3 条 nameserver（MAXNS=3）：
-            // 系统 DNS 最多占前 2 槽，确保第 3 槽必定是可靠的公共 DNS 兜底，避免运营商/VPN 异常 DNS 饿死所有解析。
+            // glibc 只采用前三个地址。默认保留系统优先（内网、VPN、DNS64），
+            // 用户选择公共优先时也为系统解析器留一个位置。
+            boolean publicFirst = ctx != null && ctx.getSharedPreferences(DshService.PREFS,
+                    Context.MODE_PRIVATE).getBoolean(PUBLIC_FIRST, false);
+            boolean cn = ctx == null || Region.isCn(ctx);
             Set<String> merged = new LinkedHashSet<>();
+            if (publicFirst) merged.add(cn ? "223.5.5.5" : "8.8.8.8");
             int sysCount = 0;
             for (String ip : systemDns) {
-                if (merged.add(ip) && ++sysCount >= 2) break;
+                if (merged.add(ip) && ++sysCount >= (publicFirst ? 1 : 2)) break;
             }
-            boolean cn = (ctx == null) || Region.isCn(ctx);
-            if (cn) {
-                merged.add("223.5.5.5");
-                merged.add("119.29.29.29");
-                merged.add("1.1.1.1");
-            } else {
-                merged.add("8.8.8.8");
-                merged.add("1.1.1.1");
-                merged.add("223.5.5.5");
-            }
+            merged.add(cn ? "223.5.5.5" : "8.8.8.8");
+            merged.add(cn ? "119.29.29.29" : "1.1.1.1");
+            merged.add(cn ? "1.1.1.1" : "223.5.5.5");
             StringBuilder sb = new StringBuilder();
-            int count = 0;
-            for (String ip : merged) {
-                sb.append("nameserver ").append(ip).append('\n');
-                if (++count >= 4) break;
-            }
+            for (String ip : merged) sb.append("nameserver ").append(ip).append('\n');
+            sb.append("options timeout:1 attempts:1\n");
+            if (f.isFile() && f.length() == sb.length() && sb.toString().equals(Env.readFileText(f))) return;
             atomicWrite(f, sb.toString());
         } catch (Throwable t) {
             Log.w(TAG, "写 resolv.conf 失败: " + t);

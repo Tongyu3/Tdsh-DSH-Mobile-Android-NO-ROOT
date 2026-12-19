@@ -1887,6 +1887,20 @@ public final class PhoneBridge {
      * 返回 {@code "OK:<id>"} 或 {@code "ERROR ..."}。
      */
     public static String postAppNotification(Context ctx, String title, String body, String tag) {
+        return postNotification(ctx, title, body, tag, null, false);
+    }
+
+    // 使用 Android 的 (tag, id) 二元组区分不同注册和同名通知。
+    private static final int WORKER_ID = 0x44550000;
+
+    private static String workerTag(String key) {
+        return java.util.UUID.nameUUIDFromBytes(key.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
+    static String postNotification(Context ctx, String title, String body, String tag,
+                                   String workerKey, boolean silent) {
+        if (workerKey != null && (workerKey.isEmpty() || workerKey.length() > 2048))
+            return "ERROR INVALID_KEY";
         try {
             android.app.NotificationManager nm = (android.app.NotificationManager)
                     ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1894,23 +1908,32 @@ public final class PhoneBridge {
             if (!nm.areNotificationsEnabled()) {
                 return "ERROR NOTIF_DISABLED";
             }
-            final String chId = "dsh_web_notify_v2";
+            final String chId = silent ? "dsh_web_silent" : "dsh_web_notify_v2";
             if (android.os.Build.VERSION.SDK_INT >= 26) {
+                if (silent) {
+                    android.app.NotificationChannel primary = nm.getNotificationChannel("dsh_web_notify_v2");
+                    if (primary != null && primary.getImportance() == android.app.NotificationManager.IMPORTANCE_NONE)
+                        return "ERROR CHANNEL_DISABLED";
+                }
                 android.app.NotificationChannel ch = nm.getNotificationChannel(chId);
                 if (ch == null) {
                     ch = new android.app.NotificationChannel(
-                            chId, "DSH 会话提醒",
-                            android.app.NotificationManager.IMPORTANCE_HIGH);
+                            chId, silent ? "DSH 静默提醒" : "DSH 会话提醒",
+                            silent ? android.app.NotificationManager.IMPORTANCE_LOW
+                                   : android.app.NotificationManager.IMPORTANCE_HIGH);
                     ch.setDescription("DSH 任务完成、审批请求与新消息提醒");
-                    ch.enableVibration(true);
+                    ch.enableVibration(!silent);
+                    if (silent) ch.setSound(null, null);
                     nm.createNotificationChannel(ch);
+                } else if (ch.getImportance() == android.app.NotificationManager.IMPORTANCE_NONE) {
+                    return "ERROR CHANNEL_DISABLED";
                 }
             }
             android.content.Intent tap = new android.content.Intent(ctx, MainActivity.class);
             tap.setFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                     | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
                     | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            int id = computeNotificationId(tag);
+            int id = workerKey == null ? computeNotificationId(tag) : WORKER_ID;
             android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
                     ctx, 2001 + (id & 0xFF), tap,
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
@@ -1929,7 +1952,7 @@ public final class PhoneBridge {
                     .setWhen(System.currentTimeMillis())
                     .setShowWhen(true)
                     .setContentIntent(pi);
-            if (android.os.Build.VERSION.SDK_INT < 26) {
+            if (!silent && android.os.Build.VERSION.SDK_INT < 26) {
                 //noinspection deprecation
                 nb.setPriority(android.app.Notification.PRIORITY_HIGH);
                 //noinspection deprecation
@@ -1944,12 +1967,41 @@ public final class PhoneBridge {
             if (safeBody.length() > 36) {
                 nb.setStyle(new android.app.Notification.BigTextStyle().bigText(safeBody));
             }
-            nm.notify(id, nb.build());
+            if (workerKey == null) nm.notify(id, nb.build());
+            else nm.notify(workerTag(workerKey), id, nb.build());
             return "OK:" + id;
         } catch (Throwable t) {
             Log.w(TAG, "postAppNotification 失败", t);
             return "ERROR " + t;
         }
+    }
+
+    static void cancelWorkerNotification(Context ctx, String key) {
+        if (key == null || key.isEmpty() || key.length() > 2048) return;
+        android.app.NotificationManager nm = (android.app.NotificationManager)
+                ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.cancel(workerTag(key), WORKER_ID);
+    }
+
+    // 仅返回调用者已知的标识，不把其他页面的 tag 或通知内容暴露给 JS。
+    static String activeWorkerKeys(Context ctx, String candidates) {
+        if (candidates == null || candidates.length() > 262144) return "null";
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager)
+                    ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return "null";
+            java.util.Set<String> active = new java.util.HashSet<>();
+            for (android.service.notification.StatusBarNotification n : nm.getActiveNotifications()) {
+                if (n.getId() == WORKER_ID && n.getTag() != null) active.add(n.getTag());
+            }
+            org.json.JSONArray requested = new org.json.JSONArray(candidates);
+            org.json.JSONArray keys = new org.json.JSONArray();
+            for (int i = 0; i < requested.length(); i++) {
+                String key = requested.optString(i, "");
+                if (active.contains(workerTag(key))) keys.put(key);
+            }
+            return keys.toString();
+        } catch (Exception ignored) { return "null"; }
     }
 
     /** 取消指定 tag 或数字 id 的通知。 */

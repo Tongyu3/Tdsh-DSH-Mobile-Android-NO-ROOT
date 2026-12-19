@@ -87,7 +87,10 @@ public class BallSettingsActivity extends Activity {
             if (err != null) {
                 Toast.makeText(this, err, Toast.LENGTH_LONG).show();
             } else {
-                Toast.makeText(this, "已切换为原子岛（悬浮球已关闭）", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, HudOverlayService.alwaysShow(this)
+                        ? "原子岛已开启，当前为常驻显示"
+                        : "原子岛仅在后台有任务时显示。想一直看见，请开启「常驻显示」。",
+                        Toast.LENGTH_LONG).show();
             }
             recreate();
         });
@@ -147,9 +150,9 @@ public class BallSettingsActivity extends Activity {
         final boolean always = HudOverlayService.alwaysShow(this);
         LinearLayout cShow = Ui.card(this, "显示时机", null);
         cShow.addView(Ui.toggle(this,always,
-                always ? "常驻显示" : "仅任务时显示（默认）",
+                "常驻显示",
                 always ? "空闲时也在顶部显示待命胶囊，方便微调位置"
-                       : "仅后台有任务或有 HUD 进度时浮现，空闲自动收起",
+                       : "已关闭。仅在后台有任务或进度时显示，回到应用或空闲时自动收起",
                 v -> {
                     HudOverlayService.setAlwaysShow(this, !always);
                     recreate();

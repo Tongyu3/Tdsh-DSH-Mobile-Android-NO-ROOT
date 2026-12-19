@@ -467,7 +467,7 @@ public final class Env {
      * 仅在缺失或字节长度变化时写入（~1 ms），供容器内 Node 启用双栈 DNS 兜底（宿主 /net/resolve）
      * 与切网僵尸连接回收（模块 1/4 在非裸机模式下自动跳过，不影响 proot 文件系统）。
      */
-    public static boolean ensurePreload(Context c, File base) {
+    public static synchronized boolean ensurePreload(Context c, File base) {
         try {
             File dst = new File(base, "rootfs/etc/su-preload.cjs");
             byte[] data;
@@ -789,7 +789,7 @@ public final class Env {
      *
      * @return false = 没写成（调用方退回 argv 注入）
      */
-    static boolean writeLaunchEnv(File base, java.util.List<String> pairs) {
+    static synchronized boolean writeLaunchEnv(File base, java.util.List<String> pairs) {
         try {
             File f = new File(base, "rootfs" + LAUNCH_ENV_GUEST);
             File dir = f.getParentFile();
@@ -805,6 +805,7 @@ public final class Env {
                   .append('\'').append(val.replace("'", "'\\''")).append('\'').append('\n');
             }
             if (sb.length() == 0) return false;
+            if (f.isFile() && f.length() <= 131072 && sb.toString().equals(readFileText(f))) return true;
             /*
              * 先写 .tmp 再 rename：同一个文件会被多条容器命令并发覆盖写，
              * 直接覆盖可能被正在启动的容器读到半截（少一行 export → 没 key → 401）。
@@ -1203,7 +1204,7 @@ public final class Env {
      * <p>兜底：插件没装/没加载时，App 仍会在 onPageFinished 里注入同一份补丁；
      * 两条路以 {@code window.__dshMobileUiActive} 互斥，不会重复注册监听器。
      */
-    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.12.tgz";
+    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.13.tgz";
     public static final String MOBILE_UI_NAME = "dsh-mobile-ui";
     /** Tdsh—su 专属：跨网端到端加密双向远程遥控插件（仅打包在 app/src/su/assets/，主版 tdsh 不包含）。 */
     public static final String ANYWHERE_TGZ = "dsh-anywhere-1.2.3.tgz";
@@ -1321,13 +1322,13 @@ public final class Env {
          * 1.0.0 因缺少 __ModuleLoader__ 包装崩溃后，许多机器的安全模式把 dsh-mobile-ui
          * 挪进了 .dsh-disabled 并写入停用名单，但 dependencies 仍指着 dsh-mobile-ui-1.0.0.tgz，
          * 导致升级新版后一直跳过解包、DSH 插件页永久显示「异常 / 包不可用」。
-         * 当新随包版本已更新且发现旧停用记录或旧 tgz 引用时，自动解除停用并覆盖安装新版。
+         * 只迁移已知的 1.0.0 坏包，保留用户对其余版本的停用选择。
          */
         java.util.List<String> off = new java.util.ArrayList<>(disabledBundles(c));
         org.json.JSONObject depsObj = o.optJSONObject("dependencies");
         if (off.contains(MOBILE_UI_NAME)) {
             String depSpec = depsObj == null ? "" : depsObj.optString(MOBILE_UI_NAME, "");
-            boolean staleUi = depSpec.isEmpty() || !depSpec.endsWith(MOBILE_UI_TGZ);
+            boolean staleUi = depSpec.endsWith("dsh-mobile-ui-1.0.0.tgz");
             if (staleUi) {
                 off.remove(MOBILE_UI_NAME);
                 setDisabled(c, off);
@@ -1340,7 +1341,7 @@ public final class Env {
             boolean offChanged = false;
             for (String[] spec : activePlugins) {
                 String tgzName = spec[0], pkgName = spec[1];
-                if (!off.contains(pkgName)) continue;
+                if (!off.contains(pkgName) || MOBILE_UI_NAME.equals(pkgName)) continue;
                 String depSpec = depsObj == null ? "" : depsObj.optString(pkgName, "");
                 boolean stale = depSpec.isEmpty() || !depSpec.endsWith(tgzName);
                 if (stale) {

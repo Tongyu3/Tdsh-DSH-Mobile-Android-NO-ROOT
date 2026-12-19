@@ -82,6 +82,18 @@ public final class CustomSplashView extends FrameLayout {
             webView.addJavascriptInterface(new SplashJsBridge(), "TdshSplash");
             webView.setWebViewClient(new WebViewClient() {
                 @Override
+                public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                    if (view == webView) {
+                        webView = null;
+                        pageLoaded = false;
+                        removeView(view);
+                        view.destroy();
+                        if (!stopped) mountFallback();
+                    }
+                    return true;
+                }
+
+                @Override
                 public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                     // 阻止自定义 HTML 跳离本地开屏页
                     return true;

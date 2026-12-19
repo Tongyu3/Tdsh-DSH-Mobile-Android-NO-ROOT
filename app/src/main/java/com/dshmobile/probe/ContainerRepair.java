@@ -229,7 +229,7 @@ public final class ContainerRepair {
             say(log, "⑤ DNS 与网络：✅ 已同步系统 DNS 与预加载（" + firstLine(Env.readFileText(resolvFile)) + "）");
         } else {
             String resolvTarget = Env.IS_SU ? "\"$TDSH_RESOLV_FILE\"" : "/etc/resolv.conf";
-            String dns = sh(app, "printf 'nameserver 223.5.5.5\\nnameserver 1.1.1.1\\n' > " + resolvTarget
+            String dns = sh(app, "printf 'nameserver 223.5.5.5\\nnameserver 1.1.1.1\\noptions timeout:1 attempts:1\\n' > " + resolvTarget
                     + " 2>/dev/null && echo DNS_FIXED || echo DNS_FAIL", T);
             if (dns != null && dns.contains("DNS_FIXED")) {
                 s.fixed++;

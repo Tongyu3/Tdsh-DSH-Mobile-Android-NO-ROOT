@@ -3792,7 +3792,6 @@ function patchDownloads() {
       } catch (e) { }
       var h = readStatusBarHeight(force);
       if (h <= 0) return 0;
-      if (window.innerWidth > window.innerHeight) return 0;
       return Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
     }
     W.__dshSetSafeTop = function (cssPx) {
@@ -3909,8 +3908,7 @@ function patchDownloads() {
           } else {
             var h = readStatusBarHeight(forceH);
             if (h > 0) {
-              var landscape = window.innerWidth > window.innerHeight;
-              var base = landscape ? 0 : Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
+              var base = Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
               px = base + 'px';
             }
           }

@@ -569,16 +569,20 @@ public class MainActivity extends Activity {
     /** 静默窗口内是否曾拦过 WebView 的文本输入连接（用于用户下次主动点输入框时重置 IMM）。 */
     private volatile boolean imeBlockedDuringSuppress = false;
 
-    /** 当前顶部安全区换算为 CSS px（状态栏与挖孔较大值，横屏为 0）。 */
+    // 沉浸模式仍避开物理挖孔。横屏平板也可能有顶部系统栏。
+    private volatile int cutoutTop;
+    private int effectiveTop() {
+        if (hideMainStatus()) return cutoutTop;
+        if (insTop > 0) return insTop;
+        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+        return id > 0 ? getResources().getDimensionPixelSize(id) : 0;
+    }
+
+    /** 当前顶部安全区换算为 CSS px。 */
     private int currentSafeTopCssPx() {
         try {
             android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-            if (dm != null && dm.widthPixels > dm.heightPixels) return 0;
-            int px = insTop;
-            if (px <= 0) {
-                int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
-                if (id > 0) px = getResources().getDimensionPixelSize(id);
-            }
+            int px = effectiveTop();
             float d = (dm != null && dm.density > 0f) ? dm.density : 1f;
             return Math.max(0, (int) Math.ceil(px / d));
         } catch (Throwable t) {
@@ -593,7 +597,7 @@ public class MainActivity extends Activity {
         if (c == null) return false;
         try {
             return c.getSharedPreferences(DshService.PREFS, MODE_PRIVATE)
-                    .getBoolean(PREF_TOP_SAFE_AREA, false);
+                    .getBoolean(PREF_TOP_SAFE_AREA, c.getResources().getConfiguration().smallestScreenWidthDp >= 600);
         } catch (Throwable t) {
             return false;
         }
@@ -646,16 +650,7 @@ public class MainActivity extends Activity {
      */
     private void applyContentPadding() {
         if (contentRoot == null) return;
-        int safeTop = insTop;
-        if (safeTop <= 0) {
-            try {
-                android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-                if (dm != null && dm.heightPixels >= dm.widthPixels) {
-                    int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
-                    if (id > 0) safeTop = getResources().getDimensionPixelSize(id);
-                }
-            } catch (Throwable ignore) { }
-        }
+        int safeTop = effectiveTop();
         int topPad = isTopSafeAreaMode(this) ? safeTop : 0;
         contentRoot.setPadding(0, topPad, 0, insBottom);
         // 默认真全屏壁纸模式下 contentRoot.paddingTop=0，但启动页与顶部状态栏卡片仍需严格避让状态栏与挖孔
@@ -742,9 +737,12 @@ public class MainActivity extends Activity {
                     int resId = getResources().getIdentifier("status_bar_height", "dimen", "android");
                     if (resId > 0) statusTop = getResources().getDimensionPixelSize(resId);
                 }
+                int prevCutout = cutoutTop;
+                cutoutTop = android.os.Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null
+                        ? insets.getDisplayCutout().getSafeInsetTop() : 0;
                 int prevTop = insTop;
                 insTop = Math.max(0, statusTop);
-                if (insTop != prevTop) syncSafeTopToWeb();
+                if (insTop != prevTop || prevCutout != cutoutTop) syncSafeTopToWeb();
                 if (imeNow && android.os.SystemClock.uptimeMillis() < imeSuppressUntil) {
                     // 处于点 `+` 菜单后的原生静默窗口：立刻压回软键盘且不把布局顶起
                     imeVisible = false;
@@ -768,31 +766,12 @@ public class MainActivity extends Activity {
             win.clearFlags(android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
             win.setStatusBarColor(android.graphics.Color.TRANSPARENT);
             win.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
-            /*
-             * 开屏结束 → **继续保持全屏沉浸**，不把排版交回系统。
-             *
-             * 上一版这里做了 setDecorFitsSystemWindows(true) + showStatusBarAfterSplash()，
-             * 结果两个问题：
-             *   ① 这个方法在服务就绪时就被调用，而 Tdsh 收尾动画还在播
-             *      → 动画期间状态栏"长"出来，把画面往下挤；
-             *   ② 系统把内容整体推到状态栏下方 114px，顶部留白过大。
-             * 现在只清 FLAG_LAYOUT_NO_LIMITS，并**再确保藏一次**状态栏，
-             * 防止别的路径把它放回来。
-             */
-            /*
-             * 进主页 → **状态栏回来**（透明），并保持 edge-to-edge。
-             *
-             * QQ / DeepSeek 的做法不是隐藏状态栏，也不是在原生侧垫一条 padding，而是：
-             *   · 状态栏常驻且透明；
-             *   · 页面自己的背景一直画到屏幕最顶（状态栏底下）——所以永远不会有接缝；
-             *   · 页面内容由网页自己让开状态栏（patch.js 里给 body 加 padding-top）。
-             * 这样原生侧不用算任何内边距，也不会出现“垫条颜色不对”。
-             */
+            // 始终保持边到边布局，状态栏可见性与安全区按用户设置处理。
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 win.setDecorFitsSystemWindows(false);
             }
             showStatusBarAfterSplash();
-            if (LOG_SHELL) android.util.Log.i("DSH_SPLASH", "窗口外观: edge-to-edge + 透明状态栏常驻");
+            if (LOG_SHELL) android.util.Log.i("DSH_SPLASH", "窗口外观: edge-to-edge, hideStatus=" + hideMainStatus());
         } catch (Throwable ignore) { }
     }
 
@@ -807,7 +786,7 @@ public class MainActivity extends Activity {
          */
         if (hasFocus) {
             try { applyCutoutInsets(getWindow().getDecorView()); } catch (Throwable ignore) { }
-            // 焦点回来时若开屏已收起，确保系统状态栏可见且图标明暗不丢（修复状态栏时间/电量偶发消失）
+            // 恢复用户选择的状态栏模式与图标明暗。
             if (splash == null || splash.getVisibility() != View.VISIBLE) {
                 showStatusBarAfterSplash();
                 applyStatusBarIconTint(nativeOrWebLight());
@@ -858,6 +837,10 @@ public class MainActivity extends Activity {
      * 所以主页那一条和页面同色，不会因为"藏过又出现"而闪一下白色横条。
      */
     private void showStatusBarAfterSplash() {
+        if (hideMainStatus()) {
+            hideStatusBarForSplash();
+            return;
+        }
         try {
             boolean lightBg = nativeOrWebLight();
             if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -1124,6 +1107,36 @@ public class MainActivity extends Activity {
 
     /** 当前窗口上有没有挂 {@code KEEP_SCREEN_ON}（只由 {@link #setKeepAwake} 改）。 */
     private boolean keepAwake;
+    private boolean resumedForDisplay;
+    private boolean bootAwake = true;
+    private static final String HIDE_STATUS = "hide_main_status_bar";
+    private static final String KEEP_SCREEN = "keep_main_screen_on";
+
+    private boolean hideMainStatus() {
+        return getSharedPreferences(DshService.PREFS, MODE_PRIVATE).getBoolean(HIDE_STATUS, false);
+    }
+
+    private void updateAwake() {
+        android.os.PowerManager power = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        setKeepAwake(resumedForDisplay && power != null && power.isInteractive()
+                && (bootAwake || getSharedPreferences(DshService.PREFS, MODE_PRIVATE)
+                        .getBoolean(KEEP_SCREEN, false)));
+    }
+
+    private void addPreferenceSwitch(LinearLayout group, String key, String label,
+            String hint, Runnable changed) {
+        android.content.SharedPreferences prefs = getSharedPreferences(DshService.PREFS, MODE_PRIVATE);
+        android.widget.Switch toggle = new android.widget.Switch(this);
+        toggle.setText(label);
+        Ui.styleSwitch(toggle);
+        toggle.setChecked(prefs.getBoolean(key, false));
+        toggle.setOnCheckedChangeListener((view, next) -> {
+            prefs.edit().putBoolean(key, next).apply();
+            if (changed != null) changed.run();
+        });
+        group.addView(toggle);
+        group.addView(Ui.hint(this, hint));
+    }
 
     /**
      * 息屏广播 —— 用户一按电源键就放手。
@@ -1142,6 +1155,7 @@ public class MainActivity extends Activity {
             if (intent == null) return;
             String act = intent.getAction();
             if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                if (webView != null) webView.setKeepScreenOn(false);
                 Log.i(TAG, "收到屏灭广播 → 放开 KEEP_SCREEN_ON");
                 setKeepAwake(false);
             } else if (android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED.equals(act)) {
@@ -1434,7 +1448,7 @@ public class MainActivity extends Activity {
          * 就绪、退后台、以及**用户一按电源键（ACTION_SCREEN_OFF）立刻放掉**。
          * 宁可长任务期间屏幕自己睡，也绝不跟系统的息屏打架。
          */
-        setKeepAwake(true);
+        // onResume 时再申请常亮，避免后台创建窗口时持有标志。
         /*
          * 息屏广播：用户按下电源键的那一刻，把常亮标志立刻撤掉。
          *
@@ -1682,6 +1696,160 @@ public class MainActivity extends Activity {
                 WebView.setWebContentsDebuggingEnabled(true);
             }
         } catch (Throwable ignore) { }
+        createMainWebView(stack);
+        /*
+         * ── 开屏秒显（快照）已撤掉 ──
+         *
+         * 2026-10-17 用户明确："别把动画删了"，并且给了更好的方案 ——
+         * 把开屏动画做成**真全屏**、让它收尾时直接盖掉 DSH 自己的"Loading plugins…"转圈，
+         * 这样既保留了动画，又不会有"等 11 秒"的空窗期。
+         *
+         * 快照那套和动画是抢同一块屏幕的两种方案，同时留着只会互相打架
+         * （实测：快照要么被日志面板盖住，要么把动画藏掉），所以整段撤除。
+         * captureSnapshot()/hideSnapshot() 仍保留为普通方法，但不再被调用。
+         */
+
+        /*
+         * ── WebView 预热 ──
+         *
+         * 建好 WebView 只代表 Java 对象存在，**渲染进程还没起来**（要等第一次导航）。
+         * 而 DSH 的 URL 要 7.6 秒后才拿得到，等于白白让渲染进程干等。
+         *
+         * 这里先灌一个空白页，把渲染进程提前拉起来；等服务就绪、真正 loadUrl 时，
+         * 只差一次网络+解析，省掉渲染进程冷启动的那 0.5~1 秒。
+         *
+         * 必须用 loadDataWithBaseURL(null, ...) 而不是 loadUrl("about:blank")：
+         * about:blank 会占住一次导航，个别 ROM 上还会让后面的真实 URL 排队。
+         */
+        try {
+            android.app.ActivityManager memory = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            android.app.ActivityManager.MemoryInfo info = new android.app.ActivityManager.MemoryInfo();
+            if (memory != null) memory.getMemoryInfo(info);
+            if (memory != null && !memory.isLowRamDevice() && !info.lowMemory && sRendererRecreateCount == 0) {
+                webView.loadDataWithBaseURL(null,
+                    "<html><head><meta name=viewport content='width=device-width'>"
+                  + "</head><body style='margin:0;background:transparent'></body></html>",
+                    "text/html", "utf-8", null);
+            }
+        } catch (Throwable ignore) { }
+
+        /*
+         * ── 真·全屏开屏 ──
+         *
+         * 把整块界面（工具条 + stack）包进一个窗口级 FrameLayout，再在最上层盖开屏。
+         * 这样开屏覆盖的是**整个窗口**，包括原来露在外面的顶部工具栏区域；
+         * DSH 自己那层"Loading plugins…"也被它压在下面，收尾时直接露出画好的页面，
+         * 中间不出现空白帧。
+         */
+        FrameLayout windowRoot = new FrameLayout(this);
+        windowRoot.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (splash != null) {
+            windowRoot.addView(splash, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        setContentView(windowRoot);
+        if (splash != null) uiHandler.postDelayed(splashTimeout,SPLASH_MAX_MS);
+        else restoreWindowChrome();
+
+        /*
+         * ★ 现在才真正开口要 120Hz。
+         *
+         * 必须在 setContentView 之后：之前设的 preferredRefreshRate 会随着
+         * 窗口属性重建被抹掉（真机踩过：写在 onCreate 开头，帧率纹丝不动）。
+         * 之后每帧什么时候送显由窗口决定，CSS 动画再快也顶不过这个上限。
+         */
+        HighFps.request(this, HighFps.WANT_Hz);
+        applyContentPadding();
+        syncLowPowerToWeb();
+        syncSafeTopToWeb();
+        if (pendingNotifPerm) {
+            pendingNotifPerm = false;
+            dispatchNotifPermToWeb(isAppNotificationsEnabled() ? "granted" : "denied");
+        }
+        if (splash == null || splash.getVisibility() != View.VISIBLE) {
+            showStatusBarAfterSplash();
+        }
+
+        /*
+         * 【系统栏：为什么这里**不做**任何内边距处理（2026-10-05 实测后撤掉）】
+         *
+         * 一度以为"平板/横屏下内容会被系统栏压住"，于是加过两版代码：
+         *   ① setOnApplyWindowInsetsListener + requestApplyInsets() —— 真机上监听器
+         *      **一次都没被回调**（同一时刻 onConfigurationChanged 是正常触发的，
+         *      所以不是日志/生命周期问题）；
+         *   ② 改读系统尺寸资源 status_bar_height / navigation_bar_height ——
+         *      getIdentifier 取不到（返回 0），而且没有明显收益。
+         *
+         * 撤回的真正理由是**实测事实**：`dumpsys window` 里我们的窗口是
+         * `Frames: frame=[0,0][1080,2376]`（与屏幕同尺寸），而截图（_archive\release-033.png）
+         * 显示状态栏与手势条都正常显示、界面内容完整。也就是说
+         * **系统在 targetSdk 28 下已经把内容区排好了，不需要我们再加内边距**。
+         *
+         * 按项目规矩："没验证的推断不加进代码"——加一层算不准的 padding
+         * 反而可能把本来正常的内容挤出去（那才是"修出新 bug"）。
+         * 下面这条结论要留着，免得下次再走一遍：
+         *   · 本项目**刻意不隐藏系统栏**（没有 SYSTEM_UI_FLAG_FULLSCREEN 一类调用）——
+         *     用户要能随时用系统的返回/主页/任务键；
+         *   · 真要处理刘海/挖孔，得用 displayCutout 且**必须先在目标机上验证**
+         *     （本机 cutout 在顶部中间 Rect(510,0-570,90)），不要凭形状猜。
+         */
+
+        StringBuilder head = new StringBuilder();
+        head.append("Tdsh — 容器自检\n");
+        head.append("──────────────────────────\n");
+        head.append("Android : ").append(Build.VERSION.RELEASE)
+            .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+        head.append("设备    : ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL).append("\n");
+        head.append("ABI     : ").append(Build.SUPPORTED_ABIS[0]).append("\n");
+        /*
+         * WebView 版本（2026-10-27 加）。
+         *
+         * 起因：iQOO Neo3 那台机器上设置页被挤成一条竖线 —— 根因是它的 WebView
+         * 太老、不认 `:has()` 选择器。以后再遇到"某台机器样式全不对"，
+         * 第一眼看这里就能判断是不是同一个原因，不用再猜。
+         */
+        head.append("WebView : ").append(webViewVersion()).append("\n");
+        head.append("dataDir : ").append(getFilesDir().getAbsolutePath()).append("\n\n");
+        head.append("检查中…\n");
+        output.setText(head.toString());
+
+        Log.i(TAG, "=== app start: API " + Build.VERSION.SDK_INT
+                + " abi=" + Build.SUPPORTED_ABIS[0] + " ===");
+
+        requestStoragePermissions();
+        maybePromptApiKey();
+        // IconSwitcher.reconcile 已移入 prestartDshServiceIfReady 异步执行，避免阻塞冷启动主线程
+        askRegionIfNeeded("首次启动");
+        mark("onCreate 结束（界面已可见）");
+    }
+
+    private boolean rendererBlocked;
+
+    private void showRendererRecovery() {
+        if (rendererBlocked || isFinishing() || isDestroyed()) return;
+        rendererBlocked = true;
+        stopHeartbeat();
+        pageReveal = null;
+        dismissSplash();
+        bootAwake = false;
+        updateAwake();
+        Panels.alert(this).setTitle("页面暂时无法恢复")
+                .setMessage("渲染进程已退出。可先释放一些内存，再重载页面。若服务也无响应，可重启 DSH，进行中的任务可能中断。")
+                .setCancelable(false)
+                .setPositiveButton("重载页面", (d, w) -> retryRenderer(false))
+                .setNegativeButton("重启 DSH", (d, w) -> retryRenderer(true))
+                .show();
+    }
+
+    private void retryRenderer(boolean restart) {
+        sRendererRecreateCount = 0;
+        sRendererRecreateFirstAt = 0L;
+        if (restart) DshService.requestManualRestart(this);
+        recreate();
+    }
+
+    private void createMainWebView(FrameLayout stack) {
         webView = new WebView(this) {
             @Override
             public boolean onCheckIsTextEditor() {
@@ -1708,6 +1876,7 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                if (view != webView || !isDshAppUrl(url)) return;
                 /*
                  * 兼容垫片必须在页面脚本之前执行。
                  *
@@ -1744,6 +1913,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                if (view != webView) return;
                 mark("WebView 页面加载完成");
                 /*
                  * ⚠️ 只有**真正的 DSH 页面**加载完才撤开屏快照。
@@ -1773,7 +1943,7 @@ public class MainActivity extends Activity {
                         try { r.run(); } catch (Throwable ignore) { }
                     }
                 }
-                lastPageOkAt = System.currentTimeMillis();
+                if (isDshAppUrl(url) && url != null && url.startsWith("http")) lastPageOkAt = System.currentTimeMillis();
                 /*
                  * 只往**本机 DSH 页面**注入适配补丁。
                  * 万一有外部网页进了这个 WebView（历史上真发生过：页面里的链接
@@ -1874,6 +2044,7 @@ public class MainActivity extends Activity {
             @Override
             public boolean onRenderProcessGone(WebView view,
                     android.webkit.RenderProcessGoneDetail detail) {
+                if (view != webView) return true;
                 boolean crashed = didCrashCompat(detail);
                 Log.e(TAG, "WebView 渲染进程没了（didCrash=" + crashed + "）"
                         + " —— 该 WebView 实例已失效，重建界面");
@@ -1892,32 +2063,45 @@ public class MainActivity extends Activity {
                     sRendererRecreateFirstAt = now;
                     sRendererRecreateCount = 0;
                 }
+                lastPageOkAt = 0;
                 sRendererRecreateCount++;
-
+                boolean visible = view.getVisibility() == View.VISIBLE;
+                boolean loading = pageReveal != null;
+                uiHandler.removeCallbacks(reloadRetry);
+                webView = null;
+                stack.removeView(view);
+                view.destroy();
+                if (isFinishing() || isDestroyed()) return true;
                 if (sRendererRecreateCount > 3) {
-                    /*
-                     * 5 分钟内被回收 3 次以上：说明整机内存真的不够，
-                     * 再重建还是会死。这时不要继续打转 —— 退回日志界面，
-                     * 给用户一个能点的「重试」。
-                     */
-                    Log.e(TAG, "渲染进程反复被回收（" + sRendererRecreateCount + " 次），停止重建");
-                    onProvisionFailed(new IllegalStateException(
-                            "界面渲染进程反复被系统回收（通常是手机内存紧张）。\n"
-                          + "   · 关掉一些后台应用后点右上角「重试」\n"
-                          + "   · 当前界面进程已失效，需要重载一次"));
+                    showRendererRecovery();
                     return true;
                 }
-
-                uiHandler.postDelayed(() -> {
-                    try {
-                        android.widget.Toast.makeText(MainActivity.this,
-                                "界面被系统回收，正在恢复…",
-                                android.widget.Toast.LENGTH_SHORT).show();
-                        recreate();
-                    } catch (Throwable t) {
-                        Log.e(TAG, "recreate 失败", t);
+                try {
+                    createMainWebView(stack);
+                    if (visible) webView.setVisibility(View.VISIBLE);
+                    // 预热页被回收时等 onServerReady 正常接手，不重复启动服务。
+                    if (visible || loading) {
+                        final WebView replacement = webView;
+                        uiHandler.postDelayed(() -> {
+                            if (replacement != webView || isFinishing() || isDestroyed()) return;
+                            String url = DshService.getUrl();
+                            if (url == null) url = dshUrl;
+                            if (url == null) {
+                                showRendererRecovery();
+                                return;
+                            }
+                            dshUrl = url;
+                            try {
+                                replacement.loadUrl(url);
+                            } catch (RuntimeException e) {
+                                showRendererRecovery();
+                            }
+                        }, 350L * sRendererRecreateCount);
                     }
-                }, 300);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "WebView 重建失败", e);
+                    showRendererRecovery();
+                }
                 return true;
             }
 
@@ -2181,127 +2365,6 @@ public class MainActivity extends Activity {
         webView.setVisibility(View.GONE);
         stack.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        /*
-         * ── 开屏秒显（快照）已撤掉 ──
-         *
-         * 2026-10-17 用户明确："别把动画删了"，并且给了更好的方案 ——
-         * 把开屏动画做成**真全屏**、让它收尾时直接盖掉 DSH 自己的"Loading plugins…"转圈，
-         * 这样既保留了动画，又不会有"等 11 秒"的空窗期。
-         *
-         * 快照那套和动画是抢同一块屏幕的两种方案，同时留着只会互相打架
-         * （实测：快照要么被日志面板盖住，要么把动画藏掉），所以整段撤除。
-         * captureSnapshot()/hideSnapshot() 仍保留为普通方法，但不再被调用。
-         */
-
-        /*
-         * ── WebView 预热 ──
-         *
-         * 建好 WebView 只代表 Java 对象存在，**渲染进程还没起来**（要等第一次导航）。
-         * 而 DSH 的 URL 要 7.6 秒后才拿得到，等于白白让渲染进程干等。
-         *
-         * 这里先灌一个空白页，把渲染进程提前拉起来；等服务就绪、真正 loadUrl 时，
-         * 只差一次网络+解析，省掉渲染进程冷启动的那 0.5~1 秒。
-         *
-         * 必须用 loadDataWithBaseURL(null, ...) 而不是 loadUrl("about:blank")：
-         * about:blank 会占住一次导航，个别 ROM 上还会让后面的真实 URL 排队。
-         */
-        try {
-            webView.loadDataWithBaseURL(null,
-                    "<html><head><meta name=viewport content='width=device-width'>"
-                  + "</head><body style='margin:0;background:transparent'></body></html>",
-                    "text/html", "utf-8", null);
-        } catch (Throwable ignore) { }
-
-        /*
-         * ── 真·全屏开屏 ──
-         *
-         * 把整块界面（工具条 + stack）包进一个窗口级 FrameLayout，再在最上层盖开屏。
-         * 这样开屏覆盖的是**整个窗口**，包括原来露在外面的顶部工具栏区域；
-         * DSH 自己那层"Loading plugins…"也被它压在下面，收尾时直接露出画好的页面，
-         * 中间不出现空白帧。
-         */
-        FrameLayout windowRoot = new FrameLayout(this);
-        windowRoot.addView(root, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        if (splash != null) {
-            windowRoot.addView(splash, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        }
-        setContentView(windowRoot);
-        if (splash != null) uiHandler.postDelayed(splashTimeout,SPLASH_MAX_MS);
-        else restoreWindowChrome();
-
-        /*
-         * ★ 现在才真正开口要 120Hz。
-         *
-         * 必须在 setContentView 之后：之前设的 preferredRefreshRate 会随着
-         * 窗口属性重建被抹掉（真机踩过：写在 onCreate 开头，帧率纹丝不动）。
-         * 之后每帧什么时候送显由窗口决定，CSS 动画再快也顶不过这个上限。
-         */
-        HighFps.request(this, HighFps.WANT_Hz);
-        applyContentPadding();
-        syncLowPowerToWeb();
-        syncSafeTopToWeb();
-        if (pendingNotifPerm) {
-            pendingNotifPerm = false;
-            dispatchNotifPermToWeb(isAppNotificationsEnabled() ? "granted" : "denied");
-        }
-        if (splash == null || splash.getVisibility() != View.VISIBLE) {
-            showStatusBarAfterSplash();
-        }
-
-        /*
-         * 【系统栏：为什么这里**不做**任何内边距处理（2026-10-05 实测后撤掉）】
-         *
-         * 一度以为"平板/横屏下内容会被系统栏压住"，于是加过两版代码：
-         *   ① setOnApplyWindowInsetsListener + requestApplyInsets() —— 真机上监听器
-         *      **一次都没被回调**（同一时刻 onConfigurationChanged 是正常触发的，
-         *      所以不是日志/生命周期问题）；
-         *   ② 改读系统尺寸资源 status_bar_height / navigation_bar_height ——
-         *      getIdentifier 取不到（返回 0），而且没有明显收益。
-         *
-         * 撤回的真正理由是**实测事实**：`dumpsys window` 里我们的窗口是
-         * `Frames: frame=[0,0][1080,2376]`（与屏幕同尺寸），而截图（_archive\release-033.png）
-         * 显示状态栏与手势条都正常显示、界面内容完整。也就是说
-         * **系统在 targetSdk 28 下已经把内容区排好了，不需要我们再加内边距**。
-         *
-         * 按项目规矩："没验证的推断不加进代码"——加一层算不准的 padding
-         * 反而可能把本来正常的内容挤出去（那才是"修出新 bug"）。
-         * 下面这条结论要留着，免得下次再走一遍：
-         *   · 本项目**刻意不隐藏系统栏**（没有 SYSTEM_UI_FLAG_FULLSCREEN 一类调用）——
-         *     用户要能随时用系统的返回/主页/任务键；
-         *   · 真要处理刘海/挖孔，得用 displayCutout 且**必须先在目标机上验证**
-         *     （本机 cutout 在顶部中间 Rect(510,0-570,90)），不要凭形状猜。
-         */
-
-        StringBuilder head = new StringBuilder();
-        head.append("Tdsh — 容器自检\n");
-        head.append("──────────────────────────\n");
-        head.append("Android : ").append(Build.VERSION.RELEASE)
-            .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
-        head.append("设备    : ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL).append("\n");
-        head.append("ABI     : ").append(Build.SUPPORTED_ABIS[0]).append("\n");
-        /*
-         * WebView 版本（2026-10-27 加）。
-         *
-         * 起因：iQOO Neo3 那台机器上设置页被挤成一条竖线 —— 根因是它的 WebView
-         * 太老、不认 `:has()` 选择器。以后再遇到"某台机器样式全不对"，
-         * 第一眼看这里就能判断是不是同一个原因，不用再猜。
-         */
-        head.append("WebView : ").append(webViewVersion()).append("\n");
-        head.append("dataDir : ").append(getFilesDir().getAbsolutePath()).append("\n\n");
-        head.append("检查中…\n");
-        output.setText(head.toString());
-
-        Log.i(TAG, "=== app start: API " + Build.VERSION.SDK_INT
-                + " abi=" + Build.SUPPORTED_ABIS[0] + " ===");
-
-        requestStoragePermissions();
-        maybePromptApiKey();
-        // IconSwitcher.reconcile 已移入 prestartDshServiceIfReady 异步执行，避免阻塞冷启动主线程
-        askRegionIfNeeded("首次启动");
-        mark("onCreate 结束（界面已可见）");
     }
 
 
@@ -2420,7 +2483,7 @@ public class MainActivity extends Activity {
     //      就算不杀，这个 WebView 实例也已经废了：页面永远是白的，
     //      而重开 App 走的是 onResume（Activity 没重建、WebView 没换），
     //      所以用户看到的就是"白屏、进不去"。
-    //      → onRenderProcessGone() 里换一个全新的 WebView（recreate）。
+    //      → onRenderProcessGone() 里销毁失效实例并重新配置 WebView。
     //
     //   ② 容器里的 dsh 进程掉了（被系统清理 / 自己崩）。
     //      前台服务会把它重新拉起来，但**新地址（token 变了）只写进了
@@ -2471,7 +2534,7 @@ public class MainActivity extends Activity {
     };
 
     private void startHeartbeat() {
-        if (heartbeatRunning) return;
+        if (rendererBlocked || heartbeatRunning) return;
         heartbeatRunning = true;
         uiHandler.postDelayed(heartbeat, RECONNECT_TICK_MS);
     }
@@ -2998,6 +3061,7 @@ public class MainActivity extends Activity {
      * 3. 顶部多一个「修复」按钮：容器内重装 DSH 内核后再重试（不动会话）。
      */
     private void onProvisionFailed(Throwable t) {
+        runOnUiThread(() -> { bootAwake = false; updateAwake(); });
         String msg = t == null ? "未知原因"
                 : (t.getClass().getSimpleName()
                    + (t.getMessage() == null ? "" : ": " + t.getMessage()));
@@ -5873,6 +5937,7 @@ public class MainActivity extends Activity {
 
     private void onServerReady(String url) {
         runOnUiThread(() -> {
+            if (rendererBlocked || isFinishing() || isDestroyed()) return;
             /*
              * 界面已经起来了 —— 在这里才考虑"自动替换内核"。
              *
@@ -5923,15 +5988,8 @@ public class MainActivity extends Activity {
                     Log.w(TAG, "内核留底失败", t);
                 }
             }, "offline-pkg").start();
-            /*
-             * 启动这一步已经跑完了 —— 立刻放掉窗口常亮（2026-11-05「息屏后亮不起来」修复）。
-             *
-             * 常亮本来只为"下载 rootfs / 装内核这种长任务"准备，
-             * 用户开始聊天之后它就只剩副作用：整机唯一的 KEEP_SCREEN_ON 挂在本窗口上，
-             * 系统就替这个 App 一直持有屏幕唤醒锁，按电源键息屏时两家对拉，
-             * 真机上会把显示电源状态机拖死（听得到声音、屏幕永远黑）。
-             */
-            setKeepAwake(false);
+            bootAwake = false;
+            updateAwake();
             statusBar.setText("DSH 运行中 · 127.0.0.1:" + Env.DSH_PORT);
             if (initPanel != null) initPanel.setVisibility(View.GONE);
             output.setVisibility(View.GONE);
@@ -5963,6 +6021,7 @@ public class MainActivity extends Activity {
                 }
             };
             final Runnable handOver = () -> {
+                if (rendererBlocked || isFinishing() || isDestroyed()) return;
                 if (initPanel != null) initPanel.setVisibility(View.GONE);
                 output.setVisibility(View.GONE);
                 try {
@@ -6895,11 +6954,7 @@ public class MainActivity extends Activity {
 
         @android.webkit.JavascriptInterface
         public int statusBarHeight() {
-            try {
-                int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
-                int resH = id > 0 ? getResources().getDimensionPixelSize(id) : 0;
-                return Math.max(insTop, resH);
-            } catch (Throwable t) { return insTop; }
+            return effectiveTop();
         }
 
         /** 原生层是否把状态栏安全区垫在 WebView 外侧（随「顶部显示安全区」开关实时变化）。 */
@@ -7437,6 +7492,22 @@ public class MainActivity extends Activity {
             return PhoneBridge.postAppNotification(MainActivity.this, title, body, tag);
         }
 
+        @android.webkit.JavascriptInterface
+        public String showWorkerNotification(String title, String body, String key, boolean silent) {
+            if (key == null) return "ERROR INVALID_KEY";
+            return PhoneBridge.postNotification(MainActivity.this, title, body, null, key, silent);
+        }
+
+        @android.webkit.JavascriptInterface
+        public String activeWorkerKeys(String candidates) {
+            return PhoneBridge.activeWorkerKeys(MainActivity.this, candidates);
+        }
+
+        @android.webkit.JavascriptInterface
+        public void closeWorkerNotification(String key) {
+            PhoneBridge.cancelWorkerNotification(MainActivity.this, key);
+        }
+
         /**
          * DSH 0.3.0 Web Notification API 原生桥接：取消已发出的安卓系统通知（供 Notification.prototype.close 调用）。
          */
@@ -7845,6 +7916,15 @@ public class MainActivity extends Activity {
                 v -> startActivity(new Intent(this,HistoryBackupActivity.class))));
         LinearLayout appearance = Ui.card(this,"外观与交互",null);
         box.addView(appearance);
+        addPreferenceSwitch(appearance, HIDE_STATUS, "隐藏状态栏（沉浸模式）",
+                "仅隐藏顶部系统栏，向下滑动可临时查看。", () -> {
+                    showStatusBarAfterSplash();
+                    applyContentPadding();
+                    syncSafeTopToWeb();
+                    getWindow().getDecorView().requestApplyInsets();
+                });
+        addPreferenceSwitch(appearance, KEEP_SCREEN, "保持屏幕常亮",
+                "仅在主界面前台生效，切到后台或按电源键时释放。", this::updateAwake);
         android.widget.Switch safeToggle = new android.widget.Switch(this);
         safeToggle.setText("顶部显示安全区");
         Ui.styleSwitch(safeToggle);
@@ -8031,7 +8111,12 @@ public class MainActivity extends Activity {
         cKey.addView(credHint);
         cKey.addView(Ui.row(this,"自定义中转站","模型提供方、官方 API 与重试策略",
                 v -> startActivity(new Intent(this,RelayActivity.class))));
-        if (Env.IS_SU) {
+        addPreferenceSwitch(cKey, NetworkEpochMonitor.PUBLIC_FIRST, "公共 DNS 优先",
+                "重启 DSH 后优先使用地区公共 DNS。内网、VPN 或私人 DNS 建议保持关闭。"
+                + (Env.IS_SU ? " 极速版仍优先尝试 Android 系统解析。" : ""), null);
+        addPreferenceSwitch(cKey, DshService.USER_EXTENSIONS, "加载本地启动扩展",
+                "仅加载你信任的文件。重启 DSH 后读取 ~/.dsh/.env.user 和 ~/.dsh/preload.user.cjs，脚本可访问会话和密钥。", null);
+        {
             TextView dns = Ui.pill(this,NetworkEpochMonitor.dnsMode(this),Ui.ACCENT);
             cKey.addView(Ui.item(this,"🌐",Ui.ACCENT,"双栈 DNS","切换后重启生效",dns,v -> {
                 PhonePermActivity.cycleDnsMode(this);
@@ -8873,6 +8958,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumedForDisplay = true;
+        updateAwake();
         refreshPanelTheme();
         /*
          * 回到前台再要一次高刷：息屏/切后台时我们在 onPause 里降回了 60Hz
@@ -8936,6 +9023,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumedForDisplay = false;
         super.onPause();
         /*
          * 退到后台 = 用户看不见这个窗口了，常亮没有任何意义，必须立刻放掉
@@ -8969,7 +9057,16 @@ public class MainActivity extends Activity {
         // 注意：这里**不能**杀 dsh 进程 —— 它属于前台服务。
         // 早先的版本在 onDestroy 里 destroy() 它，会导致一退出 App 容器就死。
         // 需要真正停止时用 stopService()。
-        if (sLiveActivity == this) sLiveActivity = null;
+        if (sLiveActivity == this) {
+            sLiveActivity = null;
+            Tts.attach(null);
+        }
+        WebView old = webView;
+        webView = null;
+        if (old != null) {
+            if (old.getParent() instanceof ViewGroup) ((ViewGroup) old.getParent()).removeView(old);
+            old.destroy();
+        }
         setKeepAwake(false);
         try { unregisterReceiver(screenOffReceiver); } catch (Throwable ignore) { }
         stopHeartbeat();

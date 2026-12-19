@@ -31,8 +31,8 @@ import java.util.zip.GZIPInputStream;
  * 纯 Java 零 proot 内核安装器（彻底绕过 Android 16 proot 下 npm 的 SIGBUS / Bus error）。
  *
  * <h3>原理</h3>
- * <p>随包附带一份极小（~20 KB）的预解析锁表 {@code assets/kernel-rc5-manifest.json}，
- * 列出 {@code @deepseek-ai/dsh@0.2.2-rc.5}（linux-arm64）全部精确依赖与相对 tarball 路径。
+ * <p>随包附带一份极小（~20 KB）的预解析锁表 {@code assets/kernel-030-manifest.json}，
+ * 列出 {@code @deepseek-ai/dsh@0.3.0-rc.4}（linux-arm64）全部精确依赖与相对 tarball 路径。
  * 安装时全部在 Android ART Java 层完成：
  * <ol>
  *   <li>新建干净暂存目录 {@code lib/node_modules.rc5-staging}（绝不动正在用的旧目录）；</li>
@@ -81,7 +81,7 @@ public final class PureKernelInstall {
     }
 
     /**
-     * 纯 Java 安装 0.2.2-rc.5 内核。
+     * 纯 Java 安装 0.3.0-rc.4 内核。
      *
      * @return null 表示成功；否则返回错误原因（失败时旧内核已完整回滚）。
      */
@@ -105,7 +105,8 @@ public final class PureKernelInstall {
         String targetVer;
         try {
             JSONObject root = new JSONObject(readAsset(c, MANIFEST_ASSET));
-            targetVer = root.optString("version", KernelUpgrade.BUNDLED_VERSION);
+            targetVer = root.getString("version");
+            if (!KernelUpgrade.BUNDLED_VERSION.equals(targetVer)) return "内核锁表与随包版本不一致";
             JSONArray arr = root.getJSONArray("packages");
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.getJSONObject(i);
