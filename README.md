@@ -176,6 +176,29 @@ echo "sdk.dir=/path/to/Android/Sdk" > local.properties
 - **控制桥最小权限**：仅监听回环地址 `127.0.0.1:3099`，强制随机 token 校验（只读挂载进容器，不落共享存储）。
 - **显式授权开关**：无障碍严格受限于手动勾选的白名单应用；「手机感知 `/body/now`」与「本地启动扩展」均默认关闭。
 
+## 贡献者 / Contributors
+
+感谢参与本项目共建与协作开发的贡献者：
+
+<table>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/Tongyu3">
+        <img src="https://github.com/Tongyu3.png?size=80" width="64" height="64" style="border-radius:50%" alt="Tongyu3" /><br/>
+        <sub><b>Tongyu3</b></sub>
+      </a><br/>
+      <sub>项目发起与维护</sub>
+    </td>
+    <td align="center">
+      <a href="https://github.com/agui1771">
+        <img src="https://github.com/agui1771.png?size=80" width="64" height="64" style="border-radius:50%" alt="agui1771" /><br/>
+        <sub><b>agui1771</b></sub>
+      </a><br/>
+      <sub>核心贡献者 / 协作开发</sub>
+    </td>
+  </tr>
+</table>
+
 ## 许可证
 
 - 本仓库自研代码：**MIT**，见 [LICENSE](LICENSE)
