@@ -1212,6 +1212,8 @@
      * 图形也偏小，于是"大小和粗细跟别的不统一"（用户一眼就看出来了）。
      * 现在统一画在 16×16 上，描边沿用原生的（CSS 给，不用自己设）。
      */
+    var ICON_CONTAINER = '<path d="M8 2.2 13.5 5.2v5.6L8 13.8 2.5 10.8V5.2L8 2.2Z"/>'
+      + '<path d="M2.5 5.2 8 8.2l5.5-3M8 8.2v5.6"/>';
     var ICON_KEY = '<circle cx="8" cy="4.6" r="2.5"/>'      // 竖着的钥匙：上面是空心钥匙柄
                  + '<path d="M8 7.1v7.3"/>'                  // 杆
                  + '<path d="M8 10.4h2.9"/>'                 // 齿
@@ -1306,12 +1308,11 @@
 
     /*
      * 本机入口收成两个（用户要求）：
-     *   · API Key —— 单独留一个，钥匙图标
-     *   · 手机权限 —— 其余全部（手机控制/白名单/插件市场/常驻服务/内核升级/桌面图标）
-     *     收进这个大类，图标是一部线条手机
+     *   · 容器启动项 —— 容器模式、终端修复、历史备份、外观、网络与 API Key 集中入口
+     *   · 手机权限 —— 手机控制/白名单/插件市场/常驻服务/内核升级/桌面图标
      * 并且**去掉所有「（本机）」后缀** —— 混在原生分类里那一截括号最显杂乱。
      */
-    addEntry('data-dsh-appsettings', 'API Key', 'openAppSettings', ICON_KEY);
+    addEntry('data-dsh-appsettings', '容器启动项', 'openAppSettings', ICON_CONTAINER);
     addEntry('data-dsh-phoneperm', '手机权限', 'openPhonePerm', ICON_PHONE);
   }
 

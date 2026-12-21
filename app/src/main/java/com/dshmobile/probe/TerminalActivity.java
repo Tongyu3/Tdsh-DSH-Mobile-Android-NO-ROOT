@@ -73,18 +73,23 @@ public class TerminalActivity extends Activity {
         LinearLayout cCtl = Ui.card(this,null,null);
         LinearLayout summary = new LinearLayout(this);
         summary.setGravity(Gravity.CENTER_VERTICAL);
-        String mode = Env.IS_SU ? "su 直跑" : "proot";
-        summary.addView(Ui.hint(this,mode + "  ·  内核 " + (version == null ? "未知" : version)),
+        String mode = RuntimeRegistry.activeBadge(this);
+        summary.addView(Ui.hint(this, mode + "  ·  内核 " + (version == null ? "未知" : version)),
                 new LinearLayout.LayoutParams(0,-2,1));
         service = Ui.pill(this,"DSH",Ui.SUB);
         summary.addView(service);
         cCtl.addView(summary);
-        cCtl.addView(Ui.button(this, "手动重启 DSH", false, v -> {
+        LinearLayout ctlBtns = Ui.buttonRow(this);
+        ctlBtns.addView(Ui.inlineButton(this, "手动重启 DSH", false, v -> {
             DshService.requestManualRestart(this);
             out.append("\n$ 手动重启 DSH\n已发送手动重启指令，正在重新拉起容器（约十余秒）…\n");
             outScroll.post(() -> outScroll.fullScroll(ScrollView.FOCUS_DOWN));
             Toast.makeText(this, "已触发手动重启 DSH…", Toast.LENGTH_SHORT).show();
         }));
+        ctlBtns.addView(Ui.inlineButton(this, "切换运行模式", false, v -> {
+            startActivity(new android.content.Intent(this, RuntimeSettingsActivity.class));
+        }));
+        cCtl.addView(ctlBtns);
         root.addView(cCtl);
 
         // ── 一键修复（放在最上面：容器真坏了的时候，用户第一眼要能看到它）──
@@ -117,7 +122,7 @@ public class TerminalActivity extends Activity {
         out.setTextIsSelectable(true);
         out.setLineSpacing(Ui.dp(this, 2), 1f);
         out.setTextColor(0xffd7e4f5);
-        out.setText((Env.IS_SU ? "$HOME" : "/root") + "  ·  非交互模式  ·  限时 " + TIMEOUT_MS/1000 + " 秒\n"
+        out.setText((RuntimeRegistry.isBareHostMode(this) ? "$HOME" : "/root") + "  ·  非交互模式  ·  限时 " + TIMEOUT_MS/1000 + " 秒\n"
                 + "修改容器前建议先停止 DSH。\n");
         String url = DshService.getUrl();
         if (url != null) out.append(url + "\n");
@@ -146,7 +151,7 @@ public class TerminalActivity extends Activity {
         int pad = Ui.dp(this,5);
         cIn.setPadding(pad,pad,pad,pad);
         input = new EditText(this);
-        input.setHint(Env.IS_SU ? "例如：ls -la \"$HOME\"" : "例如：ls -la /root");
+        input.setHint(RuntimeRegistry.isBareHostMode(this) ? "例如：ls -la \"$HOME\"" : "例如：ls -la /root");
         input.setTextSize(13f);
         input.setTextColor(Ui.TEXT);
         input.setHintTextColor(Ui.SUB);

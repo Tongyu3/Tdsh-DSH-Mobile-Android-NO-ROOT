@@ -68,6 +68,20 @@ public class DshService extends Service {
     private static volatile String sState = "未启动";
     private static volatile Process sProcess;
 
+    /** 供 RuntimeSwitchManager 事务性切换时安全停止旧写入者（不置用户手动停止标记）。 */
+    public static void stopForRuntimeSwitch(Context ctx) {
+        sUrl = null;
+        RuntimeRegistry.clearActiveRuntime();
+        Process p = sProcess;
+        sProcess = null;
+        if (p != null) {
+            try { p.destroy(); } catch (Throwable ignore) { }
+        }
+        if (ctx != null) {
+            try { Env.killStaleDsh(Env.base(ctx)); } catch (Throwable ignore) { }
+        }
+    }
+
     /** 等待 dsh 输出不同于 previousUrl 的地址（最多等 timeoutMs，dsh 就绪时毫秒级唤醒）。 */
     public static String awaitUrlChange(String previousUrl, long timeoutMs) throws InterruptedException {
         String u = sUrl;
@@ -526,9 +540,22 @@ public class DshService extends Service {
             java.io.File dir = new java.io.File(Env.SHARED_DIR);
             if (!dir.exists()) dir.mkdirs();
             java.io.File f = new java.io.File(dir, "report-mirror.log");
+            // 首次脱敏迁移：若旧共享日志含未遮蔽 token= 明文，立刻重写脱敏
+            if (f.isFile() && f.length() > 0 && f.length() <= 512 * 1024) {
+                String existing = Env.readFileText(f);
+                if (existing != null && existing.contains("token=")) {
+                    String cleaned = Env.redactSecrets(existing);
+                    if (!cleaned.equals(existing)) {
+                        try (java.io.OutputStream cleanOs = new java.io.FileOutputStream(f, false)) {
+                            cleanOs.write(cleaned.getBytes(StandardCharsets.UTF_8));
+                        }
+                    }
+                }
+            }
             if (f.length() > 256 * 1024) f.delete();
+            String safeText = Env.redactSecrets(text);
             try (java.io.OutputStream os = new java.io.FileOutputStream(f, true)) {
-                os.write(text.getBytes(StandardCharsets.UTF_8));
+                os.write(safeText.getBytes(StandardCharsets.UTF_8));
             }
         } catch (Throwable ignore) { }
     }
@@ -1395,10 +1422,13 @@ public class DshService extends Service {
                     + " · 白名单 " + PhoneBridge.allowed(this).size() + " 个应用");
             appendReport("  · [启动] 手机控制桥 " + (System.currentTimeMillis() - tBoot) + "ms\n");
 
-            String libDir = Env.IS_SU ? "" : Env.prepareProot(this, base);
-            if (Env.IS_SU) {
-                SuRuntime.ensureRuntime(this, base);
-            }
+            final RuntimeMode targetMode = RuntimeRegistry.selectedMode(this);
+            final ContainerRuntime runtime = RuntimeRegistry.get(targetMode);
+            final boolean isBareMode = runtime.usesBareHostPaths();
+            Services.reconcileAfterRestart(this);
+
+            String libDir = isBareMode ? "" : Env.prepareProot(this, base);
+            runtime.prepare(this, base);
             String apiKey = getApiKey(this);
             /*
              * 把 Key 的**形态**记进报告（不含密钥本身）。
@@ -1409,7 +1439,7 @@ public class DshService extends Service {
              * {@link ApiKey#plausible} 的形态警告，同类问题不用再猜。
              */
             appendReport("  · API Key：" + ApiKey.describe(apiKey) + "\n");
-            appendReport("  · [启动] " + (Env.IS_SU ? "精简 glibc 就绪（零 proot） " : "proot 就绪 ")
+            appendReport("  · [启动] 运行模式 " + targetMode.displayName + "（" + targetMode.shortBadge + "）就绪 "
                     + (System.currentTimeMillis() - tBoot) + "ms\n");
 
             /*
@@ -1428,7 +1458,8 @@ public class DshService extends Service {
                 Log.w(TAG, "装自带插件异常", t);
             }
             // pnpm 仅在插件市场/第三方插件安装时用到，放后台异步补齐，不阻塞 dsh 启动路径
-            if (!Env.IS_SU) {
+            // 关键：裸机直跑模式（自研 / 极速）绝不在后台拉起 PRoot，改用纯 Java 安装纯 JS pnpm 并刷新隔离目录包装
+            if (!isBareMode) {
                 final File baseRef = base;
                 final String tokenRef = tokenDir;
                 final String libRef = libDir;
@@ -1444,13 +1475,17 @@ public class DshService extends Service {
                 pnpmThread.start();
             } else {
                 final File baseRef = base;
+                final ContainerRuntime rtRef = runtime;
                 Thread suPnpmThread = new Thread(() -> {
                     try {
                         String pnpmLog = SuRuntime.ensureSuPnpm(DshService.this, baseRef);
+                        if (!BuildConfig.IS_SU_EDITION) {
+                            try { rtRef.prepare(DshService.this, baseRef); } catch (Throwable ignore) { }
+                        }
                         Log.i(TAG, pnpmLog);
                         appendReport("  · [后台] " + pnpmLog + "\n");
                     } catch (Throwable t) {
-                        Log.w(TAG, "后台补 Tdsh—su pnpm 异常", t);
+                        Log.w(TAG, "后台补纯 JS pnpm 异常", t);
                     }
                 }, "dsh-su-ensure-pnpm");
                 suPnpmThread.setDaemon(true);
@@ -1505,11 +1540,10 @@ public class DshService extends Service {
             }
             // Node 24 在 proot/Android 上禁用 io_uring 并给 V8 堆设合理上限（合并进 NODE_OPTIONS，绝不覆盖 --require 预加载脚本）
             int heapMb = Math.max(1024, Math.min(3072, defaultMemLimitMb()));
-            if (!Env.IS_SU) {
+            if (!isBareMode) {
                 Env.ensurePreload(this, base);
                 NetworkEpochMonitor.syncDnsFromSystem(this, base);
             }
-            String[] cmd = Env.IS_SU ? null : Env.dshWebCommand(this, base, apiKey, tokenDir, relayEnv, heapMb);
 
             /*
              * 拉之前先把 dsh/node 的**可执行位**补回来（2026-11-05 线上事故）。
@@ -1537,35 +1571,14 @@ public class DshService extends Service {
 
             sUrl = null;
             sKeyError = null;          // 上一轮的错误行不能带到这一轮的报告里
-            Process p;
-            if (Env.IS_SU) {
-                ProcessBuilder pb = SuRuntime.buildDirectDshProcess(this, base, apiKey, tokenDir);
-                java.util.Map<String, String> suEnv = pb.environment();
-                suEnv.put("UV_USE_IO_URING", "0");
-                suEnv.put("NODE_OPTIONS", Env.mergeNodeOptions(
-                        suEnv.get("NODE_OPTIONS"),
-                        "--max-old-space-size=" + heapMb + " --dns-result-order=ipv4first"));
-                if (relayEnv != null) {
-                    for (String kv : relayEnv) {
-                        int eq = kv.indexOf('=');
-                        if (eq > 0) {
-                            String k = kv.substring(0, eq);
-                            String v = kv.substring(eq + 1);
-                            if ("NODE_OPTIONS".equals(k)) {
-                                suEnv.put("NODE_OPTIONS", Env.mergeNodeOptions(suEnv.get("NODE_OPTIONS"), v));
-                            } else {
-                                suEnv.put(k, v);
-                            }
-                        }
-                    }
-                }
-                p = pb.start();
-            } else {
-                p = Env.buildProcess(base, cmd, libDir).start();
-            }
+            final boolean[] seenLoaderHandoff = new boolean[]{false};
+            final String[] loaderProofLine = new String[]{""};
+            RuntimeRegistry.reportActiveRuntime(targetMode, false, "启动中");
+            ProcessBuilder launchPb = runtime.buildDshWebProcess(this, base, apiKey, tokenDir, relayEnv, heapMb);
+            Process p = launchPb.start();
             sProcess = p;
-            Log.i(TAG, "dsh 进程已启动, apiKey=" + (apiKey.isEmpty() ? "未设置" : "已设置"));
-            appendReport("  · [启动] 拉起 dsh 进程 " + (System.currentTimeMillis() - tBoot)
+            Log.i(TAG, "dsh 进程已启动, mode=" + targetMode.id + ", apiKey=" + (apiKey.isEmpty() ? "未设置" : "已设置"));
+            appendReport("  · [启动] 拉起 dsh 进程（" + targetMode.displayName + "） " + (System.currentTimeMillis() - tBoot)
                     + "ms（之后是容器里 node 加载插件的时间）\n");
             updateNotification(apiKey.isEmpty()
                     ? "运行中（未设置 API Key）"
@@ -1607,6 +1620,12 @@ public class DshService extends Service {
                     if (line.contains("Function not implemented") || line.contains("ENOSYS")) {
                         noteContainerBreak();
                     }
+                    if (!seenLoaderHandoff[0] && line.contains("[tdsh-loader] handoff")) {
+                        seenLoaderHandoff[0] = true;
+                        loaderProofLine[0] = line.trim();
+                        RuntimeRegistry.reportActiveRuntime(targetMode, true, loaderProofLine[0]);
+                        appendReport("  · [自研加载器实证] " + loaderProofLine[0] + "\n");
+                    }
                     if (sUrl == null) {
                         /*
                          * 只认 DSH **自己**的地址 —— 见 {@link UrlPick} 的类注释。
@@ -1629,6 +1648,8 @@ public class DshService extends Service {
                         String picked = UrlPick.pickDshUrl(line);
                         if (picked != null) {
                             sUrl = picked;
+                            RuntimeRegistry.reportActiveRuntime(targetMode, seenLoaderHandoff[0], loaderProofLine[0]);
+                            RuntimeRegistry.markLastGoodMode(this, targetMode);
                             synchronized (URL_LOCK) {
                                 URL_LOCK.notifyAll();
                             }

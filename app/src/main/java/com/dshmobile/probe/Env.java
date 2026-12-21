@@ -899,42 +899,7 @@ public final class Env {
             File base = base(c);
             String tokenDir = PhoneBridge.tokenDir(c);
             String apiKey = DshService.getApiKey(c);
-            ProcessBuilder pb;
-            if (IS_SU) {
-                pb = SuRuntime.buildDirectShellProcess(c, base, script, tokenDir, apiKey);
-            } else {
-                File rfTmp = new File(base, "rootfs/tmp");
-                if (!rfTmp.isDirectory()) //noinspection ResultOfMethodCallIgnored
-                    rfTmp.mkdirs();
-                File rfRoot = new File(base, "rootfs/root");
-                if (!rfRoot.isDirectory()) //noinspection ResultOfMethodCallIgnored
-                    rfRoot.mkdirs();
-                String libDir = prepareProot(c, base);
-                ensurePreload(c, base);
-                NetworkEpochMonitor.syncDnsFromSystem(c, base);
-
-                java.util.List<String> runtimeEnv = new java.util.ArrayList<>();
-                String nodeOpts = "--dns-result-order=ipv4first";
-                File preloadHost = new File(base, "rootfs/etc/su-preload.cjs");
-                if (preloadHost.isFile() && preloadHost.length() > 0) {
-                    nodeOpts = mergeNodeOptions(nodeOpts, "--require=/etc/su-preload.cjs");
-                }
-                runtimeEnv.add("NODE_OPTIONS=" + nodeOpts);
-                runtimeEnv.add("UV_USE_IO_URING=0");
-                runtimeEnv.add("UV_THREADPOOL_SIZE=4");
-                runtimeEnv.add("NO_UPDATE_NOTIFIER=1");
-                runtimeEnv.add("TDSH_DNS_MODE=" + NetworkEpochMonitor.dnsMode(c));
-                runtimeEnv.add("TDSH_NET_EPOCH=" + (NetworkEpochMonitor.isNetEpochEnabled(c) ? "1" : "0"));
-                runtimeEnv.add("TDSH_NET_EPOCH_FILE=/run/dsh-network/epoch");
-                runtimeEnv.add("DSH_PHONE_PORT=" + PhoneBridge.PORT);
-                runtimeEnv.add("DSH_PHONE_TOKEN_FILE=/run/dsh-phone/token");
-
-                java.util.List<String> args = new java.util.ArrayList<>();
-                args.add("-c");
-                args.add(script);
-                String[] cmd = containerCommandDetached(base, apiKey, tokenDir, "/usr/bin/bash", args, runtimeEnv);
-                pb = buildProcess(base, cmd, libDir);
-            }
+            ProcessBuilder pb = RuntimeRegistry.current(c).buildShellProcess(c, base, script, tokenDir, apiKey);
             final Process p = pb.start();
             if (activeProc != null) activeProc.set(p);
             final StringBuilder sb = new StringBuilder();
@@ -1171,8 +1136,21 @@ public final class Env {
      * <p>解决的是"模型以为自己在服务器上"这类反复出现的错（用 systemctl、
      * 以为有 GUI、以为 apt 能拿到真 root、不知道 phone_* 工具存在）。
      */
-    public static final String ANDROID_ENV_TGZ = "dsh-android-env-1.0.2.tgz";
+    public static final String ANDROID_ENV_TGZ = "dsh-android-env-1.0.3.tgz";
     public static final String ANDROID_ENV_NAME = "dsh-android-env";
+
+    private static final java.util.regex.Pattern TOKEN_REDACT_RE =
+            java.util.regex.Pattern.compile("([?&]token=|\\btoken=)[A-Za-z0-9_.~-]{6,}");
+
+    /**
+     * 共享存储日志脱敏：将 DSH Web 登录 token 替换为 {@code ****}，
+     * 防止 /sdcard/.dsh-phone/report-mirror.log 等共享日志泄露本地回环控制令牌。
+     */
+    public static String redactSecrets(String text) {
+        if (text == null || text.isEmpty()) return text;
+        if (!text.contains("token=")) return text;
+        return TOKEN_REDACT_RE.matcher(text).replaceAll("$1****");
+    }
 
     /**
      * 思考链插件：**探针 + 只读诊断**。
@@ -1204,7 +1182,7 @@ public final class Env {
      * <p>兜底：插件没装/没加载时，App 仍会在 onPageFinished 里注入同一份补丁；
      * 两条路以 {@code window.__dshMobileUiActive} 互斥，不会重复注册监听器。
      */
-    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.13.tgz";
+    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.14.tgz";
     public static final String MOBILE_UI_NAME = "dsh-mobile-ui";
     /** Tdsh—su 专属：跨网端到端加密双向远程遥控插件（仅打包在 app/src/su/assets/，主版 tdsh 不包含）。 */
     public static final String ANYWHERE_TGZ = "dsh-anywhere-1.2.3.tgz";

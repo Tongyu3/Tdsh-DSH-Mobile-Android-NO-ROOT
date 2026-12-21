@@ -31,11 +31,23 @@ globalThis[PRELOAD_MARKER] = true;
 
 const IS_BARE = process.env.TDSH_SU_BARE === '1';
 const ROOTFS = process.env.TDSH_ROOTFS || '';
-const LD_SO = process.env.TDSH_LD_SO || (ROOTFS ? path.join(ROOTFS, 'lib', 'ld-linux-aarch64.so.1') : '');
-const LIB_DIR = process.env.TDSH_LIB_DIR || (ROOTFS ? path.join(ROOTFS, 'lib') : '');
-const BUSYBOX = ROOTFS ? path.join(ROOTFS, 'bin', 'busybox') : '';
-const BASH_REAL = ROOTFS ? path.join(ROOTFS, 'libexec', 'bash.real') : '';
+const RUNTIME_DIR = process.env.TDSH_RUNTIME_DIR || ROOTFS;
+const LOADER_BIN = process.env.TDSH_LOADER_BIN || '';
+const LD_SO = process.env.TDSH_LOADER_INTERP || process.env.TDSH_LD_SO || (RUNTIME_DIR ? path.join(RUNTIME_DIR, 'lib', 'ld-linux-aarch64.so.1') : '');
+const LIB_DIR = process.env.TDSH_LOADER_LIB_DIR || process.env.TDSH_LIB_DIR || (RUNTIME_DIR ? path.join(RUNTIME_DIR, 'lib') : '');
+const BUSYBOX = RUNTIME_DIR ? path.join(RUNTIME_DIR, 'bin', 'busybox') : '';
+const BASH_REAL = RUNTIME_DIR
+  ? (fs.existsSync(path.join(RUNTIME_DIR, 'glibc', 'libexec', 'bash.real'))
+      ? path.join(RUNTIME_DIR, 'glibc', 'libexec', 'bash.real')
+      : path.join(RUNTIME_DIR, 'libexec', 'bash.real'))
+  : '';
 const NODE_REAL = process.env.TDSH_NODE_BIN || '';
+function wrapGlibcExec(targetBin, extraArgs) {
+  if (LOADER_BIN && LD_SO && LIB_DIR) {
+    return { cmd: LOADER_BIN, args: ['--tdsh-interp', LD_SO, '--tdsh-lib-dir', LIB_DIR, '--', targetBin, ...extraArgs] };
+  }
+  return { cmd: LD_SO, args: ['--library-path', LIB_DIR, targetBin, ...extraArgs] };
+}
 const APP_BASE = process.env.TDSH_APP_BASE || '';
 const SHARED_DIR = process.env.TDSH_SHARED_DIR || '';
 const BRIDGE_PORT = parseInt(process.env.DSH_PHONE_PORT || '3099', 10) || 3099;
@@ -44,6 +56,7 @@ const RESOLV_FILE = process.env.TDSH_RESOLV_FILE || (ROOTFS ? path.join(ROOTFS, 
 
 // Keep pristine originals before any shims wrap them
 const origFsReadFileSync = fs.readFileSync.bind(fs);
+const origFsExistsSync = fs.existsSync.bind(fs);
 const origFsStatSync = fs.statSync.bind(fs);
 const origFsOpenSync = fs.openSync.bind(fs);
 const origFsReadSync = fs.readSync.bind(fs);
@@ -79,6 +92,27 @@ if (IS_BARE) {
     }
   };
 
+  // 1a-2. os.cpus() polyfill when Android 15/16 SELinux blocks /proc/stat (returns [])
+  const origCpus = os.cpus.bind(os);
+  os.cpus = function cpus() {
+    try {
+      const list = origCpus();
+      if (Array.isArray(list) && list.length > 0) return list;
+    } catch (_err) { /* fallback below */ }
+    let count = 4;
+    try {
+      if (typeof os.availableParallelism === 'function') {
+        const p = os.availableParallelism();
+        if (Number.isInteger(p) && p > 0) count = p;
+      }
+    } catch (_err) { /* keep 4 */ }
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      out.push({ model: 'ARM64', speed: 2000, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } });
+    }
+    return out;
+  };
+
   // 1b. Container path rewrite for bundled Tdsh plugins (dsh-phone / dsh-vscreen / dsh-tts)
   function rewriteContainerPath(p) {
     if (typeof p !== 'string' || !p.startsWith('/')) return p;
@@ -97,10 +131,22 @@ if (IS_BARE) {
         return APP_BASE + p.slice('/app-data'.length);
       }
     }
+    if (RUNTIME_DIR) {
+      if (p === '/tmp') return path.join(RUNTIME_DIR, 'tmp');
+      if (p.startsWith('/tmp/')) return path.join(RUNTIME_DIR, 'tmp', p.slice('/tmp/'.length));
+    }
     if (ROOTFS) {
       if (p === '/etc/resolv.conf' && RESOLV_FILE) return RESOLV_FILE;
       if (p === '/etc/ssl/certs/ca-certificates.crt') {
         return path.join(ROOTFS, 'etc', 'ssl', 'certs', 'ca-certificates.crt');
+      }
+      if (p === '/root') return path.join(ROOTFS, 'root');
+      if (p.startsWith('/root/')) return path.join(ROOTFS, p.slice(1));
+      if (p.startsWith('/opt/') || p.startsWith('/usr/') || p === '/etc/os-release' || p === '/etc/hostname') {
+        if (!origFsExistsSync(p)) {
+          const mapped = path.join(ROOTFS, p.slice(1));
+          if (origFsExistsSync(mapped)) return mapped;
+        }
       }
     }
     return p;
@@ -157,6 +203,9 @@ if (IS_BARE) {
     'readFileSync', 'readFile', 'writeFileSync', 'writeFile', 'appendFileSync', 'appendFile',
     'existsSync', 'statSync', 'stat', 'lstatSync', 'lstat', 'mkdirSync', 'mkdir',
     'readdirSync', 'readdir', 'unlinkSync', 'unlink', 'openSync', 'open', 'accessSync', 'access',
+    'watch', 'watchFile', 'unwatchFile', 'chmodSync', 'chmod', 'chownSync', 'chown',
+    'utimesSync', 'utimes', 'truncateSync', 'truncate', 'rmSync', 'rm', 'rmdirSync', 'rmdir',
+    'readlinkSync', 'readlink', 'statfsSync', 'statfs', 'createReadStream', 'createWriteStream',
   ]) {
     const orig = fs[fn];
     if (typeof orig === 'function') {
@@ -165,8 +214,25 @@ if (IS_BARE) {
       };
     }
   }
+  for (const fn of ['renameSync', 'rename', 'copyFileSync', 'copyFile', 'cpSync', 'cp']) {
+    const orig = fs[fn];
+    if (typeof orig === 'function') {
+      fs[fn] = function wrappedFsTwoPaths(src, dst, ...rest) {
+        return orig.call(fs, rewriteContainerPath(src), rewriteContainerPath(dst), ...rest);
+      };
+    }
+  }
+  for (const fn of ['symlinkSync', 'symlink']) {
+    const orig = fs[fn];
+    if (typeof orig === 'function') {
+      fs[fn] = function wrappedFsSymlink(target, dst, ...rest) {
+        return orig.call(fs, target, rewriteContainerPath(dst), ...rest);
+      };
+    }
+  }
   for (const fn of [
     'readFile', 'writeFile', 'appendFile', 'stat', 'lstat', 'mkdir', 'readdir', 'unlink', 'access',
+    'chmod', 'chown', 'utimes', 'truncate', 'rm', 'rmdir', 'readlink', 'statfs',
   ]) {
     const orig = fs.promises[fn];
     if (typeof orig === 'function') {
@@ -174,6 +240,20 @@ if (IS_BARE) {
         return orig.call(fs.promises, rewriteContainerPath(p), ...rest);
       };
     }
+  }
+  for (const fn of ['rename', 'copyFile', 'cp']) {
+    const orig = fs.promises[fn];
+    if (typeof orig === 'function') {
+      fs.promises[fn] = function wrappedFsPromisesTwoPaths(src, dst, ...rest) {
+        return orig.call(fs.promises, rewriteContainerPath(src), rewriteContainerPath(dst), ...rest);
+      };
+    }
+  }
+  if (typeof fs.promises.symlink === 'function') {
+    const origPromSym = fs.promises.symlink;
+    fs.promises.symlink = function wrappedFsPromisesSymlink(target, dst, ...rest) {
+      return origPromSym.call(fs.promises, target, rewriteContainerPath(dst), ...rest);
+    };
   }
 
   // 1c-2. Bare-Android system-ancestor read-only open/fsync guard for fs.promises.open:
@@ -271,6 +351,327 @@ if (IS_BARE) {
       throw err;
     }
   };
+
+  // 1c-3. PRoot --link2symlink (.l2s.<hash>.<nlink>) transparent compatibility shim:
+  // When switching an existing PRoot/Ubuntu user to NATIVE_LOADER_EXP or EXPRESS_SU without
+  // mutating rootfs/, pnpm store files linked under PRoot remain symlinks pointing to
+  // `.l2s.<hash>.0002`. Without PRoot's syscall filter, Node ESM/CJS realpath follows them to
+  // `.0002` and throws ERR_UNKNOWN_FILE_EXTENSION (and breaks __dirname / relative imports).
+  // Here we emulate exact PRoot --link2symlink semantics in user space: realpath resolves
+  // directory symlinks (preserving pnpm's .pnpm peer resolution) and stops only at leaf `.l2s.`
+  // symlinks, leaving every file on disk untouched and COMPAT_PROOT 100% intact.
+  const { pathToFileURL } = require('node:url');
+  const L2S_BASE_RE = /^\.l2s\..+\.\d{4}$/;
+  const isL2sBasename = (p) => typeof p === 'string' && L2S_BASE_RE.test(path.basename(p));
+
+  const origRealpathSync = fs.realpathSync.bind(fs);
+  const origRealpathSyncNative = typeof fs.realpathSync.native === 'function'
+    ? fs.realpathSync.native.bind(fs)
+    : origRealpathSync;
+  const origRealpath = fs.realpath.bind(fs);
+  const origRealpathNative = typeof fs.realpath.native === 'function'
+    ? fs.realpath.native.bind(fs)
+    : origRealpath;
+  const origPromisesRealpath = fs.promises.realpath.bind(fs.promises);
+  const origReadlinkSync = fs.readlinkSync.bind(fs);
+  const origLstatSyncRaw = fs.lstatSync.bind(fs);
+  const origStatSyncRaw = fs.statSync.bind(fs);
+
+  function unL2sPath(inputPath, resolvedPath) {
+    const resStr = toPathString(resolvedPath);
+    if (!resStr || !isL2sBasename(resStr)) return resolvedPath;
+    const inStr = toPathString(inputPath);
+    if (!inStr) return resolvedPath;
+    const base = path.basename(inStr);
+    if (!base || isL2sBasename(base)) return resolvedPath;
+    try {
+      const realParent = origRealpathSync(path.dirname(inStr));
+      const logical = path.join(realParent, base);
+      return Buffer.isBuffer(resolvedPath) ? Buffer.from(logical) : logical;
+    } catch (_e) {
+      return resolvedPath;
+    }
+  }
+
+  fs.realpathSync = function wrappedRealpathSync(p, options) {
+    const rp = rewriteContainerPath(p);
+    return unL2sPath(rp, origRealpathSync(rp, options));
+  };
+  fs.realpathSync.native = function wrappedRealpathSyncNative(p, options) {
+    const rp = rewriteContainerPath(p);
+    return unL2sPath(rp, origRealpathSyncNative(rp, options));
+  };
+  fs.realpath = function wrappedRealpath(p, options, cb) {
+    const rp = rewriteContainerPath(p);
+    if (typeof options === 'function') {
+      return origRealpath(rp, (err, res) => options(err, err ? res : unL2sPath(rp, res)));
+    }
+    return origRealpath(rp, options, (err, res) => cb && cb(err, err ? res : unL2sPath(rp, res)));
+  };
+  fs.realpath.native = function wrappedRealpathNative(p, options, cb) {
+    const rp = rewriteContainerPath(p);
+    if (typeof options === 'function') {
+      return origRealpathNative(rp, (err, res) => options(err, err ? res : unL2sPath(rp, res)));
+    }
+    return origRealpathNative(rp, options, (err, res) => cb && cb(err, err ? res : unL2sPath(rp, res)));
+  };
+  fs.promises.realpath = async function wrappedPromisesRealpath(p, options) {
+    const rp = rewriteContainerPath(p);
+    return unL2sPath(rp, await origPromisesRealpath(rp, options));
+  };
+
+  function maybeHideL2sLstatSync(p, options, st) {
+    if (!st || typeof st.isSymbolicLink !== 'function' || !st.isSymbolicLink()) return st;
+    try {
+      const target = origReadlinkSync(p);
+      if (isL2sBasename(toPathString(target))) {
+        return origStatSyncRaw(p, options);
+      }
+    } catch (_e) { /* ignore */ }
+    return st;
+  }
+  fs.lstatSync = function wrappedL2sLstatSync(p, options) {
+    const rp = rewriteContainerPath(p);
+    return maybeHideL2sLstatSync(rp, options, origLstatSyncRaw(rp, options));
+  };
+  const origPromisesLstatRaw = fs.promises.lstat.bind(fs.promises);
+  const origPromisesStatRaw = fs.promises.stat.bind(fs.promises);
+  const origPromisesReadlinkRaw = fs.promises.readlink.bind(fs.promises);
+  fs.promises.lstat = async function wrappedL2sPromisesLstat(p, options) {
+    const rp = rewriteContainerPath(p);
+    const st = await origPromisesLstatRaw(rp, options);
+    if (st && typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) {
+      try {
+        const target = await origPromisesReadlinkRaw(rp);
+        if (isL2sBasename(toPathString(target))) {
+          return await origPromisesStatRaw(rp, options);
+        }
+      } catch (_e) { /* ignore */ }
+    }
+    return st;
+  };
+
+  if (typeof mod.registerHooks === 'function') {
+    const l2sFormatMap = new Map();
+    const pkgTypeCache = new Map();
+
+    function getNearestPackageType(startDir) {
+      let cur = startDir;
+      const visited = [];
+      while (cur) {
+        if (pkgTypeCache.has(cur)) {
+          const cached = pkgTypeCache.get(cur);
+          for (const d of visited) pkgTypeCache.set(d, cached);
+          return cached;
+        }
+        visited.push(cur);
+        const pj = path.join(cur, 'package.json');
+        try {
+          const raw = origFsReadFileSync(pj, 'utf8');
+          const parsed = JSON.parse(raw);
+          const t = parsed && parsed.type === 'module' ? 'module' : 'commonjs';
+          for (const d of visited) pkgTypeCache.set(d, t);
+          return t;
+        } catch (_e) { /* continue up */ }
+        const parent = path.dirname(cur);
+        if (!parent || parent === cur) break;
+        cur = parent;
+      }
+      for (const d of visited) pkgTypeCache.set(d, 'commonjs');
+      return 'commonjs';
+    }
+
+    function inferL2sFormat(logicalPath) {
+      const ext = path.extname(logicalPath).toLowerCase();
+      if (ext === '.mjs') return 'module';
+      if (ext === '.cjs') return 'commonjs';
+      if (ext === '.json') return 'json';
+      if (ext === '.wasm') return 'wasm';
+      return getNearestPackageType(path.dirname(logicalPath));
+    }
+
+    function matchesRealTarget(cand, realTarget) {
+      try {
+        return origRealpathSync(cand) === realTarget;
+      } catch (_e) {
+        return false;
+      }
+    }
+
+    function canonicalLogicalFile(cand) {
+      try {
+        return path.join(origRealpathSync(path.dirname(cand)), path.basename(cand));
+      } catch (_e) {
+        return cand;
+      }
+    }
+
+    function findMatchingFileInDir(dir, realTarget, depth) {
+      if (depth > 4) return null;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch (_e) {
+        return null;
+      }
+      const subdirs = [];
+      for (const ent of entries) {
+        if (ent.name === 'node_modules' || ent.name === '.git') continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          subdirs.push(full);
+          continue;
+        }
+        if (/\.(m?js|cjs|json|wasm|node)$/i.test(ent.name) && matchesRealTarget(full, realTarget)) {
+          return canonicalLogicalFile(full);
+        }
+      }
+      for (const sd of subdirs) {
+        const hit = findMatchingFileInDir(sd, realTarget, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    function parseBarePkg(spec) {
+      if (spec.startsWith('@')) {
+        const parts = spec.split('/');
+        if (parts.length < 2) return null;
+        return {
+          pkgName: parts[0] + '/' + parts[1],
+          subpath: parts.length > 2 ? parts.slice(2).join('/') : '',
+        };
+      }
+      const idx = spec.indexOf('/');
+      return idx === -1
+        ? { pkgName: spec, subpath: '' }
+        : { pkgName: spec.slice(0, idx), subpath: spec.slice(idx + 1) };
+    }
+
+    function resolveLogicalL2sPath(specifier, parentURL, realTarget) {
+      // 1. file:// URL specifier
+      if (specifier.startsWith('file://')) {
+        try {
+          const p = fileURLToPath(specifier);
+          const cand = canonicalLogicalFile(p);
+          if (matchesRealTarget(cand, realTarget)) return cand;
+        } catch (_e) { /* fallthrough */ }
+      }
+      // 2. Relative or absolute path specifier
+      if (specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/')) {
+        let baseDir = process.cwd();
+        if (parentURL && parentURL.startsWith('file://')) {
+          try { baseDir = path.dirname(fileURLToPath(parentURL)); } catch (_e) { /* ignore */ }
+        }
+        const raw = specifier.startsWith('/')
+          ? rewriteContainerPath(specifier)
+          : path.resolve(baseDir, specifier);
+        const candidates = [
+          raw,
+          raw + '.js', raw + '.mjs', raw + '.cjs', raw + '.json',
+          path.join(raw, 'index.js'), path.join(raw, 'index.mjs'), path.join(raw, 'index.cjs'),
+        ];
+        for (const c of candidates) {
+          if (matchesRealTarget(c, realTarget)) return canonicalLogicalFile(c);
+        }
+      }
+      // 3. Bare package specifier (e.g. dsh-phone, @scope/pkg/sub)
+      const parsed = parseBarePkg(specifier);
+      if (parsed) {
+        const roots = [];
+        if (parentURL && parentURL.startsWith('file://')) {
+          try { roots.push(path.dirname(fileURLToPath(parentURL))); } catch (_e) { /* ignore */ }
+        }
+        roots.push(process.cwd());
+        if (ROOTFS) roots.push(path.join(ROOTFS, 'root', '.dsh', 'profiles', 'web'));
+        const seenDirs = new Set();
+        for (const start of roots) {
+          let cur = start;
+          while (cur && !seenDirs.has(cur)) {
+            seenDirs.add(cur);
+            const pkgDir = path.join(cur, 'node_modules', parsed.pkgName);
+            let realPkgDir = null;
+            try {
+              realPkgDir = origRealpathSync(pkgDir);
+            } catch (_e) { /* not here */ }
+            if (realPkgDir) {
+              const quick = [];
+              if (parsed.subpath) {
+                const sub = path.join(realPkgDir, parsed.subpath);
+                quick.push(sub, sub + '.js', sub + '.mjs', sub + '.cjs', sub + '.json',
+                  path.join(sub, 'index.js'), path.join(sub, 'index.mjs'), path.join(sub, 'index.cjs'));
+              } else {
+                try {
+                  const pj = JSON.parse(origFsReadFileSync(path.join(realPkgDir, 'package.json'), 'utf8'));
+                  if (typeof pj.main === 'string') quick.push(path.resolve(realPkgDir, pj.main));
+                  if (typeof pj.module === 'string') quick.push(path.resolve(realPkgDir, pj.module));
+                  if (typeof pj.exports === 'string') quick.push(path.resolve(realPkgDir, pj.exports));
+                } catch (_e) { /* ignore */ }
+                quick.push(
+                  path.join(realPkgDir, 'index.js'),
+                  path.join(realPkgDir, 'index.mjs'),
+                  path.join(realPkgDir, 'index.cjs'),
+                  path.join(realPkgDir, 'lib', 'index.js'),
+                  path.join(realPkgDir, 'dist', 'index.js')
+                );
+              }
+              for (const q of quick) {
+                if (matchesRealTarget(q, realTarget)) return canonicalLogicalFile(q);
+              }
+              const scanned = findMatchingFileInDir(realPkgDir, realTarget, 0);
+              if (scanned) return scanned;
+            }
+            const parent = path.dirname(cur);
+            if (!parent || parent === cur) break;
+            cur = parent;
+          }
+        }
+      }
+      return null;
+    }
+
+    try {
+      mod.registerHooks({
+        resolve(specifier, context, nextResolve) {
+          const res = nextResolve(specifier, context);
+          if (!res || typeof res.url !== 'string' || !res.url.startsWith('file://') || !res.url.includes('/.l2s.')) {
+            return res;
+          }
+          let realTarget;
+          try {
+            realTarget = fileURLToPath(res.url);
+          } catch (_e) {
+            return res;
+          }
+          if (!isL2sBasename(realTarget)) return res;
+          const logical = resolveLogicalL2sPath(specifier, context && context.parentURL, realTarget);
+          if (!logical) return res;
+          const logicalUrl = pathToFileURL(logical).href;
+          const format = inferL2sFormat(logical);
+          l2sFormatMap.set(logicalUrl, { format, filePath: logical });
+          return { url: logicalUrl, format, shortCircuit: true };
+        },
+        load(url, context, nextLoad) {
+          const entry = l2sFormatMap.get(url);
+          if (!entry) return nextLoad(url, context);
+          if (entry.format === 'commonjs') {
+            return {
+              format: 'commonjs',
+              source: origFsReadFileSync(entry.filePath, 'utf8'),
+              shortCircuit: true,
+            };
+          }
+          return {
+            format: entry.format,
+            source: origFsReadFileSync(entry.filePath),
+            shortCircuit: true,
+          };
+        },
+      });
+    } catch (_e) {
+      // Older Node without module.registerHooks falls back to fs.realpathSync shim above.
+    }
+  }
 
   // 1d. Redirect loopback bridge port 3099 -> BRIDGE_PORT (3199) for bundled plugins
   if (BRIDGE_PORT !== 3099) {
@@ -409,23 +810,52 @@ if (IS_BARE) {
     return result;
   }
 
+  const NPM_CLI_JS = NODE_REAL ? path.resolve(path.dirname(NODE_REAL), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js') : '';
+  const NPX_CLI_JS = NODE_REAL ? path.resolve(path.dirname(NODE_REAL), '..', 'lib', 'node_modules', 'npm', 'bin', 'npx-cli.js') : '';
+  const RUNTIME_BASH_SHIM = RUNTIME_DIR ? path.join(RUNTIME_DIR, 'bin', 'bash') : '';
+
+  function resolveBareShell(shellOpt) {
+    if (!shellOpt || shellOpt === true || shellOpt === '/bin/sh' || shellOpt === '/usr/bin/sh' || shellOpt === 'sh') {
+      return '/system/bin/sh';
+    }
+    if (ROOTFS && (shellOpt === path.join(ROOTFS, 'bin', 'sh') || shellOpt === path.join(ROOTFS, 'usr', 'bin', 'sh'))) {
+      return '/system/bin/sh';
+    }
+    if (shellOpt === '/bin/bash' || shellOpt === '/usr/bin/bash' || shellOpt === 'bash'
+        || (ROOTFS && (shellOpt === path.join(ROOTFS, 'bin', 'bash') || shellOpt === path.join(ROOTFS, 'usr', 'bin', 'bash')))) {
+      if (RUNTIME_BASH_SHIM && origFsExistsSync(RUNTIME_BASH_SHIM)) {
+        return RUNTIME_BASH_SHIM;
+      }
+      return '/system/bin/sh';
+    }
+    return rewriteContainerPath(shellOpt);
+  }
+
+  function normalizeExecOptions(options, forceShell) {
+    let opts = options && typeof options === 'object' ? Object.assign({}, options) : (forceShell ? {} : options);
+    if (opts && typeof opts === 'object') {
+      if (typeof opts.cwd === 'string') {
+        opts.cwd = rewriteContainerPath(opts.cwd);
+      } else if (opts.cwd instanceof URL && opts.cwd.protocol === 'file:') {
+        try {
+          opts.cwd = rewriteContainerPath(fileURLToPath(opts.cwd));
+        } catch (_e) { /* keep original */ }
+      }
+      if (forceShell || opts.shell) {
+        opts.shell = resolveBareShell(opts.shell || true);
+      }
+    }
+    return opts;
+  }
+
   function resolveExecTarget(cmd, args, options) {
     if (typeof cmd !== 'string' || !ROOTFS) return { cmd, args, options };
     const safeArgs = Array.isArray(args) ? args.slice() : [];
-    let opts = options;
+    const opts = normalizeExecOptions(options, false);
 
-    // Normalize shell option: never let Node fall back to missing /bin/sh
-    if (opts && typeof opts === 'object') {
-      if (opts.shell === true || opts.shell === '/bin/sh' || opts.shell === '/usr/bin/sh') {
-        opts = Object.assign({}, opts, { shell: path.join(ROOTFS, 'bin', 'sh') });
-      } else if (opts.shell === '/bin/bash' || opts.shell === '/usr/bin/bash') {
-        opts = Object.assign({}, opts, { shell: path.join(ROOTFS, 'bin', 'bash') });
-      }
-    }
-
-    // If options.shell is truthy, Node runs cmd inside the shell — don't rewrite cmd into ld.so argv
+    // If options.shell is truthy, Node runs cmd inside the normalized executable shell
     if (opts && opts.shell) {
-      return { cmd, args: safeArgs, options: opts };
+      return { cmd: rewriteShellCommand(cmd), args: safeArgs, options: opts };
     }
 
     if (cmd === '/bin/sh' || cmd === '/usr/bin/sh' || cmd === 'sh') {
@@ -433,64 +863,97 @@ if (IS_BARE) {
     }
     if (cmd === '/bin/bash' || cmd === '/usr/bin/bash' || cmd === 'bash') {
       if (LD_SO && LIB_DIR && BASH_REAL) {
-        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, BASH_REAL, ...safeArgs], options: opts };
+        const w = wrapGlibcExec(BASH_REAL, safeArgs);
+        return { cmd: w.cmd, args: w.args, options: opts };
       }
     }
     if (cmd === 'node' || cmd === '/usr/bin/node' || cmd === '/usr/local/bin/node' || (NODE_REAL && cmd === NODE_REAL)) {
       if (LD_SO && LIB_DIR && NODE_REAL) {
-        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, ...safeArgs], options: opts };
+        const w = wrapGlibcExec(NODE_REAL, safeArgs);
+        return { cmd: w.cmd, args: w.args, options: opts };
       }
     }
-    // Critical: when Node is launched via ld-linux-aarch64.so.1, process.execPath resolves to LD_SO.
-    // If dsh/pnpm spawns process.execPath directly with [script, ...], rewrite to invoke NODE_REAL.
+    // Critical: when Node is launched via ld-linux-aarch64.so.1 or tdsh-loader, rewrite self-reexec cleanly.
+    if (LOADER_BIN && cmd === LOADER_BIN && safeArgs[0] !== '--tdsh-interp' && LD_SO && LIB_DIR && NODE_REAL) {
+      const w = wrapGlibcExec(NODE_REAL, safeArgs);
+      return { cmd: w.cmd, args: w.args, options: opts };
+    }
     if (LD_SO && cmd === LD_SO && safeArgs[0] !== '--library-path' && LIB_DIR && NODE_REAL) {
-      return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, ...safeArgs], options: opts };
+      const w = wrapGlibcExec(NODE_REAL, safeArgs);
+      return { cmd: w.cmd, args: w.args, options: opts };
     }
     if (cmd === '/usr/bin/env' || cmd === '/bin/env') {
       const prog = safeArgs[0];
       if (prog === 'node' && LD_SO && LIB_DIR && NODE_REAL) {
-        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, ...safeArgs.slice(1)], options: opts };
+        const w = wrapGlibcExec(NODE_REAL, safeArgs.slice(1));
+        return { cmd: w.cmd, args: w.args, options: opts };
       }
       if (prog === 'bash' && LD_SO && LIB_DIR && BASH_REAL) {
-        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, BASH_REAL, ...safeArgs.slice(1)], options: opts };
+        const w = wrapGlibcExec(BASH_REAL, safeArgs.slice(1));
+        return { cmd: w.cmd, args: w.args, options: opts };
       }
       if (prog === 'sh') {
         return { cmd: '/system/bin/sh', args: safeArgs.slice(1), options: opts };
       }
       return { cmd: '/system/bin/env', args: safeArgs, options: opts };
     }
+    if ((cmd === 'npm' || cmd === '/usr/local/bin/npm' || cmd === '/usr/bin/npm' || cmd.endsWith('/npm')) && LD_SO && LIB_DIR && NODE_REAL && NPM_CLI_JS) {
+      try {
+        if (origFsStatSync(NPM_CLI_JS).isFile()) {
+          const w = wrapGlibcExec(NODE_REAL, [NPM_CLI_JS, ...safeArgs]);
+          return { cmd: w.cmd, args: w.args, options: opts };
+        }
+      } catch (_e) {}
+    }
+    if ((cmd === 'npx' || cmd === '/usr/local/bin/npx' || cmd === '/usr/bin/npx' || cmd.endsWith('/npx')) && LD_SO && LIB_DIR && NODE_REAL && NPX_CLI_JS) {
+      try {
+        if (origFsStatSync(NPX_CLI_JS).isFile()) {
+          const w = wrapGlibcExec(NODE_REAL, [NPX_CLI_JS, ...safeArgs]);
+          return { cmd: w.cmd, args: w.args, options: opts };
+        }
+      } catch (_e) {}
+    }
     if ((cmd === 'pnpm' || cmd === '/usr/local/bin/pnpm' || cmd === '/usr/bin/pnpm' || cmd.endsWith('/pnpm')) && LD_SO && LIB_DIR && NODE_REAL && PNPM_CJS) {
       try {
         if (origFsStatSync(PNPM_CJS).isFile()) {
-          return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, PNPM_CJS, ...safeArgs], options: opts };
+          const w = wrapGlibcExec(NODE_REAL, [PNPM_CJS, ...safeArgs]);
+          return { cmd: w.cmd, args: w.args, options: opts };
         }
       } catch (_e) {}
     }
     if ((cmd === 'pnpx' || cmd === '/usr/local/bin/pnpx' || cmd === '/usr/bin/pnpx' || cmd.endsWith('/pnpx')) && LD_SO && LIB_DIR && NODE_REAL && PNPX_CJS) {
       try {
         if (origFsStatSync(PNPX_CJS).isFile()) {
-          return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, PNPX_CJS, ...safeArgs], options: opts };
+          const w = wrapGlibcExec(NODE_REAL, [PNPX_CJS, ...safeArgs]);
+          return { cmd: w.cmd, args: w.args, options: opts };
         }
       } catch (_e) {}
     }
     if (cmd.startsWith('/')) {
-      if (needsGlibcLoader(cmd)) {
-        return { cmd: LD_SO, args: ['--library-path', LIB_DIR, cmd, ...safeArgs], options: opts };
+      const mappedCmd = rewriteContainerPath(cmd);
+      if (needsGlibcLoader(mappedCmd)) {
+        const w = wrapGlibcExec(mappedCmd, safeArgs);
+        return { cmd: w.cmd, args: w.args, options: opts };
       }
-      const sb = inspectShebang(cmd);
+      const sb = inspectShebang(mappedCmd);
       if (sb) {
         if ((sb.kind === 'node' || (sb.kind === 'env' && sb.prog === 'node')) && LD_SO && LIB_DIR && NODE_REAL) {
-          return { cmd: LD_SO, args: ['--library-path', LIB_DIR, NODE_REAL, ...sb.extra, cmd, ...safeArgs], options: opts };
+          const w = wrapGlibcExec(NODE_REAL, [...sb.extra, mappedCmd, ...safeArgs]);
+          return { cmd: w.cmd, args: w.args, options: opts };
         }
         if ((sb.kind === 'bash' || (sb.kind === 'env' && sb.prog === 'bash')) && LD_SO && LIB_DIR && BASH_REAL) {
-          return { cmd: LD_SO, args: ['--library-path', LIB_DIR, BASH_REAL, ...sb.extra, cmd, ...safeArgs], options: opts };
+          const w = wrapGlibcExec(BASH_REAL, [...sb.extra, mappedCmd, ...safeArgs]);
+          return { cmd: w.cmd, args: w.args, options: opts };
         }
         if (sb.kind === 'sh' || (sb.kind === 'env' && sb.prog === 'sh')) {
-          return { cmd: '/system/bin/sh', args: [...sb.extra, cmd, ...safeArgs], options: opts };
+          return { cmd: '/system/bin/sh', args: [...sb.extra, mappedCmd, ...safeArgs], options: opts };
         }
         if (sb.kind === 'env' && sb.prog) {
-          return { cmd: '/system/bin/env', args: [sb.prog, ...sb.extra, cmd, ...safeArgs], options: opts };
+          return { cmd: '/system/bin/env', args: [sb.prog, ...sb.extra, mappedCmd, ...safeArgs], options: opts };
         }
+      }
+      if (mappedCmd !== cmd) {
+        return { cmd: mappedCmd, args: safeArgs, options: opts };
       }
     }
     return { cmd, args: safeArgs, options: opts };
@@ -555,32 +1018,38 @@ if (IS_BARE) {
   childProcess.exec = function wrappedExec(command, options, callback) {
     let o = options, cb = callback;
     if (typeof o === 'function') { cb = o; o = {}; }
-    const shell = (o && o.shell && o.shell !== '/bin/sh') ? o.shell : (ROOTFS ? path.join(ROOTFS, 'bin', 'sh') : '/system/bin/sh');
-    const nextOpts = Object.assign({}, o || {}, { shell });
+    const nextOpts = normalizeExecOptions(o || {}, true);
     const cmdStr = rewriteShellCommand(command);
     return cb ? origExec(cmdStr, nextOpts, cb) : origExec(cmdStr, nextOpts);
   };
 
   childProcess.execSync = function wrappedExecSync(command, options) {
-    const o = options || {};
-    const shell = (o.shell && o.shell !== '/bin/sh') ? o.shell : (ROOTFS ? path.join(ROOTFS, 'bin', 'sh') : '/system/bin/sh');
-    return origExecSync(rewriteShellCommand(command), Object.assign({}, o, { shell }));
+    const nextOpts = normalizeExecOptions(options || {}, true);
+    return origExecSync(rewriteShellCommand(command), nextOpts);
   };
 
   childProcess.fork = function wrappedFork(modulePath, args, options) {
     let a = args, o = options;
     if (a && !Array.isArray(a)) { o = a; a = []; }
-    const nextOpts = Object.assign({}, o || {});
+    const nextOpts = normalizeExecOptions(o || {}, false) || {};
+    const mappedModulePath = typeof modulePath === 'string' ? rewriteContainerPath(modulePath) : modulePath;
     if (LD_SO && LIB_DIR && NODE_REAL) {
-      if (!nextOpts.execPath || nextOpts.execPath === NODE_REAL || nextOpts.execPath === LD_SO) {
+      if (!nextOpts.execPath || nextOpts.execPath === NODE_REAL || nextOpts.execPath === LD_SO || (LOADER_BIN && nextOpts.execPath === LOADER_BIN)) {
         const curArgv = Array.isArray(nextOpts.execArgv) ? nextOpts.execArgv : (process.execArgv || []);
-        nextOpts.execPath = LD_SO;
-        if (curArgv[0] !== '--library-path') {
-          nextOpts.execArgv = ['--library-path', LIB_DIR, NODE_REAL, ...curArgv];
+        if (LOADER_BIN) {
+          nextOpts.execPath = LOADER_BIN;
+          if (curArgv[0] !== '--tdsh-interp') {
+            nextOpts.execArgv = ['--tdsh-interp', LD_SO, '--tdsh-lib-dir', LIB_DIR, '--', NODE_REAL, ...curArgv];
+          }
+        } else {
+          nextOpts.execPath = LD_SO;
+          if (curArgv[0] !== '--library-path') {
+            nextOpts.execArgv = ['--library-path', LIB_DIR, NODE_REAL, ...curArgv];
+          }
         }
       }
     }
-    return origFork(modulePath, a || [], nextOpts);
+    return origFork(mappedModulePath, a || [], nextOpts);
   };
 }
 

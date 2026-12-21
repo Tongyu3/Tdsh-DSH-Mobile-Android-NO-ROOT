@@ -66,6 +66,149 @@ public final class Services {
     private static volatile long sLastCheckAt = 0L;
     private static final Map<String, Integer> sFails = new ConcurrentHashMap<>();
     private static final Map<String, String> sLastState = new ConcurrentHashMap<>();
+    private static final String KEY_TRACKED_TASKS = "tracked_bg_tasks_v1";
+
+    /** 统一任务状态（覆盖长期任务与临时命令，失联必须标为 UNKNOWN 而非谎报成功）。 */
+    public static final class TrackedTask {
+        public String id;
+        public String name;
+        public String status;       // RUNNING | SUCCEEDED | FAILED | CANCELLED | TIMED_OUT | UNKNOWN
+        public int exitCode;
+        public String stdoutPath;
+        public String stderrPath;
+        public String errorSummary;
+        public long startedAt;
+        public long endedAt;
+        public boolean hasSideEffects;
+        public boolean longRunning;
+    }
+
+    private static final Map<String, TrackedTask> sTracked = new ConcurrentHashMap<>();
+    private static final Map<String, Process> sTrackedProcs = new ConcurrentHashMap<>();
+
+    /** 当前正在运行中的受管任务数（容器切换前检查用）。 */
+    public static int runningTrackedTaskCount() {
+        int n = 0;
+        for (TrackedTask t : sTracked.values()) {
+            if ("RUNNING".equals(t.status)) n++;
+        }
+        return n;
+    }
+
+    /** 记录一条受管任务启动并持久化，以便宿主被系统回收后能够对账。 */
+    public static TrackedTask beginTrackedTask(Context c, String id, String name,
+                                               String stdoutPath, String stderrPath,
+                                               boolean hasSideEffects, boolean longRunning,
+                                               Process proc) {
+        TrackedTask t = new TrackedTask();
+        t.id = id;
+        t.name = name;
+        t.status = "RUNNING";
+        t.exitCode = -1;
+        t.stdoutPath = stdoutPath == null ? "" : stdoutPath;
+        t.stderrPath = stderrPath == null ? "" : stderrPath;
+        t.errorSummary = "";
+        t.startedAt = System.currentTimeMillis();
+        t.endedAt = 0L;
+        t.hasSideEffects = hasSideEffects;
+        t.longRunning = longRunning;
+        sTracked.put(id, t);
+        if (proc != null) sTrackedProcs.put(id, proc);
+        persistTrackedTasks(c);
+        return t;
+    }
+
+    public static void finishTrackedTask(Context c, String id, String status, int exitCode, String err) {
+        TrackedTask t = sTracked.get(id);
+        sTrackedProcs.remove(id);
+        if (t == null) return;
+        t.status = status;
+        t.exitCode = exitCode;
+        t.errorSummary = err == null ? "" : err;
+        t.endedAt = System.currentTimeMillis();
+        persistTrackedTasks(c);
+    }
+
+    public static boolean cancelTrackedTask(Context c, String id) {
+        Process p = sTrackedProcs.remove(id);
+        if (p != null) {
+            try { p.destroy(); } catch (Throwable ignore) { }
+        }
+        TrackedTask t = sTracked.get(id);
+        if (t != null && "RUNNING".equals(t.status)) {
+            finishTrackedTask(c, id, "CANCELLED", -1, "已手动取消");
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 宿主重启/被系统回收后的任务对账：
+     * 任何上次退出前仍为 RUNNING 的任务，本进程已失联，必须标记为 UNKNOWN（结果未知），
+     * 严禁自动重放带副作用的命令或谎报成功。
+     */
+    public static synchronized int reconcileAfterRestart(Context c) {
+        if (c == null) return 0;
+        int unknownMarked = 0;
+        try {
+            String raw = prefs(c).getString(KEY_TRACKED_TASKS, "[]");
+            JSONArray arr = new JSONArray(raw == null ? "[]" : raw);
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                TrackedTask t = new TrackedTask();
+                t.id = o.optString("id", "");
+                if (t.id.isEmpty()) continue;
+                t.name = o.optString("name", t.id);
+                t.status = o.optString("status", "UNKNOWN");
+                t.exitCode = o.optInt("exitCode", -1);
+                t.stdoutPath = o.optString("stdoutPath", "");
+                t.stderrPath = o.optString("stderrPath", "");
+                t.errorSummary = o.optString("errorSummary", "");
+                t.startedAt = o.optLong("startedAt", 0L);
+                t.endedAt = o.optLong("endedAt", 0L);
+                t.hasSideEffects = o.optBoolean("hasSideEffects", true);
+                t.longRunning = o.optBoolean("longRunning", false);
+                if ("RUNNING".equals(t.status) && !sTrackedProcs.containsKey(t.id)) {
+                    t.status = "UNKNOWN";
+                    t.endedAt = now;
+                    t.errorSummary = "宿主重启或系统回收导致失联，结果未知（未自动重放）";
+                    unknownMarked++;
+                }
+                sTracked.put(t.id, t);
+            }
+            if (unknownMarked > 0) {
+                persistTrackedTasks(c);
+                Log.w(TAG, "启动对账：发现 " + unknownMarked + " 个失联任务，已标记为 UNKNOWN（未自动重放）");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "任务对账失败", t);
+        }
+        return unknownMarked;
+    }
+
+    private static void persistTrackedTasks(Context c) {
+        if (c == null) return;
+        try {
+            JSONArray arr = new JSONArray();
+            for (TrackedTask t : sTracked.values()) {
+                JSONObject o = new JSONObject();
+                o.put("id", t.id);
+                o.put("name", t.name);
+                o.put("status", t.status);
+                o.put("exitCode", t.exitCode);
+                o.put("stdoutPath", t.stdoutPath);
+                o.put("stderrPath", t.stderrPath);
+                o.put("errorSummary", t.errorSummary);
+                o.put("startedAt", t.startedAt);
+                o.put("endedAt", t.endedAt);
+                o.put("hasSideEffects", t.hasSideEffects);
+                o.put("longRunning", t.longRunning);
+                arr.put(o);
+            }
+            prefs(c).edit().putString(KEY_TRACKED_TASKS, arr.toString()).apply();
+        } catch (Throwable ignore) { }
+    }
 
     private Services() { }
 
@@ -149,19 +292,20 @@ public final class Services {
     }
 
     private static String dirPath(Context c) {
-        return Env.IS_SU ? new File(Env.base(c), "rootfs" + DIR_GUEST).getAbsolutePath() : DIR_GUEST;
+        return RuntimeRegistry.isBareHostMode(c) ? new File(Env.base(c), "rootfs" + DIR_GUEST).getAbsolutePath() : DIR_GUEST;
     }
 
     private static String tmpPath(Context c) {
-        return Env.IS_SU ? new File(Env.base(c), "rootfs" + TMP_GUEST).getAbsolutePath() : TMP_GUEST;
+        return RuntimeRegistry.isBareHostMode(c) ? new File(Env.base(c), "rootfs" + TMP_GUEST).getAbsolutePath() : TMP_GUEST;
     }
 
     private static void writeScript(Context c, Item it) throws Exception {
+        boolean bare = RuntimeRegistry.isBareHostMode(c);
         StringBuilder sb = new StringBuilder();
-        sb.append(Env.IS_SU ? "#!/system/bin/sh\n" : "#!/bin/sh\n");
+        sb.append(bare ? "#!/system/bin/sh\n" : "#!/bin/sh\n");
         sb.append("# 由 DSH Mobile「容器常驻服务」自动生成 —— 在这里改没用，改 App 里的配置\n");
         sb.append("# 服务名: ").append(it.name).append('\n');
-        sb.append(Env.IS_SU ? "cd \"$HOME\" 2>/dev/null || true\n" : "cd /root 2>/dev/null || true\n");
+        sb.append(bare ? "cd \"$HOME\" 2>/dev/null || true\n" : "cd /root 2>/dev/null || true\n");
         sb.append(it.cmd).append('\n');
         FileOutputStream os = new FileOutputStream(scriptFile(c, it));
         try {
@@ -190,7 +334,7 @@ public final class Services {
         String pid = tmp + "/dsh-svc-" + it.id + ".pid";
         String log = tmp + "/dsh-svc-" + it.id + ".log";
         String script = dirPath(c) + "/" + it.id + ".sh";
-        String shellBin = Env.IS_SU ? "/system/bin/sh" : "/bin/sh";
+        String shellBin = RuntimeRegistry.isBareHostMode(c) ? "/system/bin/sh" : "/bin/sh";
         String sh = "P=\"" + pid + "\"; "
                 + "if [ -f \"$P\" ] && kill -0 $(cat \"$P\") 2>/dev/null; then echo ALREADY; exit 0; fi; "
                 + "nohup " + shellBin + " \"" + script + "\" >> \"" + log + "\" 2>&1 & "
@@ -218,16 +362,7 @@ public final class Services {
             File base = Env.base(c);
             String tokenDir = PhoneBridge.tokenDir(c);
             String apiKey = DshService.getApiKey(c);
-            ProcessBuilder pb;
-            if (Env.IS_SU) {
-                pb = SuRuntime.buildDirectShellProcess(c, base, script, tokenDir, apiKey);
-            } else {
-                List<String> args = new ArrayList<>();
-                args.add("-lc");
-                args.add(script);
-                String[] cmd = Env.containerCommandDetached(base, apiKey, tokenDir, "/bin/bash", args);
-                pb = Env.buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
-            }
+            ProcessBuilder pb = RuntimeRegistry.current(c).buildShellProcess(c, base, script, tokenDir, apiKey);
             final Process p = pb.start();
             final java.io.BufferedReader br = new java.io.BufferedReader(
                     new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
@@ -379,16 +514,7 @@ public final class Services {
             File base = Env.base(c);
             String tokenDir = PhoneBridge.tokenDir(c);
             String apiKey = DshService.getApiKey(c);
-            ProcessBuilder pb;
-            if (Env.IS_SU) {
-                pb = SuRuntime.buildDirectShellProcess(c, base, script, tokenDir, apiKey);
-            } else {
-                List<String> args = new ArrayList<>();
-                args.add("-lc");
-                args.add(script);
-                String[] cmd = Env.containerCommandDetached(base, apiKey, tokenDir, "/bin/bash", args);
-                pb = Env.buildProcess(base, cmd, new File(base, "lib").getAbsolutePath());
-            }
+            ProcessBuilder pb = RuntimeRegistry.current(c).buildShellProcess(c, base, script, tokenDir, apiKey);
             final Process p = pb.start();
             final StringBuilder sb = new StringBuilder();
             Thread reader = new Thread(() -> {

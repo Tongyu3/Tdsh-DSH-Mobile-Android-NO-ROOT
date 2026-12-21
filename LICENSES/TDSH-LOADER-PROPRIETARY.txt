@@ -1,0 +1,41 @@
+# Tdsh Self-Developed Loader & Runtime Core — Proprietary License
+# Copyright (c) 2026 Tongyu3. All Rights Reserved.
+
+PROPRIETARY LICENSE — NOT UNDER THE MIT LICENSE
+
+This license governs the following original Tdsh components ("Proprietary Components"):
+  1. The `tdsh-loader` ARM64 user-space ELF64 loader binary (`assets/tdsh-loader`)
+     and its complete source code, AArch64 build toolchain, ELF provenance note,
+     and fingerprint verification tools (`tdsh-loader-core`);
+  2. The host-attestation and provenance verification modules (`NativeLoaderAttest.java`
+     and corresponding native attestation logic in `NativeLoaderRuntime.java`).
+
+1. NO MIT LICENSE GRANT
+   Notwithstanding any MIT License present in the root directory of a Tdsh public
+   repository, the Proprietary Components are expressly EXCLUDED from the MIT License.
+   All rights not expressly granted below are reserved by Tongyu3.
+
+2. PERMITTED END-USER USE
+   End users may run the unmodified `tdsh-loader` binary solely as distributed inside
+   official, unmodified Tdsh / Tdsh—su release packages signed by Tongyu3.
+
+3. PROHIBITED ACTS (WITHOUT PRIOR WRITTEN AUTHORIZATION)
+   You may NOT:
+   (a) Extract, copy, redistribute, or embed `tdsh-loader` into any other application,
+       container, runtime, or repackaged APK;
+   (b) Remove, alter, obscure, or bypass any copyright notice, ELF provenance note
+       (`.note.tdsh.provenance`), fingerprint, or host-attestation check;
+   (c) Reverse engineer, decompile, or create derivative works of the Proprietary
+       Components for competitive or unauthorized redistribution.
+
+4. AUTHORIZED PARTNERS
+   Named partners granted access to the private `tdsh-loader-core` repository are
+   authorized to inspect, build, customize brand/package configuration, and audit
+   fingerprints in accordance with the partner agreement with Tongyu3.
+
+5. THIRD-PARTY OPEN-SOURCE COMPONENTS (UNAFFECTED)
+   This proprietary license applies ONLY to Tongyu3's original Proprietary Components.
+   Third-party open-source components bundled alongside Tdsh (including GNU libc under
+   LGPL-2.1+, GNU Bash / BusyBox / PRoot under GPL, official Node.js under MIT, and
+   DSH packages under their respective licenses) remain governed strictly by their
+   own upstream licenses (see `LICENSES/`).

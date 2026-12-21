@@ -240,6 +240,18 @@
         + 'html[data-dsh-e2e="1"][data-dsh-mobile="1"] [data-sidebar-right-panel]{',
     '  padding-top:var(--dsh-top-pad,0px)!important;box-sizing:border-box!important;',
     '}',
+    /* DSH 0.3.0 全局整页（连接器 / 插件市场 / 定时任务 / Agent 预设等）带 data-global-panel：
+       统一让出状态栏与顶部鲸鱼/返回胶囊行，不压住页面标题。 */
+    'html[data-dsh-e2e="1"][data-dsh-mobile="1"] [data-dsh-frame] [data-global-panel]{',
+    '  padding-top:calc(var(--dsh-top-pad,0px) + 52px)!important;box-sizing:border-box!important;',
+    '}',
+    /* DSH 0.3.0 悬浮会话面板（SessionPanel）与右侧栏窄屏防溢出 */
+    'html[data-dsh-mobile="1"] [data-session-panel="overlay"]{',
+    '  max-width:calc(100vw - 16px)!important;z-index:65!important;',
+    '}',
+    'html[data-dsh-mobile="1"] [data-sidebar-right-panel]{',
+    '  max-width:100vw!important;',
+    '}',
     'html[data-dsh-e2e="1"][data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"],'
         + 'html[data-dsh-e2e="1"][data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]{',
     '  top:0!important;height:100%!important;max-height:100%!important;'
@@ -487,7 +499,8 @@
      * 注意用**精确匹配**（=）而不是 *=，否则会把抽屉里的「收起侧边栏」也误杀。
      */
     'button[aria-label="打开侧边栏"],',
-    'button[aria-label="显示侧边栏"]:not(#dsh-rail-btn){',
+    'button[aria-label="显示侧边栏"]:not(#dsh-rail-btn),',
+    'html[data-dsh-mobile="1"] [data-shell-leading] button[data-sidebar-opener]{',
     '  display:none!important;',
     '}',
     /*
@@ -1199,6 +1212,8 @@
      * 图形也偏小，于是"大小和粗细跟别的不统一"（用户一眼就看出来了）。
      * 现在统一画在 16×16 上，描边沿用原生的（CSS 给，不用自己设）。
      */
+    var ICON_CONTAINER = '<path d="M8 2.2 13.5 5.2v5.6L8 13.8 2.5 10.8V5.2L8 2.2Z"/>'
+      + '<path d="M2.5 5.2 8 8.2l5.5-3M8 8.2v5.6"/>';
     var ICON_KEY = '<circle cx="8" cy="4.6" r="2.5"/>'      // 竖着的钥匙：上面是空心钥匙柄
                  + '<path d="M8 7.1v7.3"/>'                  // 杆
                  + '<path d="M8 10.4h2.9"/>'                 // 齿
@@ -1293,12 +1308,11 @@
 
     /*
      * 本机入口收成两个（用户要求）：
-     *   · API Key —— 单独留一个，钥匙图标
-     *   · 手机权限 —— 其余全部（手机控制/白名单/插件市场/常驻服务/内核升级/桌面图标）
-     *     收进这个大类，图标是一部线条手机
+     *   · 容器启动项 —— 容器模式、终端修复、历史备份、外观、网络与 API Key 集中入口
+     *   · 手机权限 —— 手机控制/白名单/插件市场/常驻服务/内核升级/桌面图标
      * 并且**去掉所有「（本机）」后缀** —— 混在原生分类里那一截括号最显杂乱。
      */
-    addEntry('data-dsh-appsettings', 'API Key', 'openAppSettings', ICON_KEY);
+    addEntry('data-dsh-appsettings', '容器启动项', 'openAppSettings', ICON_CONTAINER);
     addEntry('data-dsh-phoneperm', '手机权限', 'openPhonePerm', ICON_PHONE);
   }
 
@@ -1893,25 +1907,39 @@
     }
 
     if (document.documentElement.getAttribute('data-dsh-v22') === '1') {
-      var lead = document.querySelector('[data-shell-leading] button[aria-label*="侧边栏"]')
-              || document.querySelector('button[aria-label="打开侧边栏"]')
-              || document.querySelector('button[aria-label="收起侧边栏"]')
-              || document.querySelector('[data-slot="sidebar"] button[aria-label*="侧边栏"]');
-      if (!lead) { railDiag('v22: 找不到侧栏切换按钮'); return false; }
-      var lbl2 = lead.getAttribute('aria-label') || '';
+      var fr22 = document.querySelector('[data-dsh-frame]') || document.querySelector('[data-sidebar-drawer]');
+      var isCollapsed22 = !!(fr22 && fr22.hasAttribute('data-sidebar-collapsed'));
       var wantCollapse = !!hidden;
-      var isCollapse = lbl2.indexOf('收起') >= 0;
-      railDiag('v22: 按钮="' + lbl2 + '"，目标' + (wantCollapse ? '收起' : '展开'));
-      /*
-       * 按钮标签写的是**动作**：要展开就点「打开」，要收起就点「收起」。
-       * ⚠️ 用 railDelegating 包住这一击：它会再次进入我们自己的 click 监听器，
-       * 不包就会被当成"用户又点了一次"，再递归一轮（0.2.1 上正好把这一击吞掉）。
-       */
-      if (isCollapse === wantCollapse) {
-        var prevD2 = railDelegating;
+      if (wantCollapse) {
+        if (isCollapsed22) return true;
+        // DSH 0.3.0 展开抽屉时会给 [data-shell-leading] 加 inert="inert"，因此关闭优先点 [data-sidebar-mask]（永不 inert 且多语言无关）
+        var closeBtn22 = document.querySelector('[data-sidebar-mask]')
+                || document.querySelector('[data-slot="sidebar"] button[aria-label*="收起"]')
+                || document.querySelector('[data-slot="sidebar"] button[aria-label*="Collapse" i]')
+                || document.querySelector('[data-slot="sidebar"] button[aria-label*="Close" i]')
+                || document.querySelector('button[aria-label="收起侧边栏"]');
+        if (!closeBtn22) { railDiag('v22: 找不到抽屉关闭目标'); return false; }
+        railDiag('v22: 关闭抽屉 -> ' + (closeBtn22.getAttribute('aria-label') || closeBtn22.getAttribute('data-sidebar-mask') || closeBtn22.tagName));
+        var prevDc = railDelegating;
         railDelegating = true;
-        try { lead.click(); } finally { railDelegating = prevD2; }
+        try { closeBtn22.click(); } finally { railDelegating = prevDc; }
+        return true;
       }
+      if (!isCollapsed22 && fr22) return true;
+      // 展开优先点 0.3.0 稳定属性 [data-sidebar-opener]（兼容中/英/日等所有界面语言）
+      var lead = document.querySelector('[data-shell-leading] button[data-sidebar-opener]')
+              || document.querySelector('button[data-sidebar-opener]')
+              || document.querySelector('[data-shell-leading] button[aria-label*="侧边栏"]')
+              || document.querySelector('[data-shell-leading] button[aria-label*="sidebar" i]')
+              || document.querySelector('button[aria-label="打开侧边栏"]')
+              || document.querySelector('button[aria-label="Open sidebar" i]')
+              || document.querySelector('[data-slot="sidebar"] button[aria-label*="侧边栏"]');
+      if (!lead) { railDiag('v22: 找不到侧栏打开按钮'); return false; }
+      var lbl2 = lead.getAttribute('aria-label') || 'data-sidebar-opener';
+      railDiag('v22: 打开抽屉 -> "' + lbl2 + '"');
+      var prevD2 = railDelegating;
+      railDelegating = true;
+      try { lead.click(); } finally { railDelegating = prevD2; }
       return true;
     }
 
@@ -3513,6 +3541,12 @@ function patchDownloads() {
          *    则其可见主面板子元素同样视为第三方插件整页视图，自动挂载「‹ 返回」胶囊与系统返回键支持。
          */
         var findMainFullPage = function () {
+          // 0) DSH 0.3.0 原生全局整页标记（连接器 / 插件市场 / 定时任务 / Agent 预设 / Forge 等）
+          var gp = document.querySelector('[data-dsh-frame] [data-global-panel]');
+          if (gp) {
+            var gpr = gp.getBoundingClientRect ? gp.getBoundingClientRect() : null;
+            if (gpr && gpr.width > 120 && gpr.height > 120) return gp;
+          }
           var direct = document.querySelector('[data-slot="main"] > section[class*="page"],'
                                             + ' [data-slot="main"] > [data-plugin-panel]');
           if (direct) {
@@ -3556,25 +3590,28 @@ function patchDownloads() {
         }
         if (pg && pgVisible && narrow) {
           /*
-           * 整页视图顶部避让（含边到边安全区 + 左上角鲸鱼与「‹ 返回」胶囊，不压住页面标题）
+           * 整页视图顶部避让（含边到边安全区 + 左上角鲸鱼与「‹ 返回」胶囊，不压住页面标题）。
+           * DSH 0.3.0 的 [data-global-panel] 已通过 CSS 规则精确设置 padding-top，无需再叠加 margin-top。
            */
-          var fr = document.querySelector('[data-dsh-frame]');
-          var base = fr ? Math.max(0, fr.getBoundingClientRect().top) : 0;
-          var e2ePad = parseFloat(document.documentElement.style.getPropertyValue('--dsh-top-pad') || '0') || 0;
-          var target = Math.max(base, e2ePad) + 54;
-          var curM = parseFloat(pg.style.marginTop || '0') || 0;
-          var natural = pg.getBoundingClientRect().top - curM;
-          var want = target - natural;
-          if (want < -24) want = -24;
-          if (want > 96) want = 96;
-          if (Math.abs(want) < 2) {
-            if (pg.style.marginTop) pg.style.removeProperty('margin-top');
-          } else {
-            var wantPx = Math.round(want) + 'px';
-            if (pg.style.marginTop !== wantPx) pg.style.setProperty('margin-top', wantPx, 'important');
+          if (!pg.hasAttribute('data-global-panel')) {
+            var fr = document.querySelector('[data-dsh-frame]');
+            var base = fr ? Math.max(0, fr.getBoundingClientRect().top) : 0;
+            var e2ePad = parseFloat(document.documentElement.style.getPropertyValue('--dsh-top-pad') || '0') || 0;
+            var target = Math.max(base, e2ePad) + 54;
+            var curM = parseFloat(pg.style.marginTop || '0') || 0;
+            var natural = pg.getBoundingClientRect().top - curM;
+            var want = target - natural;
+            if (want < -24) want = -24;
+            if (want > 96) want = 96;
+            if (Math.abs(want) < 2) {
+              if (pg.style.marginTop) pg.style.removeProperty('margin-top');
+            } else {
+              var wantPx = Math.round(want) + 'px';
+              if (pg.style.marginTop !== wantPx) pg.style.setProperty('margin-top', wantPx, 'important');
+            }
+            if (pg.style.minHeight) pg.style.removeProperty('min-height');
+            W.__dshShiftEl = pg;
           }
-          if (pg.style.minHeight) pg.style.removeProperty('min-height');
-          W.__dshShiftEl = pg;
         }
         // 确保整页视图顶部「‹ 返回」胶囊按钮已挂载
         if (narrow && document.body && !document.getElementById('dsh-page-back-btn')) {
@@ -3756,7 +3793,6 @@ function patchDownloads() {
       } catch (e) { }
       var h = readStatusBarHeight(force);
       if (h <= 0) return 0;
-      if (window.innerWidth > window.innerHeight) return 0;
       return Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
     }
     W.__dshSetSafeTop = function (cssPx) {
@@ -3873,8 +3909,7 @@ function patchDownloads() {
           } else {
             var h = readStatusBarHeight(forceH);
             if (h > 0) {
-              var landscape = window.innerWidth > window.innerHeight;
-              var base = landscape ? 0 : Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
+              var base = Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
               px = base + 'px';
             }
           }
@@ -4203,6 +4238,14 @@ function patchDownloads() {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         return 'true';
       }
+      // 3b) DSH 0.3.0 悬浮会话面板（SessionPanel）→ 先关掉面板
+      var spanel = document.querySelector('[data-session-panel="overlay"]');
+      if (spanel && spanel.getBoundingClientRect && spanel.getBoundingClientRect().width > 20) {
+        var spToggle = document.querySelector('header button[aria-expanded="true"][aria-controls*="session-panel"], header button[data-session-panel-toggle][aria-expanded="true"]');
+        if (spToggle) { spToggle.click(); return 'true'; }
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        return 'true';
+      }
       /*
        * 4) 右侧栏：**分层退**。
        * 面板里如果开着标签页（终端 / 文件预览），第一次返回应该先关掉那个标签、
@@ -4212,7 +4255,9 @@ function patchDownloads() {
       if (panel) {
         var tabClose = panel.querySelector('[class*="_tabClose"]');
         if (tabClose) { tabClose.click(); return 'true'; }
-        var collapse = document.querySelector('button[aria-label="收起右侧边栏"]');
+        var collapse = document.querySelector('button[aria-label="收起右侧边栏"]')
+                || document.querySelector('button[aria-label*="右侧边栏"]')
+                || document.querySelector('button[aria-label*="right sidebar" i]');
         if (collapse) { collapse.click(); return 'true'; }
       }
       /*

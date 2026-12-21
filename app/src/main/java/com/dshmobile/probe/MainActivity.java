@@ -1224,6 +1224,7 @@ public class MainActivity extends Activity {
                 }
                 if (!DshService.isCreated() && !DshService.isAlive()
                         && !DshService.isUserStopped(MainActivity.this)
+                        && !RuntimeRegistry.shouldPromptSelectorOnForegroundLaunch(MainActivity.this)
                         && Region.get(MainActivity.this) != null
                         && isContainerReady() && stampValid()
                         && !KernelUpgrade.bundledNewer(MainActivity.this)
@@ -3299,7 +3300,7 @@ public class MainActivity extends Activity {
             }
             java.io.FileOutputStream fos = new java.io.FileOutputStream(f, false);
             try {
-                fos.write(sb.toString().getBytes("UTF-8"));
+                fos.write(Env.redactSecrets(sb.toString()).getBytes("UTF-8"));
                 fos.flush();
             } finally {
                 fos.close();
@@ -3930,7 +3931,20 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean sSelectorHandledThisLaunch = false;
+
     private void startProvisioning(String trigger) {
+        if (!sSelectorHandledThisLaunch && RuntimeRegistry.shouldPromptSelectorOnForegroundLaunch(this)) {
+            sSelectorHandledThisLaunch = true;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    startProvisioning(trigger);
+                    return;
+                }
+                ContainerSelectorDialog.show(MainActivity.this, (mode, ask) -> startProvisioning(trigger));
+            });
+            return;
+        }
         if (!sProvisioning.compareAndSet(false, true)) {
             this.appendReport("  [跳过] 已有初始化流程在跑（触发源: " + trigger + "）\n");
             return;
@@ -4382,8 +4396,9 @@ public class MainActivity extends Activity {
         }
         sForceFullTest = false;
 
-        if (Env.IS_SU) {
-            runSuProvision(base, r);
+        RuntimeMode selMode = RuntimeRegistry.selectedMode(this);
+        if (selMode != RuntimeMode.COMPAT_PROOT) {
+            runDirectRuntimeProvision(base, r, selMode);
             return;
         }
 
@@ -4490,6 +4505,153 @@ public class MainActivity extends Activity {
      *   3. 纯 Java 并发拉取并解压 DSH 0.2.2-rc.5（零 npm / 零 proot）
      *   4. 直接启动前台服务并打开 WebView（之后每次冷启动 1.5–3s 秒开）
      */
+    /** 极速模式 / 自研加载器模式共享的零 PRoot 隔离初始化链（绝不改写旧 Ubuntu rootfs）。 */
+    private void runDirectRuntimeProvision(File base, StringBuilder r, RuntimeMode mode) {
+        if (mode == RuntimeMode.EXPRESS_SU && Env.IS_SU) {
+            runSuProvision(base, r);
+            return;
+        }
+        File rootfs = new File(base, "rootfs");
+        ContainerRuntime rt = RuntimeRegistry.get(mode);
+        try {
+            r.append("RT 1 · 准备隔离运行环境（").append(mode.displayName).append(" · ").append(mode.shortBadge).append("）\n");
+            splashProgress(0.18f);
+            long t0 = System.currentTimeMillis();
+            rt.prepare(this, base);
+            String step1 = "  ✅ 隔离运行库已就绪（" + (System.currentTimeMillis() - t0) + "ms · 目录 "
+                    + rt.runtimeRoot(base).getName() + "/）\n";
+            r.append(step1);
+            appendReport("RT 1 · " + mode.displayName + "\n" + step1);
+            splashProgress(0.28f);
+
+            r.append("RT 2 · 准备官方未改写 arm64 Node ").append(NODE_VERSION).append('\n');
+            StringBuilder nodeLog = new StringBuilder();
+            File nodeBin = SuRuntime.nodeBin(base);
+            if (!(nodeBin.isFile() && nodeBin.length() > 0)) {
+                String space = spaceProblem(base, 260L * 1024 * 1024);
+                if (space != null) {
+                    onProvisionFailed(new IllegalStateException(space));
+                    return;
+                }
+                File archive = new File(base, NODE_DIR + ".tar.gz");
+                if (archive.exists() && archive.length() < NODE_MIN_BYTES) {
+                    Env.deleteRecursively(archive);
+                }
+                if (!(archive.exists() && archive.length() >= NODE_MIN_BYTES)) {
+                    String[] urls = Region.nodeUrls(this);
+                    boolean ok = false;
+                    for (int i = 0; i < urls.length && !ok; i++) {
+                        try {
+                            progress(nodeLog, "  下载 Node（源 " + (i + 1) + "/" + urls.length + "）: " + urls[i] + "\n");
+                            download(urls[i], archive, NODE_MIN_BYTES);
+                            ok = true;
+                        } catch (Throwable t) {
+                            progress(nodeLog, "  该源失败: " + t.getMessage() + "\n");
+                            Env.deleteRecursively(new File(archive.getAbsolutePath() + ".part"));
+                            Env.deleteRecursively(archive);
+                        }
+                    }
+                    if (!ok) {
+                        onProvisionFailed(new IllegalStateException("Node 下载失败（所有源均不可用）"));
+                        return;
+                    }
+                }
+                progress(nodeLog, "  解压 Node 到 rootfs/opt …\n");
+                Env.deleteRecursively(new File(rootfs, "opt/" + NODE_DIR));
+                extractTarGz(archive, new File(rootfs, "opt"));
+            } else {
+                nodeLog.append("  Node 已就位，跳过下载\n");
+            }
+
+            ContainerRuntime.HealthResult hr = rt.checkHealth(this, base);
+            nodeLog.append("  运行时自检 : ").append(hr.summary).append('\n');
+            if (!hr.healthy) {
+                r.append(nodeLog);
+                appendReport("RT 2 自检失败\n" + nodeLog);
+                onProvisionFailed(new IllegalStateException(mode.displayName + " 自检未通过：" + hr.summary));
+                return;
+            }
+
+            String nodeVerOut = "";
+            int nodeExit = -1;
+            try {
+                Process np = rt.buildNodeProcess(this, base,
+                        java.util.Collections.singletonList("--version"), PhoneBridge.tokenDir(this)).start();
+                StringBuilder outSb = new StringBuilder();
+                try (java.io.BufferedReader br = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(np.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+                    String ln;
+                    while ((ln = br.readLine()) != null) outSb.append(ln).append('\n');
+                }
+                Proc.waitFor(np, 15000L);
+                try { nodeExit = np.exitValue(); } catch (Throwable ignore) { }
+                nodeVerOut = outSb.toString().trim();
+            } catch (Throwable t) {
+                nodeVerOut = "ERR: " + t.getMessage();
+            }
+            nodeLog.append("  直跑验证 : [exit=").append(nodeExit).append("] ").append(oneLine(nodeVerOut)).append('\n');
+            if (!nodeVerOut.contains(NODE_VERSION)) {
+                r.append(nodeLog);
+                appendReport("RT 2 失败\n" + nodeLog);
+                onProvisionFailed(new IllegalStateException(mode.displayName + " 启动 Node 失败（exit=" + nodeExit + "）：" + oneLine(nodeVerOut)));
+                return;
+            }
+            r.append(nodeLog);
+            appendReport("RT 2 · Node\n" + nodeLog);
+            splashProgress(0.55f);
+
+            r.append("RT 3 · 校验 DSH ").append(KernelUpgrade.BUNDLED_VERSION).append("（纯 Java 并发）\n");
+            StringBuilder dshLog = new StringBuilder();
+            File dshJs = SuRuntime.dshBinJs(base);
+            if (!dshJs.isFile()) {
+                KernelUpgrade.beginInstall(this);
+                try {
+                    String err = PureKernelInstall.install(getApplicationContext(),
+                            new PureKernelInstall.ProgressListener() {
+                                @Override public void onLine(String line) {
+                                    progress(dshLog, "    " + line + "\n");
+                                }
+                                @Override public void onFraction(float f) {
+                                    splashProgress(0.55f + 0.33f * f);
+                                }
+                            });
+                    if (err != null) {
+                        r.append(dshLog);
+                        appendReport("RT 3 失败: " + err + "\n");
+                        onProvisionFailed(new IllegalStateException("DSH 安装失败：" + firstLine(err)));
+                        return;
+                    }
+                } finally {
+                    KernelUpgrade.endInstall(this);
+                }
+            } else {
+                dshLog.append("  DSH 内核已就位，跳过安装\n");
+            }
+            KernelUpgrade.repairExecBits(this);
+            KernelUpgrade.ensureDshLauncher(this);
+            rt.prepare(this, base);
+            r.append(dshLog);
+            appendReport("RT 3 · DSH\n" + dshLog);
+            splashProgress(0.90f);
+
+            Env.ensureStorageMounts(base);
+            r.append("Phase 2 · 启动服务（").append(mode.displayName).append(" · 端口 ").append(Env.DSH_PORT).append("）\n");
+            splashProgress(0.95f);
+            r.append(startWebAndWait());
+            markVerified();
+
+            final String finalText = r.toString();
+            runOnUiThread(() -> {
+                String cur = output.getText().toString();
+                if (sLastFailure != null) output.setText(cur + finalText);
+                else output.setText(cur.replace("检查中…\n", "") + finalText);
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "runDirectRuntimeProvision failed", t);
+            onProvisionFailed(t);
+        }
+    }
+
     private void runSuProvision(File base, StringBuilder r) {
         File rootfs = new File(base, "rootfs");
         try {
@@ -7862,40 +8024,29 @@ public class MainActivity extends Activity {
         box.setPadding(0,0,0,0);
 
         boolean ready = isContainerReady() && DshService.getUrl() != null;
+        final android.app.Dialog[] holder = new android.app.Dialog[1];
 
-        // ── 状态卡片（原来的密集说明改成"一眼看到现状"）──────────────
-        LinearLayout cStatus = Ui.group(this);
-        cStatus.addView(Ui.item(this, "🩺", ready ? Ui.ok() : Ui.WARN,
+        // ── 1. 容器与启动（顶部核心入口：状态 / 运行模式 / 终端修复 / 安全启动 / 启停）──
+        LinearLayout cBoot = Ui.card(this, "容器与启动", null);
+        cBoot.addView(Ui.item(this, "🩺", ready ? Ui.ok() : Ui.WARN,
                 ready ? "容器已就绪" : "容器未就绪",
-                ready ? null : "启动后应用此处保存的 Key",
+                ready ? RuntimeRegistry.activeBadge(this) : "启动后应用下方配置与运行模式",
                 Ui.pill(this, ready ? "运行中" : "待启动", ready ? Ui.ok() : Ui.WARN),
                 null));
         if (sLastFailure != null) {
-            cStatus.addView(Ui.item(this, "⚠️", Ui.WARN, "最近一次初始化失败",
+            cBoot.addView(Ui.item(this, "⚠️", Ui.WARN, "最近一次初始化失败",
                     firstLine(sLastFailure), null, null));
         }
-        box.addView(cStatus);
-
-        // ── 常用（容器终端 / 备份）──────────────────────────────
-        LinearLayout cCommon = Ui.group(this);
-        box.addView(cCommon);
-
-
-        /*
-         * ── 容器终端 / 历史备份（2026-10-30 用户要求）──────────────
-         *
-         * 用户原话大意：初始化这里的设置里要能直接进容器终端，终端要能一键修复容器；
-         * 而且**升级新版本后历史必须还在**。
-         *
-         * 所以这一段做两件事：
-         *   ① 把「容器终端」的入口从「手机权限」二级页提到这里 —— 容器坏了的时候，
-         *      用户最先看到的就是这个设置框，不该再让他去翻菜单；
-         *   ② 在同一个框里显示历史对话数量，并给一个「备份到 /sdcard」的按钮。
-         *      历史只有一份（<base>/rootfs/root/.dsh/sessions），看得见、能备份，才叫放心。
-         */
-        final android.app.Dialog[] holder = new android.app.Dialog[1];
-
-        cCommon.addView(Ui.item(this,">_",Ui.TEXT,"容器终端与修复",null,Ui.chevron(this),
+        cBoot.addView(Ui.item(this, "⚡", Ui.ACCENT,
+                "容器运行模式",
+                RuntimeRegistry.activeBadge(this),
+                Ui.chevron(this),
+                v -> {
+                    if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+                    startActivity(new Intent(MainActivity.this, RuntimeSettingsActivity.class));
+                }));
+        cBoot.addView(Ui.item(this, ">_", Ui.TEXT, "容器终端与修复",
+                "命令行排查、体检与一键修复", Ui.chevron(this),
                 v -> {
                     if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
                     try {
@@ -7904,16 +8055,165 @@ public class MainActivity extends Activity {
                         uiHandler.post(() -> toast("打不开容器终端：" + t));
                     }
                 }));
+        final boolean safeNow = Env.safeModeActive(this);
+        final int offNow = Env.disabledBundles(this).size();
+        cBoot.addView(Ui.row(this, (safeNow ? "安全启动：已开启" : "安全启动（禁用第三方插件）"),
+                safeNow
+                        ? "第三方插件已停用 " + offNow + " 个 · 点这里恢复全部并重启"
+                        : "仅加载官方与自带插件，插件卡住界面时用它",
+                v -> {
+                    if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+                    toggleSafeBoot();
+                }));
+        try {
+            final boolean stoppedNow = DshService.isUserStopped(this);
+            cBoot.addView(Ui.row(this,
+                    stoppedNow ? "启动 DSH" : "停止 DSH（不再自动重启）",
+                    stoppedNow ? "已手动停止：不会自己起来。点这里重新启动"
+                               : "停掉容器里的 dsh 并关掉自动重启；想用时再点这里",
+                    v -> {
+                        if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
+                        if (DshService.isUserStopped(this)) {
+                            DshService.setUserStopped(this, false);
+                            appendReport("  [设置] 用户手动启动 DSH\n");
+                            toast("正在启动 DSH…");
+                            startProvisioning("手动启动");
+                        } else {
+                            Panels.alert(this)
+                                    .setTitle("停止 DSH？")
+                                    .setMessage("会停掉容器里的 dsh（对话数据不会丢），"
+                                            + "并且**不再自动重启**。\n\n"
+                                            + "想用时回到这里点「启动 DSH」即可。")
+                                    .setPositiveButton("停止", (d, w) -> {
+                                        DshService.stopByUser(this);
+                                        appendReport("  [设置] 用户手动停止 DSH\n");
+                                        toast("已停止（不会自动重启）");
+                                        statusBar.setText(BuildConfig.APP_BRAND + " · 已停止（手动）");
+                                        webView.setVisibility(View.GONE);
+                                        if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
+                                        output.setVisibility(View.VISIBLE);
+                                        appendBanner("DSH 已停止。要重新启动：容器启动项 →「启动 DSH」。\n");
+                                    })
+                                    .setNegativeButton("取消", null)
+                                    .show();
+                        }
+                    }));
+        } catch (Throwable ignore) { }
+        box.addView(cBoot);
 
-        cCommon.addView(Ui.item(this,"📂",Ui.TEXT,"备份历史对话到 /sdcard",
-                "卸载后仍保留在 .dsh-phone/backup/",Ui.chevron(this),
+        // ── 2. 历史会话与备份（原本分散的两处已合并到同一分组）──
+        LinearLayout cHist = Ui.card(this, "历史会话与备份", null);
+        int nSes = countSessions();
+        cHist.addView(Ui.item(this, "🗂", Ui.ACCENT, "会话数量",
+                "覆盖升级不会删历史；卸载前可先备份到 /sdcard",
+                Ui.pill(this, nSes < 0 ? "读不到" : nSes + " 个", nSes < 0 ? Ui.WARN : Ui.ok()),
+                null));
+        cHist.addView(Ui.item(this, "📂", Ui.TEXT, "备份历史对话到 /sdcard",
+                "卸载后仍保留在 " + Env.SHARED_DIR.replace("/sdcard/", "") + "/backup/", Ui.chevron(this),
                 v -> {
                     if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
                     backupSessionsToShared();
                 }));
+        cHist.addView(Ui.item(this, "📦", Ui.TEXT, "历史备份与还原",
+                "查看已有备份或一键恢复", Ui.chevron(this),
+                v -> startActivity(new Intent(this, HistoryBackupActivity.class))));
+        cHist.addView(Ui.row(this, "删除历史对话（含已归档）",
+                "彻底清除、不可恢复；API Key、插件、白名单不受影响",
+                v -> confirmWipeSessions()));
+        box.addView(cHist);
 
-        cCommon.addView(Ui.item(this,"📦",Ui.TEXT,"历史备份与还原",null,Ui.chevron(this),
-                v -> startActivity(new Intent(this,HistoryBackupActivity.class))));
+        // ── 3. 网络与模型配置（API Key / 中转站 / DNS / 本地启动扩展）──
+        LinearLayout cKey = Ui.card(this, "网络与模型配置",
+                "API Key 只存本机不上传；已经在 DSH 里配好的话可留空。");
+
+        final EditText input = new EditText(this);
+        Ui.styleInput(input);   // 底色/文字/提示色随主题
+        input.setHint("sk-...");
+        input.setTextSize(14f);
+        input.setText(DshService.getApiKey(this));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = pad / 2;
+        input.setSingleLine();
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setTypeface(android.graphics.Typeface.DEFAULT);
+        input.setSaveEnabled(false);
+        LinearLayout entry = new LinearLayout(this);
+        entry.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        entry.addView(input,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+        android.widget.ImageView eye = new android.widget.ImageView(this);
+        eye.setImageDrawable(new LineIcon(this,"eye",Ui.TEXT,22));
+        eye.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+        eye.setContentDescription("显示密钥");
+        eye.setOnClickListener(v -> {
+            boolean reveal = input.getTransformationMethod() != null;
+            int cursor = input.getSelectionEnd();
+            input.setTransformationMethod(reveal ? null : android.text.method.PasswordTransformationMethod.getInstance());
+            if (cursor >= 0) input.setSelection(cursor);
+            eye.setContentDescription(reveal ? "隐藏密钥" : "显示密钥");
+            eye.setAlpha(reveal ? .6f : 1f);
+        });
+        Ui.press(eye,24);
+        entry.addView(eye,Ui.dp(this,48),Ui.dp(this,48));
+        cKey.addView(entry,lp);
+
+        final TextView credHint = new TextView(this);
+        credHint.setTextSize(12f);
+        credHint.setPadding(0, pad / 2, 0, 0);
+        cKey.addView(credHint);
+        cKey.addView(Ui.row(this,"自定义中转站","模型提供方、官方 API 与重试策略",
+                v -> startActivity(new Intent(this,RelayActivity.class))));
+        {
+            TextView dns = Ui.pill(this,NetworkEpochMonitor.dnsMode(this),Ui.ACCENT);
+            cKey.addView(Ui.item(this,"🌐",Ui.ACCENT,"双栈 DNS","切换后重启生效",dns,v -> {
+                PhonePermActivity.cycleDnsMode(this);
+                dns.setText(NetworkEpochMonitor.dnsMode(this));
+            }));
+            addPreferenceSwitch(cKey, NetworkEpochMonitor.PUBLIC_FIRST, "公共 DNS 优先",
+                    "重启 DSH 后优先使用地区公共 DNS。内网、VPN 或私人 DNS 建议保持关闭。"
+                    + (Env.IS_SU ? " 极速版仍优先尝试 Android 系统解析。" : ""), null);
+            android.widget.Switch network = new android.widget.Switch(this);
+            network.setText("切网自动回收连接 · 重启生效");
+            Ui.styleSwitch(network);
+            network.setChecked(NetworkEpochMonitor.isNetEpochEnabled(this));
+            network.setOnClickListener(v -> {
+                PhonePermActivity.toggleNetEpoch(this);
+                network.setChecked(NetworkEpochMonitor.isNetEpochEnabled(this));
+            });
+            cKey.addView(network);
+            addPreferenceSwitch(cKey, DshService.USER_EXTENSIONS, "加载本地启动扩展",
+                    "仅加载你信任的文件。重启 DSH 后读取 ~/.dsh/.env.user 和 ~/.dsh/preload.user.cjs，脚本可访问会话和密钥。", null);
+        }
+        box.addView(cKey);
+        final Runnable paintCredHint = () -> {
+            String stored = Credentials.storedKey(this);
+            if (stored == null) stored = "";
+            String typed = ApiKey.sanitize(input.getText().toString());
+            if (typed == null) typed = "";
+            if (stored.isEmpty()) {
+                credHint.setTextColor(Ui.SUB);
+                credHint.setText("容器里没有单独存 Key —— dsh 用的就是这里填的这一份。");
+                return;
+            }
+            if (stored.equals(typed)) {
+                credHint.setTextColor(Ui.ok());
+                credHint.setText("容器里那份与这里一致（" + ApiKey.mask(stored) + "）。");
+                return;
+            }
+            credHint.setTextColor(Ui.WARN);
+            credHint.setText("⚠ 容器里还存着一份「不同的」Key（" + ApiKey.mask(stored) + "）。\n"
+                    + "dsh 优先用它，所以只改上面这里不生效（/models 会 401）。\n"
+                    + "保存时会自动把容器里那份也换成同一份（原文件备份为 .credentials.yaml.bak）。");
+        };
+        paintCredHint.run();
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            public void afterTextChanged(android.text.Editable s) { paintCredHint.run(); }
+        });
+
+        // ── 4. 外观与交互 ──
         LinearLayout appearance = Ui.card(this,"外观与交互",null);
         box.addView(appearance);
         addPreferenceSwitch(appearance, HIDE_STATUS, "隐藏状态栏（沉浸模式）",
@@ -8010,16 +8310,6 @@ public class MainActivity extends Activity {
                             .show();
                 }));
 
-        /*
-         * ── Surface 注入开关 ──────────────────────────────────
-         *
-         * 用户要求（2026-10-30，转述群里「丰川祥子」的分析）：新版本里"开放 surface 注入开关"。
-         * 这里说的 surface 就是 App 自己这一侧的面：它启动到哪一步、刚才为什么失败、
-         * 用户点了清空还是修复 —— 这些"母本里的上下文"复制一份投影给会话里的 AI，
-         * 它就不用靠插件、也不用用户复述，就能知道 App 干了什么。
-         * 落地形态是 /sdcard/.dsh-phone/surface.md（人读）与 surface.json（插件读），
-         * 默认开启；关掉时把 enabled=false 一起写进去，插件下一轮立刻停止注入。
-         */
         android.widget.Switch surfaceToggle = new android.widget.Switch(this);
         surfaceToggle.setText(R.string.panel_surface);
         Ui.styleSwitch(surfaceToggle);
@@ -8038,157 +8328,10 @@ public class MainActivity extends Activity {
         Ui.press(surfBtn,14);
         appearance.addView(surfBtn);
 
-        LinearLayout cHist = Ui.card(this, "历史对话", null);
-        int nSes = countSessions();
-        cHist.addView(Ui.item(this, "🗂", Ui.ACCENT, "会话数量",
-                "装新版本不会删历史（只覆盖 App 本体）；只有长按「重试」清空容器才会删，"
-                        + "而那一步会先自动备份一份",
-                Ui.pill(this, nSes < 0 ? "读不到" : nSes + " 个", nSes < 0 ? Ui.WARN : Ui.ok()),
-                null));
-        cHist.addView(Ui.row(this, "删除历史对话（含已归档）",
-                "彻底清除、不可恢复；API Key、插件、白名单不受影响",
-                v -> confirmWipeSessions()));
-
-
-        // ── 删除历史对话（含归档）────────────────────────────────
-        /*
-         * 历史对话的删除入口已经在上面那张 card 里（Ui.row → confirmWipeSessions），
-         * 这里不再重复放一个纯文本按钮 —— 2026-11-25 美化设置页时合并掉了。
-         */
-
-        // ── API Key ─────────────────────────────────────────────
-        LinearLayout cKey = Ui.card(this, "API Key",
-                "platform.deepseek.com 申请；只存本机不上传。已经在 DSH 里配好的话这里可以留空");
-
-        final EditText input = new EditText(this);
-        Ui.styleInput(input);   // 底色/文字/提示色随主题
-        input.setHint("sk-...");
-        input.setTextSize(14f);
-        input.setText(DshService.getApiKey(this));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = pad / 2;
-        input.setSingleLine();
-        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
-                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        input.setTypeface(android.graphics.Typeface.DEFAULT);
-        input.setSaveEnabled(false);
-        LinearLayout entry = new LinearLayout(this);
-        entry.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        entry.addView(input,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
-        android.widget.ImageView eye = new android.widget.ImageView(this);
-        eye.setImageDrawable(new LineIcon(this,"eye",Ui.TEXT,22));
-        eye.setScaleType(android.widget.ImageView.ScaleType.CENTER);
-        eye.setContentDescription("显示密钥");
-        eye.setOnClickListener(v -> {
-            boolean reveal = input.getTransformationMethod() != null;
-            int cursor = input.getSelectionEnd();
-            input.setTransformationMethod(reveal ? null : android.text.method.PasswordTransformationMethod.getInstance());
-            if (cursor >= 0) input.setSelection(cursor);
-            eye.setContentDescription(reveal ? "隐藏密钥" : "显示密钥");
-            eye.setAlpha(reveal ? .6f : 1f);
-        });
-        Ui.press(eye,24);
-        entry.addView(eye,Ui.dp(this,48),Ui.dp(this,48));
-        cKey.addView(entry,lp);
-
-        /*
-         * ── 容器里那份 Key（2026-11-05 用户报障的根因，必须在界面上说出来）────────
-         *
-         * dsh 取 Key 的顺序是「先问 credentials 服务，命中就不再回退环境变量」，
-         * 而网页「设置 → 模型」写的那一份就落在容器里
-         * `<base>/rootfs/root/.dsh/.credentials.yaml`。
-         * 于是：App 这里换成新 Key 之后，容器里那份旧 Key 仍然生效 ——
-         * /models 一直 401、发消息报 "DeepSeek Messages transport failed"，
-         * 用户完全看不出是"两份 Key"的问题（真实案例，日志从 401 变 loaded 2 model(s) 才恢复）。
-         *
-         * 所以这里把容器里那份读出来、和输入框里的比一比，直接说人话；
-         * 保存时会顺手把容器里那份也改成同一份（见 Credentials.syncFromAppKey）。
-         */
-        final TextView credHint = new TextView(this);
-        credHint.setTextSize(12f);
-        credHint.setPadding(0, pad / 2, 0, 0);
-        cKey.addView(credHint);
-        cKey.addView(Ui.row(this,"自定义中转站","模型提供方、官方 API 与重试策略",
-                v -> startActivity(new Intent(this,RelayActivity.class))));
-        addPreferenceSwitch(cKey, NetworkEpochMonitor.PUBLIC_FIRST, "公共 DNS 优先",
-                "重启 DSH 后优先使用地区公共 DNS。内网、VPN 或私人 DNS 建议保持关闭。"
-                + (Env.IS_SU ? " 极速版仍优先尝试 Android 系统解析。" : ""), null);
-        addPreferenceSwitch(cKey, DshService.USER_EXTENSIONS, "加载本地启动扩展",
-                "仅加载你信任的文件。重启 DSH 后读取 ~/.dsh/.env.user 和 ~/.dsh/preload.user.cjs，脚本可访问会话和密钥。", null);
-        {
-            TextView dns = Ui.pill(this,NetworkEpochMonitor.dnsMode(this),Ui.ACCENT);
-            cKey.addView(Ui.item(this,"🌐",Ui.ACCENT,"双栈 DNS","切换后重启生效",dns,v -> {
-                PhonePermActivity.cycleDnsMode(this);
-                dns.setText(NetworkEpochMonitor.dnsMode(this));
-            }));
-            android.widget.Switch network = new android.widget.Switch(this);
-            network.setText("切网自动回收连接 · 重启生效");
-            Ui.styleSwitch(network);
-            network.setChecked(NetworkEpochMonitor.isNetEpochEnabled(this));
-            network.setOnClickListener(v -> {
-                PhonePermActivity.toggleNetEpoch(this);
-                network.setChecked(NetworkEpochMonitor.isNetEpochEnabled(this));
-            });
-            cKey.addView(network);
-        }
-        box.addView(cKey);
-        box.addView(cHist);
-        final Runnable paintCredHint = () -> {
-            String stored = Credentials.storedKey(this);
-            if (stored == null) stored = "";
-            String typed = ApiKey.sanitize(input.getText().toString());
-            if (typed == null) typed = "";
-            if (stored.isEmpty()) {
-                credHint.setTextColor(Ui.SUB);
-                credHint.setText("容器里没有单独存 Key —— dsh 用的就是这里填的这一份。");
-                return;
-            }
-            if (stored.equals(typed)) {
-                credHint.setTextColor(Ui.ok());
-                credHint.setText("容器里那份与这里一致（" + ApiKey.mask(stored) + "）。");
-                return;
-            }
-            credHint.setTextColor(Ui.WARN);
-            credHint.setText("⚠ 容器里还存着一份「不同的」Key（" + ApiKey.mask(stored) + "）。\n"
-                    + "dsh 优先用它，所以只改上面这里不生效（/models 会 401）。\n"
-                    + "保存时会自动把容器里那份也换成同一份（原文件备份为 .credentials.yaml.bak）。");
-        };
-        paintCredHint.run();
-        input.addTextChangedListener(new android.text.TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
-            public void onTextChanged(CharSequence s, int a, int b, int c) { }
-            public void afterTextChanged(android.text.Editable s) { paintCredHint.run(); }
-        });
-
-        /*
-         * ── 安全启动（2026-11-05 用户要求：「启动设置里再加一个安全启动，禁用所有插件启动」）──
-         *
-         * 复用「插件安全模式」那套机制（Env.enterSafeMode / restoreDisabledBundles）：
-         * 只加载官方包与自带插件，第三方插件从 profile 的 bundles 里摘掉、包目录挪进
-         * node_modules/.dsh-disabled/，随时可一键恢复。
-         * 放在初始化设置里，是因为"插件把界面卡死"时用户最先看到的就是这个对话框。
-         */
-        final boolean safeNow = Env.safeModeActive(this);
-        final int offNow = Env.disabledBundles(this).size();
-        LinearLayout cMaint = Ui.card(this, "运行与维护", null);
+        // ── 5. 内存与维护 ──
+        LinearLayout cMaint = Ui.card(this, "内存与维护", null);
         box.addView(cMaint);
-        cMaint.addView(Ui.row(this, (safeNow ? "安全启动：已开启" : "安全启动（禁用所有插件）"),
-                safeNow
-                        ? "第三方插件已停用 " + offNow + " 个 · 点这里恢复全部并重启"
-                        : "开启后只加载官方插件与自带插件 —— 插件把界面卡住时用它",
-                v -> {
-                    if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
-                    toggleSafeBoot();
-                }));
 
-        /*
-         * ── 内存看护（2026-11-09 用户报告「越用越卡」）──
-         *
-         * 实测：dsh 的 node 进程跑一天到 600 MB，重启后半小时又 478 MB，
-         * 整机 swap 被顶到 7.3 GB —— 卡的是这个进程，不是 App。
-         * 这里给用户看得见的数字和开关：看不到就会以为"App 在偷偷重启"。
-         */
         try {
             long rss = DshService.lastRssMb();
             if (rss <= 0) rss = DshService.currentRssMb();
@@ -8201,61 +8344,12 @@ public class MainActivity extends Activity {
                     }));
         } catch (Throwable ignore) { }
 
-        /*
-         * ── 电池优化白名单（用户报告：更新后定时任务叫不醒）──
-         *
-         * 手机上"定时任务能不能触发"其实取决于进程能不能活到那一刻：
-         * 系统一进 Doze 就把后台掐了，节点里的定时器再准也叫不醒东西。
-         * 这一行直接把人送到系统的申请页，并显示当前是否已豁免。
-         */
         try {
             final boolean ignored = batteryOptIgnored();
             cMaint.addView(Ui.row(this, "电池优化白名单",
                     ignored ? "已豁免 —— 锁屏后 dsh 不容易被系统掐掉"
                             : "未豁免 —— 锁屏后可能被杀，定时任务不触发。点这里去申请",
                     v -> askIgnoreBattery()));
-        } catch (Throwable ignore) { }
-
-        /*
-         * ── 停止 / 启动 DSH（2026-11-10 用户要求）──
-         *
-         * 用户原话："现在的自动重启 dsh 内核导致我找不到在不用 dsh 的时候停止内核运行的途径。"
-         * 所以这里给一个真正的停止：杀进程 + 停服务 + 记住"别自动拉起"，
-         * 连 START_STICKY 被系统重启、打开 App 都不会再拉起；想用时点同一条就能启动。
-         */
-        try {
-            final boolean stoppedNow = DshService.isUserStopped(this);
-            cMaint.addView(Ui.row(this,
-                    stoppedNow ? "启动 DSH" : "停止 DSH（不再自动重启）",
-                    stoppedNow ? "已手动停止：不会自己起来。点这里重新启动"
-                               : "停掉容器里的 dsh 并关掉自动重启；想用时再点这里",
-                    v -> {
-                        if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
-                        if (DshService.isUserStopped(this)) {
-                            DshService.setUserStopped(this, false);
-                            appendReport("  [设置] 用户手动启动 DSH\n");
-                            toast("正在启动 DSH…");
-                            startProvisioning("手动启动");
-                        } else {
-                            Panels.alert(this)
-                                    .setTitle("停止 DSH？")
-                                    .setMessage("会停掉容器里的 dsh（对话数据不会丢），"
-                                            + "并且**不再自动重启**。\n\n"
-                                            + "想用时回到这里点「启动 DSH」即可。")
-                                    .setPositiveButton("停止", (d, w) -> {
-                                        DshService.stopByUser(this);
-                                        appendReport("  [设置] 用户手动停止 DSH\n");
-                                        toast("已停止（不会自动重启）");
-                                        statusBar.setText(BuildConfig.APP_BRAND + " · 已停止（手动）");
-                                        webView.setVisibility(View.GONE);
-                                        if (initPanel != null) initPanel.setVisibility(View.VISIBLE);
-            output.setVisibility(View.VISIBLE);
-                                        appendBanner("DSH 已停止。要重新启动：设置 →「启动 DSH」。\n");
-                                    })
-                                    .setNegativeButton("取消", null)
-                                    .show();
-                        }
-                    }));
         } catch (Throwable ignore) { }
 
         /*

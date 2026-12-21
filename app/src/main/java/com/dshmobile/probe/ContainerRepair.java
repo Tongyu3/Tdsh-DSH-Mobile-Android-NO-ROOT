@@ -514,7 +514,7 @@ public final class ContainerRepair {
             if (d != null && !d.exists()) //noinspection ResultOfMethodCallIgnored
                 d.mkdirs();
             try (java.io.FileOutputStream os = new java.io.FileOutputStream(f, true)) {
-                os.write((s + "\n").getBytes("UTF-8"));
+                os.write((Env.redactSecrets(s) + "\n").getBytes("UTF-8"));
             }
         } catch (Throwable ignore) { }
         if (log == null) return;

@@ -97,7 +97,7 @@ final class Panels {
         LinearLayout head = new LinearLayout(a);
         head.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(a);
-        title.setText("设置");
+        title.setText("容器启动项");
         title.setTextSize(Ui.HEAD);
         title.setTextColor(Ui.TEXT);
         title.setPadding(dp(a,8),0,0,0);

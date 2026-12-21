@@ -1356,15 +1356,21 @@ public final class PhoneBridge {
      */
     private static java.io.File resolveFsPath(Context ctx, String path) {
         try {
-            // 容器路径 → App 私有 rootfs
+            // 容器路径 → App 私有 rootfs/root（同时兼容原生模式下的真实绝对路径）
             java.io.File base = Env.base(ctx);
+            java.io.File rootfsRoot = new java.io.File(base, "rootfs/root");
+            String rootfsRootAbs = rootfsRoot.getAbsolutePath();
+            String rootfsRootCanon = rootfsRoot.getCanonicalPath();
             String host = path;
             if (path.equals("/root") || path.startsWith("/root/")) {
-                host = new java.io.File(base, "rootfs").getAbsolutePath()
-                        + path.substring("/root".length());
+                host = rootfsRootAbs + path.substring("/root".length());
             } else if (!path.startsWith("/sdcard")
                     && !path.startsWith("/storage/emulated/0")
-                    && !path.startsWith("/data/local/tmp")) {
+                    && !path.startsWith("/data/local/tmp")
+                    && !path.equals(rootfsRootAbs)
+                    && !path.startsWith(rootfsRootAbs + java.io.File.separator)
+                    && !path.equals(rootfsRootCanon)
+                    && !path.startsWith(rootfsRootCanon + java.io.File.separator)) {
                 return null;
             }
             java.io.File f = new java.io.File(host);
@@ -1374,7 +1380,7 @@ public final class PhoneBridge {
                     new java.io.File("/sdcard").getCanonicalPath(),
                     "/storage/emulated/0",
                     "/data/local/tmp",
-                    new java.io.File(base, "rootfs/root").getAbsolutePath(),
+                    rootfsRootCanon,
             };
             for (String r : roots) {
                 if (canon.equals(r) || canon.startsWith(r + java.io.File.separator)) return f;

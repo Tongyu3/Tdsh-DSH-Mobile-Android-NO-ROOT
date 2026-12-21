@@ -95,7 +95,7 @@ public final class SuRuntime {
         try {
             File cjs = pnpmCjs(base);
             if (cjs.isFile() && cjs.length() > 0) {
-                writeWrappers(base);
+                if (BuildConfig.IS_SU_EDITION) writeWrappers(base);
                 return "pnpm " + PNPM_VERSION + " 已就绪";
             }
             File rf = rootfs(base);
@@ -202,7 +202,7 @@ public final class SuRuntime {
                 Env.deleteRecursively(staging);
                 return "后台补 pnpm 切换目录失败";
             }
-            writeWrappers(base);
+            if (BuildConfig.IS_SU_EDITION) writeWrappers(base);
             return "pnpm " + PNPM_VERSION + "（纯 JS）已装好，插件市场与第三方插件安装可用";
         } catch (Throwable t) {
             return "后台补 pnpm 异常：" + t.getMessage();
@@ -601,6 +601,7 @@ public final class SuRuntime {
         env.put("TDSH_NET_EPOCH_FILE", NetworkEpochMonitor.epochFile(base).getAbsolutePath());
         env.put("TDSH_DNS_MODE", ctx != null ? NetworkEpochMonitor.dnsMode(ctx) : NetworkEpochMonitor.DNS_AUTO);
         env.put("TDSH_NET_EPOCH", (ctx == null || NetworkEpochMonitor.isNetEpochEnabled(ctx)) ? "1" : "0");
+        ExpressSuRuntime.injectHostTimezone(rf, env);
 
         // 隔离的手机控制桥端口与 token 文件
         env.put("DSH_PHONE_PORT", String.valueOf(PhoneBridge.PORT));

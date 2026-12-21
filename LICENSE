@@ -1,3 +1,19 @@
+================================================================================
+LICENSING SCOPE NOTICE (READ BEFORE COPYING OR REDISTRIBUTING)
+================================================================================
+
+The MIT License below applies to this public Tdsh repository EXCEPT for the
+following proprietary components, which are Copyright (c) 2026 Tongyu3,
+All Rights Reserved, and are governed solely by LICENSES/TDSH-LOADER-PROPRIETARY.txt:
+
+  - app/src/main/assets/tdsh-loader (self-developed ARM64 ELF64 loader binary)
+  - app/src/main/java/com/dshmobile/probe/NativeLoaderAttest.java (host attestation)
+  - Private core source repository `tdsh-loader-core` (authorized partners only)
+
+Third-party open-source packages (GNU libc, Bash, BusyBox, PRoot, Node.js, DSH)
+remain governed by their respective upstream licenses in LICENSES/.
+================================================================================
+
 MIT License
 
 Copyright (c) 2026 Tongyu3

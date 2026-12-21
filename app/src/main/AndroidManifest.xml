@@ -920,6 +920,12 @@
             android:label="容器终端"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- 容器运行模式与自研加载器设置页（兼容 / 极速 / 自研实验） -->
+        <activity
+            android:name=".RuntimeSettingsActivity"
+            android:exported="false"
+            android:label="容器运行模式" />
+
         <!--
           历史备份：一键把全部会话压成 zip（放到 /sdcard/Download/Tdsh备份），
           以及把备份拆开合并回容器。只读写会话目录，不动 App 其它数据。

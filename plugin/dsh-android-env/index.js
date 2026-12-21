@@ -16,6 +16,7 @@
 // （沿用 dsh-phone/index.js 头部的既有约定）。
 
 import fs from 'node:fs'
+import path from 'node:path'
 
 export const name = 'android-env'
 export const inject = ['systemPrompt']
@@ -29,18 +30,38 @@ function readText(p) {
   }
 }
 
-/** 内核版本：直接读 rootfs 里的 package.json（跟 App 侧 KernelUpgrade 同一份数据）。 */
+/** 内核版本：兼容 PRoot 容器与原生直跑模式（含 /opt/node-* 路径与运行入口反推）。 */
 function kernelVersion() {
-  const candidates = [
+  const candidates = []
+  try {
+    if (process.argv && process.argv[1]) {
+      // .../node_modules/@deepseek-ai/dsh/lib/bin.js -> .../package.json
+      candidates.push(path.resolve(path.dirname(process.argv[1]), '..', 'package.json'))
+    }
+  } catch (e) { /* ignore */ }
+  const rootfs = process.env.TDSH_ROOTFS || ''
+  const optDirs = rootfs ? [path.join(rootfs, 'opt'), '/opt'] : ['/opt']
+  for (const od of optDirs) {
+    try {
+      const ents = fs.readdirSync(od)
+      for (const name of ents) {
+        if (name.startsWith('node-')) {
+          candidates.push(path.join(od, name, 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+  candidates.push(
     '/opt/dsh/lib/node_modules/@deepseek-ai/dsh/package.json',
     '/usr/lib/node_modules/@deepseek-ai/dsh/package.json',
     '/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json',
-  ]
+  )
   for (const p of candidates) {
     const t = readText(p)
     if (t) {
       try {
-        return JSON.parse(t).version || null
+        const v = JSON.parse(t).version
+        if (v) return v
       } catch (e) { /* 换下一个 */ }
     }
   }
@@ -88,17 +109,42 @@ function npmRegistry() {
 function buildText() {
   const kv = kernelVersion()
   const reg = npmRegistry()
+  const mode = process.env.TDSH_RUNTIME_MODE || (process.env.TDSH_SU_BARE === '1' ? 'express_su' : 'compat_proot')
+  const isBare = process.env.TDSH_SU_BARE === '1' || mode === 'native_loader_exp' || mode === 'express_su'
+  const devAvail = process.env.TDSH_DEV_EXECHOST_AVAILABLE === '1'
+  const sharedDir = process.env.TDSH_SHARED_DIR || '/sdcard/.dsh-phone'
+  const realHome = process.env.HOME || '/root'
+  const tmpDir = process.env.TMPDIR || '/tmp'
   const lines = []
 
   lines.push('## 运行环境（自动注入，不必向用户确认）')
   lines.push('')
-  lines.push('你正跑在一台 **安卓手机** 上，宿主是一个叫 Tdsh 的安卓 App，')
-  lines.push('App 内用 proot 起了一个 Ubuntu 容器，你就在那个容器里。')
+  if (mode === 'native_loader_exp') {
+    lines.push('你正跑在一台 **安卓手机** 上，宿主是 Tdsh App，当前处于 **自研模式（实验 · `tdsh-loader` 原生直跑）**。')
+    lines.push('主进程由 Tdsh 自研 ARM64 用户态 ELF64 加载器直接装载官方 Node 与 DSH，**普通对话期间 0 个 PRoot 进程**；没有虚拟 `/` 根目录。')
+  } else if (isBare) {
+    lines.push('你正跑在一台 **安卓手机** 上，宿主是 Tdsh App，当前处于 **极速直跑模式（精简 glibc，零 PRoot）**，没有完整 Ubuntu 虚拟根目录与编译工具链。')
+  } else {
+    lines.push('你正跑在一台 **安卓手机** 上，宿主是一个叫 Tdsh 的安卓 App，')
+    lines.push('App 内用 proot 起了一个 Ubuntu 容器，你就在那个容器里。')
+  }
   lines.push('')
   lines.push('### 硬约束（违反会直接失败）')
   lines.push('- **没有 systemd**：`systemctl`、`service` 都不存在，别用；要常驻就自己 nohup。')
   lines.push('- **没有 GUI**：没有 X11 / Wayland，别写需要图形界面的脚本。')
-  lines.push('- **没有 root**：proot 的 `-0` 只是伪装身份，不做提权；`apt` 能装但别指望改内核。')
+  if (isBare) {
+    lines.push('- **普通应用沙箱身份（无 root / 无虚拟 `/root` 文件系统）**：直接跑在 Android 内核上，`/tmp` 不可写，临时文件请写 `$TMPDIR`（`' + tmpDir + '`）；`/sdcard` 挂载为 `noexec`，脚本请通过 `bash`/`node` 显式解释执行。')
+    lines.push('- **JS 层已透明兼容常见容器路径**：Node 内的 `fs` / `child_process` 已映射 `/root`、`/tmp`、`/sdcard` 与控制桥；但在原生 shell 命令里优先使用 `$HOME`（`' + realHome + '`）、`/sdcard/dsh` 与 `$TMPDIR`。')
+    if (mode === 'native_loader_exp') {
+      lines.push(devAvail
+        ? '- **按需 Linux 开发端**：本机已安装 Ubuntu 容器，完整 GCC/G++/CMake/Python/Git 等开发任务可按需使用开发端，也可在「容器启动项 → 容器运行模式」一键切回兼容模式。'
+        : '- **缺少完整编译链**：当前未安装 Ubuntu 开发容器，仅提供 Node / npm / pnpm / bash 基础环境；如需 GCC/Python/Git 请切换兼容模式初始化 Ubuntu。')
+    } else {
+      lines.push('- **精简运行库（无编译工具链）**：当前极速模式不含 GCC/G++/CMake/Python/Git/apt；如需完整 Linux 开发链请切回兼容模式。')
+    }
+  } else {
+    lines.push('- **没有 root**：proot 的 `-0` 只是伪装身份，不做提权；`apt` 能装但别指望改内核。')
+  }
   lines.push('- **路径尽量用 ASCII**：中文/含空格路径在部分工具链上会炸。')
   lines.push('- **离线是常态**：装 npm 包前先想一下有没有必要，容器网络依赖用户的代理。')
   lines.push('- **尽量不要对容器本体进行改动**：这棵 rootfs 不是你自己的项目目录，')
@@ -106,20 +152,27 @@ function buildText() {
   lines.push('  全在这一棵树里，改坏一个目录就可能整机起不来。具体说：')
   lines.push('  · 不要 `rm` / 覆盖 `/bin` `/usr` `/lib` `/etc` `/opt` 这些系统目录；')
   lines.push('  · 不要 `apt upgrade` 全量升级、不要重建或"重置"容器；')
-  lines.push('  · 不要在 `/root/.dsh` 里删改东西：`sessions` 就用户的聊天记录，删掉无法恢复；')
-  lines.push('  · 要装东西优先写 `/root`（容器内）或 `/sdcard`（手机存储）；')
+  lines.push('  · 不要在 `$DSH_HOME`（`/root/.dsh`）里删改东西：`sessions` 就用户的聊天记录，删掉无法恢复；')
+  lines.push('  · 要装东西优先写 `$HOME` 或 `/sdcard/dsh`（手机存储）；')
   lines.push('  · 判断"环境坏了"就**停下来交给用户**：让他点 App 里的')
-  lines.push('    「设置 → 容器终端 → 一键修复容器」。不要自己 `rm -rf` 或 `mv` 系统目录来"修"；')
-  lines.push('  · 确有必要动系统层，先提醒用户点「设置 → 备份历史对话到 /sdcard」留个底。')
+  lines.push('    「设置 → 容器启动项 → 容器终端与修复 → 一键修复」。不要自己 `rm -rf` 或 `mv` 系统目录来"修"；')
+  lines.push('  · 确有必要动系统层，先提醒用户点「设置 → 容器启动项 → 备份历史对话到 /sdcard」留个底。')
   lines.push('')
   lines.push('### 路径地图')
   lines.push('| 看到的东西 | 实际在哪 |')
   lines.push('| --- | --- |')
-  lines.push('| `/sdcard`（容器内） | 手机共享存储，用户用文件管理器也能看到 |')
-  lines.push('| `/sdcard/dsh` | DSH 的工作区，用户文件的默认落点 |')
-  lines.push('| `/root` | 容器家目录（映射到 App 私有目录的 rootfs） |')
-  lines.push('| `/root/.dsh/profiles/web` | 当前 profile，插件装在它的 `node_modules/` |')
-  lines.push('| `/run/dsh-phone/token` | 手机控制桥的 token（读它才能调下面的工具） |')
+  lines.push('| `/sdcard` | 手机共享存储，用户用文件管理器也能看到 |')
+  lines.push('| `/sdcard/dsh` | DSH 的默认工作区，用户文件的默认落点 |')
+  if (isBare) {
+    lines.push('| `$HOME` | `' + realHome + '`（JS `fs` 亦兼容 `/root` 别名） |')
+    lines.push('| `$TMPDIR` | `' + tmpDir + '`（原生 Android 下 `/tmp` 不可写，请用此目录） |')
+    lines.push('| `$DSH_HOME/profiles/web` | 当前 profile，插件装在它的 `node_modules/` |')
+    lines.push('| `$DSH_PHONE_TOKEN_FILE` | 手机控制桥的 token（JS `fs` 亦兼容 `/run/dsh-phone/token`） |')
+  } else {
+    lines.push('| `/root` | 容器家目录（映射到 App 私有目录的 rootfs） |')
+    lines.push('| `/root/.dsh/profiles/web` | 当前 profile，插件装在它的 `node_modules/` |')
+    lines.push('| `/run/dsh-phone/token` | 手机控制桥的 token（读它才能调下面的工具） |')
+  }
   lines.push('')
   lines.push('### 这台手机上额外有什么工具')
   lines.push('内核自带的工具之外，App 还注册了一批 **手机专属工具**（`phone_` 前缀）：')
@@ -133,6 +186,7 @@ function buildText() {
   lines.push('前台应用不在白名单时会被拒绝 —— 那是用户设定的安全边界，不要尝试绕过。')
   lines.push('')
   lines.push('### 当前实例')
+  lines.push('- 运行模式：' + mode + (isBare ? '（零 PRoot 原生直跑）' : '（PRoot + Ubuntu 兼容模式）'))
   if (kv) lines.push('- DSH 内核版本：' + kv)
   if (nodeVersion()) lines.push('- Node：' + nodeVersion())
   if (reg) lines.push('- npm registry：' + reg + '（按地区选源，别写死官方源）')
@@ -144,7 +198,7 @@ function buildText() {
     lines.push('### App 侧 surface（宿主投影）')
     lines.push('')
     lines.push('下面是 Tdsh 外壳自己记录的状态与最近动作（用户点了什么、哪一步失败、修好了什么）。')
-    lines.push('不用再让用户复述，直接据此判断；需要更细就看 `/sdcard/.dsh-phone/surface.md`。')
+    lines.push('不用再让用户复述，直接据此判断；需要更细就看 `' + sharedDir + '/surface.md`。')
     lines.push('')
     lines.push(sf)
   }
