@@ -55,37 +55,6 @@ public final class Providers {
         return out;
     }
 
-    public static void store(Context c, List<Relay.Route> list) {
-        try {
-            JSONArray arr = new JSONArray();
-            for (Relay.Route r : list) arr.put(toJson(r));
-            sp(c).edit().putString(K_LIST, arr.toString()).apply();
-        } catch (Throwable ignore) { }
-    }
-
-    /** 新增或更新一条（按 id 匹配）。 */
-    public static void upsert(Context c, Relay.Route r) {
-        List<Relay.Route> list = load(c);
-        for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).id != null && list.get(i).id.equals(r.id)) {
-                list.set(i, r);
-                store(c, list);
-                return;
-            }
-        }
-        list.add(r);
-        store(c, list);
-    }
-
-    public static void remove(Context c, String id) {
-        List<Relay.Route> list = load(c);
-        for (int i = list.size() - 1; i >= 0; i--) {
-            if (id.equals(list.get(i).id)) list.remove(i);
-        }
-        store(c, list);
-        setKey(c, id, "");
-    }
-
     // ── 密钥：只在本机 ──
 
     public static String key(Context c, String id) {
@@ -95,19 +64,11 @@ public final class Providers {
         } catch (Throwable t) { return ""; }
     }
 
-    public static void setKey(Context c, String id, String key) {
-        try {
-            String s = sp(c).getString(K_KEYS, "{}");
-            JSONObject o = new JSONObject(s == null ? "{}" : s);
-            o.put(id, key == null ? "" : key);
-            sp(c).edit().putString(K_KEYS, o.toString()).apply();
-        } catch (Throwable ignore) { }
-    }
-
     /** 启动容器时要注入的环境变量（供 {@link Env#containerCommand} 使用）。 */
     public static List<String> envPairs(Context c) {
         List<String> out = new ArrayList<>();
         for (Relay.Route r : load(c)) {
+            if (Relay.isPlan(r)) continue;
             String k = key(c, r.id);
             if (k == null || k.trim().isEmpty()) continue;
             out.add(Relay.envNameOf(r.id) + "=" + k.trim());
@@ -123,6 +84,7 @@ public final class Providers {
         o.put("name", r.name == null ? "" : r.name);
         o.put("api", r.api);
         o.put("baseUrl", r.baseUrl);
+        if (Relay.isPlan(r)) o.put("planRegistration", r.registration);
         JSONArray arr = new JSONArray();
         for (Relay.Model m : r.models) {
             JSONObject mo = new JSONObject();
@@ -146,6 +108,7 @@ public final class Providers {
         r.name = o.optString("name");
         r.api = o.optString("api", Relay.API_OPENAI_CHAT);
         r.baseUrl = o.optString("baseUrl");
+        r.registration = o.optString("planRegistration", "");
         r.retryMode = o.optString("retryMode", "");
         r.retryMax = o.optInt("retryMax", -1);
         r.retryDelayMs = o.optInt("retryDelayMs", -1);
@@ -161,28 +124,6 @@ public final class Providers {
 
     // ─────────────────────────── 写进容器里的 DSH 设置 ───────────────────────────
 
-    /** 我们写进过 DSH 设置的 provider id（用来认出"哪些条目可以删"）。 */
-    private static List<String> ownedIds(Context c) {
-        List<String> out = new ArrayList<>();
-        try {
-            String s = sp(c).getString(K_OWNED, "[]");
-            JSONArray arr = new JSONArray(s == null ? "[]" : s);
-            for (int i = 0; i < arr.length(); i++) {
-                String id = arr.optString(i);
-                if (id != null && !id.isEmpty()) out.add(id);
-            }
-        } catch (Throwable ignore) { }
-        return out;
-    }
-
-    private static void setOwnedIds(Context c, List<Relay.Route> routes) {
-        try {
-            JSONArray arr = new JSONArray();
-            for (Relay.Route r : routes) arr.put(r.id);
-            sp(c).edit().putString(K_OWNED, arr.toString()).apply();
-        } catch (Throwable ignore) { }
-    }
-
     /**
      * 容器里 DSH 的**设置文件**：profile 的补丁层。
      *
@@ -195,65 +136,99 @@ public final class Providers {
         return new File(Env.base(c), "rootfs/root/.dsh/profiles/web/cordis.patch.yml");
     }
 
-    /**
-     * 把我们管理的 provider 写进容器的 cordis.patch.yml（profile 补丁层）。
-     *
-     * <p>安全措施（写坏这个文件会连累用户的主题、模型选择等设置）：
-     * <ol>
-     *   <li>先备份成 {@code cordis.patch.yml.dshmobile.bak}；</li>
-     *   <li>写临时文件再原子替换；</li>
-     *   <li>写完全文读回，比对**补丁条目 id** 有没有少 —— 少了就回滚并报错。</li>
-     * </ol>
-     *
-     * @return 给人看的结果（成功/失败原因），同时记进运行报告
-     */
-    public static String push(Context c) {
-        List<Relay.Route> ours = load(c);
+    // Stage both the profile patch and private settings. Never delete the existing
+    // patch first or restore an unrelated backup after a failed read.
+    public static synchronized String saveRoute(Context c, Relay.Route route, String key, boolean remove) {
         File f = settingsFile(c);
+        File tmp = null;
         File bak = new File(f.getParentFile(), "cordis.patch.yml.dshmobile.bak");
+        boolean replaced = false;
+        boolean existed = f.exists();
         try {
-            String old = f.exists() ? readText(f) : "";
-            List<String> keysBefore = Relay.entryIds(old);
-            // 上次写过的 id 也要带上：否则"删掉最后一个提供方"会被当成别人的条目留下
-            String merged = Relay.mergeSection(old, ours, ownedIds(c));
+            if (!existed && !f.getParentFile().isDirectory()) {
+                return "请先初始化 DSH 的 web 配置。";
+            }
+            if (!f.getCanonicalFile().equals(new File(f.getParentFile().getCanonicalFile(), f.getName()))) {
+                return "配置文件使用了链接，请先核对目录。";
+            }
+            String old = existed ? readText(f) : "";
+            SharedPreferences prefs = sp(c);
+            String oldList = prefs.getString(K_LIST, "[]");
+            String oldKeys = prefs.getString(K_KEYS, "{}");
+            String oldOwned = prefs.getString(K_OWNED, "[]");
+            JSONArray input = new JSONArray(oldList);
+            JSONObject keys = new JSONObject(oldKeys);
+            List<Relay.Route> routes = new ArrayList<>();
+            JSONArray ids = new JSONArray();
+            JSONArray list = new JSONArray();
+            List<String> owned = new ArrayList<>();
+            JSONArray previous = new JSONArray(oldOwned);
+            for (int i = 0; i < previous.length(); i++) owned.add(previous.getString(i));
+            for (int i = 0; i < input.length(); i++) {
+                Relay.Route item = fromJson(input.getJSONObject(i));
+                if (!route.id.equals(item.id)) {
+                    routes.add(item);
+                } else if (Relay.isPlan(item) != Relay.isPlan(route)) {
+                    return "同名提供方已存在，请先核对配置。";
+                }
+            }
+            if (!remove) routes.add(route);
+            for (Relay.Route item : routes) {
+                if (!Relay.validateId(item.id).isEmpty()) return "提供商标识无效，请检查配置。";
+                ids.put(item.id);
+                list.put(toJson(item));
+            }
+            if (remove || key.isEmpty() || Relay.isPlan(route)) {
+                keys.remove(route.id);
+            } else {
+                keys.put(route.id, key);
+            }
+            String merged = Relay.mergeSection(old, routes, owned);
+            List<String> mergedIds = Relay.entryIds(merged);
+            for (String id : Relay.entryIds(old)) {
+                if (!Relay.PI_AI_ENTRY_ID.equals(id) && !mergedIds.contains(id))
+                    return "原配置有无法保留的条目，已取消保存。";
+            }
+            tmp = File.createTempFile("tdsh-profile-", ".tmp", f.getParentFile());
+            writeSync(tmp, merged);
+            if (!merged.equals(readText(tmp))) return "配置写入校验失败。";
+            if (existed) {
+                File b = File.createTempFile("tdsh-backup-", ".tmp", f.getParentFile());
+                try {
+                    writeSync(b, old);
+                    android.system.Os.rename(b.getPath(), bak.getPath());
+                } finally { if (b.exists() && !b.delete()) b.deleteOnExit(); }
+            }
+            if (f.exists() != existed || (existed && !old.equals(readText(f))))
+                return "DSH 正在修改配置，请稍后再保存。";
+            android.system.Os.rename(tmp.getPath(), f.getPath());
+            replaced = true;
+            if (!prefs.edit().putString(K_LIST, list.toString()).putString(K_KEYS, keys.toString())
+                    .putString(K_OWNED, ids.toString()).commit()) {
+                prefs.edit().putString(K_LIST, oldList).putString(K_KEYS, oldKeys)
+                    .putString(K_OWNED, oldOwned).apply();
+                throw new java.io.IOException("preferences");
+            }
+            return "已保存 " + routes.size() + " 个提供方。重启 DSH 后生效。";
+        } catch (Exception error) {
+            if (replaced) {
+                try {
+                    if (existed) android.system.Os.rename(bak.getPath(), f.getPath());
+                    else android.system.Os.remove(f.getPath());
+                } catch (Exception rollbackError) {
+                    return "配置回滚失败，请保留配置与备份，暂勿重启。";
+                }
+            }
+            return "保存失败。请检查存储空间、配置格式和同名提供商。";
+        } finally {
+            if (tmp != null && tmp.exists() && !tmp.delete()) tmp.deleteOnExit();
+        }
+    }
 
-            if (f.exists()) {
-                try (FileOutputStream os = new FileOutputStream(bak)) {
-                    os.write(old.getBytes(StandardCharsets.UTF_8));
-                }
-            }
-            File tmp = new File(f.getParentFile(), "cordis.patch.yml.tmp");
-            try (FileOutputStream os = new FileOutputStream(tmp)) {
-                os.write(merged.getBytes(StandardCharsets.UTF_8));
-            }
-            if (f.exists() && !f.delete()) throw new IllegalStateException("删不掉旧文件");
-            if (!tmp.renameTo(f)) throw new IllegalStateException("替换失败（可能是权限）");
-
-            List<String> keysAfter = Relay.entryIds(readText(f));
-            for (String k : keysBefore) {
-                if (!Relay.PI_AI_ENTRY_ID.equals(k) && !keysAfter.contains(k)) {
-                    throw new IllegalStateException("写完后少了补丁条目 " + k);
-                }
-            }
-            setOwnedIds(c, ours);
-            Env.report(c, "  [中转站] 已写入 " + ours.size() + " 个自定义提供方到 cordis.patch.yml\n");
-            return "已保存 " + ours.size() + " 个提供方。重启 DSH 后它们会出现在模型选择器里。";
-        } catch (Throwable t) {
-            // 回滚：备份还在就复制回去
-            try {
-                if (bak.exists()) {
-                    byte[] data = new byte[(int) bak.length()];
-                    try (InputStream in = new java.io.FileInputStream(bak)) {
-                        int n = in.read(data);
-                        if (n > 0) {
-                            try (FileOutputStream os = new FileOutputStream(f)) { os.write(data, 0, n); }
-                        }
-                    }
-                }
-            } catch (Throwable ignore) { }
-            String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
-            Env.report(c, "  [中转站] 写入失败并已回滚：" + msg + "\n");
-            return "写入失败（已回滚，DSH 的设置没被改动）：" + msg;
+    private static void writeSync(File f, String text) throws java.io.IOException {
+        try (FileOutputStream stream = new FileOutputStream(f)) {
+            stream.write(text.getBytes(StandardCharsets.UTF_8));
+            stream.getFD().sync();
         }
     }
 
@@ -274,18 +249,20 @@ public final class Providers {
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
         if (base.isEmpty()) throw new IllegalStateException("先填 API 地址");
         boolean anthropic = Relay.API_ANTHROPIC.equals(r.api);
-        String url = anthropic
-                ? (base.endsWith("/v1") ? base + "/models?limit=1000" : base + "/v1/models?limit=1000")
-                : base + "/models";
+        boolean gemini = Relay.API_GEMINI.equals(r.api);
+        String url = Relay.modelListUrl(r);
         String key = apiKey == null ? "" : apiKey.trim();
 
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
-            if (anthropic) {
+            if (gemini) {
+                if (!key.isEmpty()) conn.setRequestProperty("x-goog-api-key", key);
+            } else if (anthropic) {
                 if (!key.isEmpty()) conn.setRequestProperty("x-api-key", key);
                 conn.setRequestProperty("anthropic-version", "2023-06-01");
             } else if (!key.isEmpty()) {
@@ -293,12 +270,11 @@ public final class Providers {
             }
             int code = conn.getResponseCode();
             InputStream in = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
-            String body = readAll(in, 512 * 1024);
+            String body = readAll(in, 2 * 1024 * 1024);
             if (code < 200 || code >= 300) {
-                throw new IllegalStateException("HTTP " + code + "："
-                        + body.replaceAll("\\s+", " ").trim());
+                throw new IllegalStateException("HTTP " + code + "，请检查地址、权限与 API 密钥");
             }
-            return parseModelList(body);
+            return parseModelList(body, gemini);
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -316,6 +292,10 @@ public final class Providers {
      * 去重、去空、保持服务端给的顺序。
      */
     public static List<Relay.Model> parseModelList(String body) throws Exception {
+        return parseModelList(body, false);
+    }
+
+    static List<Relay.Model> parseModelList(String body, boolean gemini) throws Exception {
         List<Relay.Model> out = new ArrayList<>();
         if (body == null || body.trim().isEmpty()) return out;
         JSONObject o = new JSONObject(body);
@@ -331,6 +311,17 @@ public final class Providers {
                 JSONObject mo = (JSONObject) item;
                 id = mo.optString("id", mo.optString("name", ""));
                 name = mo.optString("display_name", mo.optString("name", ""));
+                if (gemini) {
+                    JSONArray methods = mo.optJSONArray("supportedGenerationMethods");
+                    if (methods != null) {
+                        boolean generates = false;
+                        for (int j = 0; j < methods.length(); j++)
+                            if ("generateContent".equals(methods.optString(j))) generates = true;
+                        if (!generates) continue;
+                    }
+                    if (id.startsWith("models/")) id = id.substring(7);
+                    name = mo.optString("displayName", id);
+                }
             }
             if (id == null || id.trim().isEmpty()) continue;
             id = id.trim();
@@ -360,6 +351,7 @@ public final class Providers {
         String body = "";
         try {
             conn = (HttpURLConnection) new URL(Relay.OFFICIAL_BASE + "/models").openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(12000);
             conn.setReadTimeout(20000);
@@ -395,11 +387,17 @@ public final class Providers {
         }
     }
 
-    private static String readText(File f) {
+    private static String readText(File f) throws java.io.IOException {
+        if (f.length() > 4 * 1024 * 1024) throw new java.io.IOException("profile too large");
         try (InputStream in = new java.io.FileInputStream(f)) {
-            return readAll(in, 4 * 1024 * 1024);
-        } catch (Throwable t) {
-            return "";
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int n;
+            while ((n = in.read(buffer)) > 0) {
+                if (bytes.size() + n > 4 * 1024 * 1024) throw new java.io.IOException("profile too large");
+                bytes.write(buffer, 0, n);
+            }
+            return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString();
         }
     }
 }

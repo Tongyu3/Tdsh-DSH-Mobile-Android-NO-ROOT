@@ -43,8 +43,19 @@ public class RelayActivity extends Activity {
     private LinearLayout root;
     private boolean editing;
     private Relay.Route draft;
+    private String draftKey = "";
+    private String keyEndpoint = "";
+    private boolean direct;
+    private boolean saving;
     private boolean creating;
     private TextView statusLine;
+    private final ChatGptPlan plan = new ChatGptPlan(this, this::render);
+
+    @Override
+    protected void onDestroy() {
+        plan.dispose();
+        super.onDestroy();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -53,13 +64,15 @@ public class RelayActivity extends Activity {
         // 否则会拿到上一个页面留下的颜色。
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
-        root = Ui.scaffold(this, "中转站", "自定义模型提供商、官方 API 与重试策略", v -> onBackPressed());
+        root = Ui.scaffold(this, "模型与中转站", "官方 API、自定义提供商与重试策略", v -> onBackPressed());
         render();
     }
 
     @Override
     public void onBackPressed() {
+        if (saving) { toast("正在保存配置"); return; }
         if (editing) {
+            draftKey = "";
             editing = false;
             draft = null;
             render();
@@ -77,10 +90,16 @@ public class RelayActivity extends Activity {
     }
 
     private void renderList() {
-        root.addView(Ui.card(this, null,
-                "连接中转站、自部署服务或其他兼容 OpenAI / Anthropic 协议的接口。"
-                + "保存后模型会出现在 DSH 的模型选择器里，选哪个用哪个。"
-                + "密钥只存本机（App 私有目录），经环境变量注入容器，不写进配置文件。"));
+        root.addView(plan.card());
+        LinearLayout google = Ui.card(this, "Google", "Antigravity 使用官方工具登录。在 DSH 内使用 Gemini 可在下方配置 API 密钥。");
+        google.addView(Ui.row(this, "Antigravity 登录", "打开官方工具与登录选项", v -> AntigravityEntry.show(this)));
+        root.addView(google);
+        LinearLayout directCard = Ui.card(this, "添加官方模型",
+                "使用各平台的 API 密钥，费用按对应 API 账户结算。保存后重启 DSH，在原对话的模型菜单中选择。");
+        directCard.addView(Ui.pair(this,
+                Ui.button(this, "OpenAI", false, v -> openDirect(false)),
+                Ui.button(this, "Gemini", false, v -> openDirect(true))));
+        root.addView(directCard);
 
         // 官方 API 放在最上面：它和下面的自定义提供方是**两套东西**，
         // 以前散在两个页面里，用户看不出"我到底在用哪家"（见 Relay 里的说明）。
@@ -88,6 +107,7 @@ public class RelayActivity extends Activity {
 
         List<Relay.Route> list = Providers.load(this);
         for (Relay.Route r : list) {
+            if (Relay.isPlan(r)) continue;
             LinearLayout card = Ui.card(this, null, null);
             LinearLayout head = new LinearLayout(this);
             head.setOrientation(LinearLayout.HORIZONTAL);
@@ -118,10 +138,7 @@ public class RelayActivity extends Activity {
             card.addView(head);
 
             TextView edit = Ui.button(this, "编辑", false, v -> {
-                draft = r;
-                creating = false;
-                editing = true;
-                render();
+                beginEdit(r, false);
             });
             TextView del = Ui.button(this, "删除", false, v -> confirmDelete(r));
             card.addView(Ui.pair(this,edit,del));
@@ -130,16 +147,11 @@ public class RelayActivity extends Activity {
 
         if (list.isEmpty()) {
             root.addView(Ui.card(this, "还没有添加任何提供方",
-                    "点下面的按钮加一个。需要的信息在你买的中转站/网关的「接入说明」里都有："
-                    + "接口地址（填到 …/v1）、一个密钥、以及要用的模型名。"));
+                    "可在上方添加官方模型，也可以添加自部署服务或其他网关。"));
         }
 
         TextView add = Ui.button(this, "+ 添加自定义提供商", true, v -> {
-            draft = new Relay.Route();
-            draft.api = Relay.API_OPENAI_CHAT;
-            creating = true;
-            editing = true;
-            render();
+            beginEdit(new Relay.Route(), true);
         });
         
 
@@ -147,6 +159,7 @@ public class RelayActivity extends Activity {
                 "OpenAI Chat Completions：适用于绝大多数中转站。\n"
                 + "OpenAI Responses：适用于只提供 /v1/responses 的新接口。\n"
                 + "Anthropic Messages：适用于 Claude 系原生接口。\n"
+                + "Google Gemini：使用 Gemini 原生协议，地址包含版本号。\n"
                 + "接口路径由 DSH 按协议自动拼接，API 地址填到 …/v1 即可。\n"
                 + "模型目录里标「文本+图像」的模型才能收图片；不认识的先去掉，"
                 + "在对话里直接用模型 ID 也能发（不用非在这里登记）。"));
@@ -174,6 +187,41 @@ public class RelayActivity extends Activity {
 
 
 
+    private void openDirect(boolean gemini) {
+        Relay.Route preset = Relay.directRoute(gemini);
+        for (Relay.Route saved : Providers.load(this)) {
+            if (!preset.id.equals(saved.id)) continue;
+            if (!Relay.isDirect(saved)) {
+                toast("该标识已被自定义接口占用，请先在列表中核对。");
+                return;
+            }
+            beginEdit(saved, false);
+            return;
+        }
+        beginEdit(preset, true);
+    }
+
+    private void beginEdit(Relay.Route route, boolean isNew) {
+        draft = route;
+        creating = isNew;
+        direct = Relay.isDirect(route);
+        draftKey = isNew ? "" : Providers.key(this, route.id);
+        keyEndpoint = route.baseUrl;
+        editing = true;
+        render();
+    }
+
+    private boolean validEndpoint(Relay.Route r) {
+        if (saving) return false;
+        if (direct && !Relay.isDirect(r)) return false;
+        if (direct && draftKey.isEmpty()) { toast("请先填写官方 API 密钥"); return false; }
+        if (!draftKey.isEmpty() && !r.baseUrl.equals(keyEndpoint)) {
+            toast("接口地址已变更，请清空并重新输入该地址的密钥");
+            return false;
+        }
+        return true;
+    }
+
     private void confirmDelete(final Relay.Route r) {
         Panels.alert(this)
                 .setTitle("删除这个提供方？")
@@ -181,10 +229,7 @@ public class RelayActivity extends Activity {
                         + "\n\n会从 DSH 的设置里移除它（模型选择器里不再出现），"
                         + "并忘掉存在本机的密钥。已用它聊过的会话不受影响。")
                 .setPositiveButton("删除", (d, w) -> {
-                    Providers.remove(this, r.id);
-                    String msg = Providers.push(this);
-                    toast(msg);
-                    render();
+                    persist(r, "", true);
                 })
                 .setNegativeButton("取消", null)
                 .show();
@@ -195,46 +240,59 @@ public class RelayActivity extends Activity {
     private void renderEditor() {
         final Relay.Route r = draft;
 
-        root.addView(Ui.card(this, creating ? "新建自定义提供商" : "编辑自定义提供商",
-                "连接中转站、自部署服务或其他兼容 OpenAI / Anthropic 协议的接口，需填写 API 地址、协议和模型。"));
-
-        // Provider ID
-        if (creating) {
-            root.addView(field("Provider ID", r.id, "以小写字母开头的标识，在请求中唯一标识该提供商，"
-                    + "并用于派生凭据名（如 ACME_GATEWAY_API_KEY）", false, v -> r.id = v.trim()));
+        if (direct) {
+            root.addView(Ui.card(this, r.name + " · " + r.apiLabel(),
+                    r.baseUrl + "\n使用" + (Relay.API_GEMINI.equals(r.api)
+                    ? " Google AI Studio 的 Gemini API 密钥。" : " OpenAI 平台的 API 密钥。")
+                    + "获取模型后按需勾选，或手动添加模型 ID。会员登录与 API 计费独立。"));
         } else {
-            root.addView(Ui.card(this, "Provider ID", r.id
-                    + "\n\n（已经保存过的提供方不能改名：改名等于换一个提供方，"
-                    + "密钥与模型都要重填。要换就删掉重建。）"));
+            root.addView(Ui.card(this, creating ? "新建自定义提供商" : "编辑自定义提供商",
+                    "连接中转站、自部署服务或其他兼容 OpenAI / Anthropic 协议的接口，需填写 API 地址、协议和模型。"));
+
+            // Provider ID
+            if (creating) {
+                root.addView(field("Provider ID", r.id, "以小写字母开头的标识，在请求中唯一标识该提供商，"
+                        + "并用于派生凭据名（如 ACME_GATEWAY_API_KEY）", false, v -> r.id = v.trim()));
+            } else {
+                root.addView(Ui.card(this, "Provider ID", r.id
+                        + "\n\n（已经保存过的提供方不能改名：改名等于换一个提供方，"
+                        + "密钥与模型都要重填。要换就删掉重建。）"));
+            }
+
+            root.addView(field("显示名称", r.name, "可选，只用于界面展示", false, v -> r.name = v.trim()));
+            root.addView(field("API 地址", r.baseUrl, "填到 …/v1 就行（例如 https://gateway.example/v1）",
+                    false, v -> r.baseUrl = v.trim()));
+
+            // API 协议
+            LinearLayout apiCard = Ui.card(this, "API 协议", null);
+            root.addView(apiCard);
+            apiCard.addView(choice("OpenAI Chat Completions", "绝大多数中转站用这个",
+                    Relay.API_OPENAI_CHAT.equals(r.api), () -> {
+                        r.api = Relay.API_OPENAI_CHAT; render();
+                    }));
+            apiCard.addView(choice("OpenAI Responses", "只提供 /v1/responses 的新接口",
+                    Relay.API_OPENAI_RESP.equals(r.api), () -> {
+                        r.api = Relay.API_OPENAI_RESP; render();
+                    }));
+            apiCard.addView(choice("Anthropic Messages", "Claude 系原生接口",
+                    Relay.API_ANTHROPIC.equals(r.api), () -> {
+                        r.api = Relay.API_ANTHROPIC; render();
+                    }));
+            apiCard.addView(choice("Google Gemini", "Gemini 原生协议，地址包含版本号",
+                    Relay.API_GEMINI.equals(r.api), () -> {
+                        r.api = Relay.API_GEMINI; render();
+                    }));
         }
-
-        root.addView(field("显示名称", r.name, "可选，只用于界面展示", false, v -> r.name = v.trim()));
-        root.addView(field("API 地址", r.baseUrl, "填到 …/v1 就行（例如 https://gateway.example/v1）",
-                false, v -> r.baseUrl = v.trim()));
-
-        // API 协议
-        LinearLayout apiCard = Ui.card(this, "API 协议", null);
-        root.addView(apiCard);
-        apiCard.addView(choice("OpenAI Chat Completions", "绝大多数中转站用这个",
-                Relay.API_OPENAI_CHAT.equals(r.api), () -> {
-                    r.api = Relay.API_OPENAI_CHAT; render();
-                }));
-        apiCard.addView(choice("OpenAI Responses", "只提供 /v1/responses 的新接口",
-                Relay.API_OPENAI_RESP.equals(r.api), () -> {
-                    r.api = Relay.API_OPENAI_RESP; render();
-                }));
-        apiCard.addView(choice("Anthropic Messages", "Claude 系原生接口",
-                Relay.API_ANTHROPIC.equals(r.api), () -> {
-                    r.api = Relay.API_ANTHROPIC; render();
-                }));
 
         // 重试策略（用户要求："自定义连不上重试次数"）
         root.addView(buildRetryCard(r));
 
         // 密钥
-        root.addView(field("API 密钥", Providers.key(this, r.id),
-                "只存本机（App 私有目录），经环境变量注入容器，不写进任何配置文件；"
-                + "自部署、免鉴权的服务可以留空", true, v -> Providers.setKey(this, r.id, v.trim())));
+        root.addView(field("API 密钥", draftKey,
+                "保存时写入应用私有目录。DSH 配置仅保存引用。", true, v -> {
+                    if (draftKey.isEmpty()) keyEndpoint = r.baseUrl;
+                    draftKey = v.trim();
+                }));
 
         // 模型目录
         LinearLayout models = Ui.card(this, "模型目录",
@@ -298,21 +356,35 @@ public class RelayActivity extends Activity {
                 return;
             }
             discoverState.setText("正在问这个服务有哪些模型…");
-            final String key = Providers.key(this, r.id);
+            if (!validEndpoint(r)) { discoverState.setText(""); return; }
+            final String key = draftKey;
+            final Relay.Route request = new Relay.Route();
+            request.baseUrl = r.baseUrl;
+            request.api = r.api;
+            v.setEnabled(false);
             new Thread(() -> {
                 String err = "";
                 List<Relay.Model> got = new ArrayList<>();
                 try {
-                    got = Providers.discover(r, key);
+                    got = Providers.discover(request, key);
                 } catch (Throwable t) {
-                    err = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                    err = t instanceof IllegalStateException && t.getMessage() != null
+                            && t.getMessage().startsWith("HTTP ") ? t.getMessage() : "无法读取模型目录，请检查网络和接口设置";
                 }
                 final List<Relay.Model> found = got;
                 final String error = err;
                 runOnUiThread(() -> {
+                    v.setEnabled(true);
+                    if (isFinishing() || isDestroyed() || saving || draft != r || !editing
+                            || !request.baseUrl.equals(r.baseUrl) || !request.api.equals(r.api)
+                            || !key.equals(draftKey)) { discoverState.setText(""); return; }
                     if (!error.isEmpty()) {
                         discoverState.setText("获取失败：" + error);
-                        appendReport("  [中转站] 获取模型失败（" + r.id + "）：" + error + "\n");
+                        return;
+                    }
+                    if (direct) {
+                        discoverState.setText("");
+                        chooseModels(r, found);
                         return;
                     }
                     LinkedHashSet<String> have = new LinkedHashSet<>();
@@ -334,10 +406,29 @@ public class RelayActivity extends Activity {
         // 保存 / 取消
         root.addView(Ui.button(this, creating ? "创建提供商" : "保存修改", true, v -> save(r)));
         root.addView(Ui.button(this, "取消", false, v -> {
+            draftKey = "";
             editing = false;
             draft = null;
             render();
         }));
+    }
+
+    private void chooseModels(Relay.Route r, List<Relay.Model> found) {
+        LinkedHashSet<String> existing = new LinkedHashSet<>();
+        for (Relay.Model m : r.models) existing.add(m.id);
+        List<Relay.Model> available = new ArrayList<>();
+        for (Relay.Model m : found) if (!existing.contains(m.id)) available.add(m);
+        if (available.isEmpty()) { toast("没有新的可选模型，可以手动添加 ID"); return; }
+        String[] names = new String[available.size()];
+        boolean[] checked = new boolean[names.length];
+        for (int i = 0; i < names.length; i++) names[i] = available.get(i).id;
+        Panels.alert(this).setTitle("选择要添加的模型")
+                .setMultiChoiceItems(names, checked, (d, i, value) -> checked[i] = value)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("添加", (d, w) -> {
+                    for (int i = 0; i < names.length; i++) if (checked[i]) r.models.add(available.get(i));
+                    render();
+                }).show();
     }
 
     private LinearLayout.LayoutParams wrapLp() {
@@ -357,16 +448,48 @@ public class RelayActivity extends Activity {
             toast("API 地址要以 http:// 或 https:// 开头");
             return;
         }
+        if (creating && Relay.PLAN_ID.equals(r.id)) {
+            toast("该标识仅用于 ChatGPT 套餐登录"); return;
+        }
+        if (creating && ("deepseek".equals(r.id) || "deepseek-official".equals(r.id))) {
+            toast("请使用 DeepSeek 官方设置，或填写其他标识"); return;
+        }
         if (r.models.isEmpty()) { toast("模型目录不能为空 —— 先「获取可用模型」或手动加一个"); return; }
         if (r.name == null) r.name = "";
 
-        Providers.upsert(this, r);
-        String msg = Providers.push(this);
-        appendReport("  [中转站] 保存 " + r.id + "（" + r.models.size() + " 个模型）：" + msg + "\n");
-        editing = false;
-        draft = null;
-        render();
-        toast(msg);
+        if (!validEndpoint(r)) return;
+        if (creating) for (Relay.Route saved : Providers.load(this)) {
+            if (r.id.equals(saved.id)) { toast("该提供商已存在，请从列表编辑"); return; }
+        }
+        persist(r, draftKey, false);
+    }
+
+    private void persist(Relay.Route r, String key, boolean remove) {
+        if (saving) return;
+        saving = true;
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+        android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            String msg;
+            try {
+                msg = Providers.saveRoute(app, r, key, remove);
+            } catch (RuntimeException error) {
+                msg = "保存失败，请核对配置后重试。";
+            }
+            final String result = msg;
+            runOnUiThread(() -> {
+                saving = false;
+                if (isFinishing() || isDestroyed()) return;
+                getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+                if (result.startsWith("已保存")) {
+                    draftKey = "";
+                    editing = false;
+                    draft = null;
+                    render();
+                }
+                toast(result);
+            });
+        }, "tdsh-save-provider").start();
     }
 
     private View field(String title, String value, String hint, boolean secret, final FieldCb cb) {
@@ -393,8 +516,8 @@ public class RelayActivity extends Activity {
                 : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         Ui.styleInput(et);
         box.addView(et);
-        et.setOnFocusChangeListener((v, has) -> { if (!has) cb.on(et.getText().toString()); });
-        // 编辑态里也可能直接点"保存"而输入框还没失焦，所以再兜一层
+        if (secret) et.setSaveEnabled(false);
+        // Keep the draft current even while the field retains focus.
         et.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
@@ -477,7 +600,7 @@ public class RelayActivity extends Activity {
                 final String out = msg;
                 runOnUiThread(() -> {
                     state.setText(out);
-                    appendReport("  [官方API] 测试：" + out + "\n");
+                    appendReport("  [官方API] " + (out.startsWith("✅") ? "测试成功" : "测试失败") + "\n");
                 });
             }, "official-api-test").start();
         }));

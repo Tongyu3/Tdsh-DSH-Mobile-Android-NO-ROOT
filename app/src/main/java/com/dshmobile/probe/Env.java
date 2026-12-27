@@ -1182,7 +1182,7 @@ public final class Env {
      * <p>兜底：插件没装/没加载时，App 仍会在 onPageFinished 里注入同一份补丁；
      * 两条路以 {@code window.__dshMobileUiActive} 互斥，不会重复注册监听器。
      */
-    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.14.tgz";
+    public static final String MOBILE_UI_TGZ = "dsh-mobile-ui-1.0.16.tgz";
     public static final String MOBILE_UI_NAME = "dsh-mobile-ui";
     /** Tdsh—su 专属：跨网端到端加密双向远程遥控插件（仅打包在 app/src/su/assets/，主版 tdsh 不包含）。 */
     public static final String ANYWHERE_TGZ = "dsh-anywhere-1.2.3.tgz";
@@ -1229,20 +1229,12 @@ public final class Env {
      *
      * @return 给日志用的一句话
      */
-    public static String installPhonePlugin(Context c, File base, String tokenDir, String libDir) {
+    public static synchronized String installPhonePlugin(Context c, File base, String tokenDir, String libDir) {
         File profileDir = new File(base, "rootfs/root/.dsh/profiles/web");
         File pkgJson = new File(profileDir, "package.json");
         boolean seededProfile = false;
         if (!pkgJson.exists()) {
-            if (!IS_SU) {
-                return "profile 还没建好，本次跳过（下次启动再装）";
-            }
-            /*
-             * Tdsh—su 零 proot 首次启动：profile 目录在第一次跑 dsh 前还没有 package.json。
-             * 以前直接跳过会导致首次启动 9 个随包插件全部缺失，且前台服务常驻不会自动重启。
-             * 这里按 DSH 官方 web profile 默认结构预置初始 package.json，
-             * 让全部随包插件在首次拉起 dsh 前就完成解包与注册，首次进界面即可生效。
-             */
+            // 两个版本首次运行都先按官方 web 模板建立 profile。第一次启动即可加载 Mobile UI。
             try {
                 //noinspection ResultOfMethodCallIgnored
                 profileDir.mkdirs();
@@ -1345,11 +1337,17 @@ public final class Env {
             String wantVer = tgzVersion(tgzName);
             String haveVer = pluginInstalledVersion(destDir);
             boolean versionChanged = wantVer != null && !wantVer.equals(haveVer);
+            boolean mobileUi = MOBILE_UI_NAME.equals(pkgName);
+            if (mobileUi && new File(destDir, "lib/client.js").length() == 0) versionChanged = true;
             if (pluginIntegrityProblem(destDir) != null || versionChanged) {
                 try {
-                    deleteRecursively(destDir);
-                    if (!destDir.mkdirs()) throw new java.io.IOException("建不了目录");
-                    extractPluginPackage(c, tgzName, destDir);
+                    if (mobileUi) {
+                        replaceMobileUi(c, tgzName, destDir, wantVer);
+                    } else {
+                        deleteRecursively(destDir);
+                        if (!destDir.mkdirs()) throw new java.io.IOException("建不了目录");
+                        extractPluginPackage(c, tgzName, destDir);
+                    }
                     // 移除同包名的旧 tgz 文件，避免 profile 目录里同时残留 1.0.0 / 1.0.1 / 1.0.2
                     File[] oldTgzs = profileDir.listFiles();
                     if (oldTgzs != null) {
@@ -1451,6 +1449,33 @@ public final class Env {
         if (failed > 0) sb.append("，失败 ").append(failed);
         if (bad.length() > 0) sb.append("（").append(bad).append("）");
         return sb.toString();
+    }
+
+    // 仅替换随包 UI。先解包验收，再在同一目录改名，失败时原版本仍可用。
+    private static void replaceMobileUi(Context c, String archive, File dest, String version) throws Exception {
+        File stage = new File(dest.getParentFile(), ".tdsh-ui-stage");
+        File previous = new File(dest.getParentFile(), ".tdsh-ui-previous");
+        if (previous.exists() && !dest.exists() && !previous.renameTo(dest))
+            throw new java.io.IOException("无法恢复旧版界面插件");
+        deleteRecursively(stage);
+        if (!stage.mkdirs()) throw new java.io.IOException("无法建立界面暂存目录");
+        try {
+            extractPluginPackage(c, archive, stage);
+            if (pluginIntegrityProblem(stage) != null || version == null ||
+                    !version.equals(pluginInstalledVersion(stage)) ||
+                    new File(stage, "lib/client.js").length() == 0)
+                throw new java.io.IOException("界面插件内容不完整");
+            if (previous.exists()) deleteRecursively(previous);
+            boolean replacing = dest.exists();
+            if (replacing && !dest.renameTo(previous)) throw new java.io.IOException("无法暂存旧界面");
+            if (!stage.renameTo(dest)) {
+                if (replacing && !previous.renameTo(dest)) throw new java.io.IOException("原界面保留在暂存目录");
+                throw new java.io.IOException("未能切换界面插件");
+            }
+            if (replacing) deleteRecursively(previous);
+        } finally {
+            if (stage.exists()) deleteRecursively(stage);
+        }
     }
 
     /** profile 目录里缺哪个随包 tgz 就从 assets 补一份；返回 true = 补了。 */

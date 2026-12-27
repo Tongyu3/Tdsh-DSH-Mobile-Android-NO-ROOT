@@ -106,24 +106,39 @@ public class DshService extends Service {
 
     public static int getLiveStage() { return sLiveStage; }
     public static String getLiveStageText() { return sLiveStageText; }
+
+    private static boolean isActiveStage(int stage) {
+        return stage == BallStage.BOOT || stage == BallStage.THINKING
+                || stage == BallStage.COMPILING || stage == BallStage.WORKING;
+    }
+
     public static void setLiveStage(int stage, String text) {
         int prev = sLiveStage;
         sLiveStage = stage;
         if (text != null && !text.isEmpty()) sLiveStageText = text;
         if (stage == BallStage.IDLE) {
             sStageStartedAt = 0L;
-        } else if (prev == BallStage.IDLE || prev == BallStage.DONE || sStageStartedAt == 0L) {
+        } else if (isActiveStage(stage) && (!isActiveStage(prev) || sStageStartedAt == 0L)) {
             sStageStartedAt = System.currentTimeMillis();
         }
     }
 
-    /** DSH 后端直采的真实思考流状态（Tdsh—su 后台切应用时依旧实时更新）。 */
+    /** DSH 后端直采的真实思考流状态（全模式生效，切后台依旧实时准确）。 */
     private static volatile String sThinkPhase = "";       // thinking | working | answering | done | error
     private static volatile String sThinkTool = "";
     private static volatile String sThinkText = "";
     private static volatile String sThinkReply = "";
     private static volatile String sThinkTurnId = "";
     private static volatile long sThinkUpdatedAt = 0L;
+    private static volatile boolean sThinkTapSeen = false;
+
+    /** DSH 审批通知状态（来自 dsh-notify-me / PhoneBridge 通知桥，精准反映等待用户审批）。 */
+    private static volatile boolean sApprovalActive = false;
+    private static volatile String sApprovalTitle = "";
+    private static volatile String sApprovalBody = "";
+    private static volatile String sApprovalKey = "";
+    private static volatile long sApprovalAt = 0L;
+    private static final long APPROVAL_TTL_MS = 10 * 60_000L;
 
     public static void setLiveThinking(String text) {
         if (text == null) return;
@@ -133,6 +148,52 @@ public class DshService extends Service {
         sLiveThinking = clean;
         sLiveThinkingAt = System.currentTimeMillis();
     }
+
+    /** 通知桥（dsh-notify-me / /notify）回调：精准捕获审批请求与任务完成提醒。 */
+    public static void onNotificationSignal(String title, String body, String key) {
+        String t = title == null ? "" : title.trim();
+        String b = body == null ? "" : body.trim();
+        String combined = (t + " " + b).toLowerCase(java.util.Locale.US);
+        boolean isApproval = combined.contains("审批") || combined.contains("批准")
+                || combined.contains("授权") || combined.contains("确认执行")
+                || combined.contains("approve") || combined.contains("approval")
+                || combined.contains("permission");
+        if (isApproval) {
+            sApprovalActive = true;
+            sApprovalTitle = t.isEmpty() ? "等待审批" : t;
+            sApprovalBody = b.isEmpty() ? sApprovalTitle : b;
+            sApprovalKey = key == null ? "" : key.trim();
+            sApprovalAt = System.currentTimeMillis();
+            setLiveStage(BallStage.THINKING, sApprovalTitle);
+            BallWindow.onThinkingStreamPush(BallStage.THINKING, sApprovalTitle);
+            HudOverlayService.notifyThinkingUpdated();
+            nudgeBallLoop();
+        }
+    }
+
+    public static void onNotificationCleared(String key) {
+        if (!sApprovalActive) return;
+        String k = key == null ? "" : key.trim();
+        if (sApprovalKey.isEmpty() || k.isEmpty() || sApprovalKey.equals(k)) {
+            sApprovalActive = false;
+            sApprovalKey = "";
+            HudOverlayService.notifyThinkingUpdated();
+            nudgeBallLoop();
+        }
+    }
+
+    public static boolean hasActiveApproval() {
+        if (!sApprovalActive) return false;
+        if (sApprovalAt <= 0L || (System.currentTimeMillis() - sApprovalAt) > APPROVAL_TTL_MS) {
+            sApprovalActive = false;
+            return false;
+        }
+        return true;
+    }
+
+    public static String getApprovalTitle() { return sApprovalTitle; }
+    public static String getApprovalBody() { return sApprovalBody; }
+    public static boolean isThinkingTapOnline() { return sThinkTapSeen; }
 
     /** 由 PhoneBridge /thinking 接收 su-preload.cjs 实时推送的 DSH 思考流。 */
     public static void updateThinkingStream(String phase, String tool,
@@ -144,6 +205,29 @@ public class DshService extends Service {
         String rp = reply == null ? "" : reply.trim();
         String tid = turnId == null ? "" : turnId.trim();
 
+        sThinkTapSeen = true;
+        if ("ready".equals(p)) {
+            return;
+        }
+        if ("idle".equals(p) || "cancelled".equals(p) || "aborted".equals(p)) {
+            sApprovalActive = false;
+            sThinkPhase = "";
+            sThinkTool = "";
+            sThinkText = "";
+            sThinkReply = "";
+            sThinkUpdatedAt = 0L;
+            setLiveStage(BallStage.IDLE, "空闲");
+            BallWindow.onThinkingStreamPush(BallStage.IDLE, "空闲");
+            HudOverlayService.notifyThinkingUpdated();
+            nudgeBallLoop();
+            return;
+        }
+        if ("approval".equals(p)) {
+            onNotificationSignal(t.isEmpty() ? "等待审批" : t, th.isEmpty() ? rp : th, tid);
+            return;
+        }
+
+        sApprovalActive = false;
         boolean newTurn = !tid.isEmpty() && !tid.equals(sThinkTurnId);
         if (newTurn) {
             sThinkTurnId = tid;
@@ -172,6 +256,7 @@ public class DshService extends Service {
             setLiveStage(mappedStage, stageLabel);
             BallWindow.onThinkingStreamPush(mappedStage, stageLabel);
             HudOverlayService.notifyThinkingUpdated();
+            nudgeBallLoop();
         }
     }
 
@@ -190,6 +275,7 @@ public class DshService extends Service {
         long age = getThinkingStreamAgeMs();
         if (age == Long.MAX_VALUE) return false;
         String p = sThinkPhase;
+        if (p == null || p.isEmpty()) return false;
         if ("done".equals(p)) return age <= 20_000L;
         if ("error".equals(p)) return age <= 30_000L;
         return age <= 90_000L;
@@ -205,9 +291,10 @@ public class DshService extends Service {
     public static int mapThinkPhaseToStage(String phase) {
         if (phase == null) return -1;
         switch (phase) {
+            case "idle":      return BallStage.IDLE;
             case "thinking":  return BallStage.THINKING;
             case "working":   return BallStage.WORKING;
-            case "answering": return BallStage.THINKING;
+            case "answering": return BallStage.WORKING;
             case "done":      return BallStage.DONE;
             case "error":     return BallStage.ERROR;
             default:          return -1;
@@ -219,7 +306,7 @@ public class DshService extends Service {
             return (tool != null && !tool.isEmpty()) ? ("执行 " + tool) : "调用工具中…";
         }
         if ("answering".equals(phase)) return "正在生成回复…";
-        if ("done".equals(phase)) return "思考完成";
+        if ("done".equals(phase)) return "已完成";
         if ("error".equals(phase)) return "模型异常";
         if ("thinking".equals(phase)) return "深度思考中…";
         return "DSH 待命";
@@ -245,8 +332,16 @@ public class DshService extends Service {
         return sb.toString().trim();
     }
 
-    /** 格式化供悬浮球气泡展示的紧凑 DSH 思考内容（绝不展示容器日志/端口状态）。 */
+    /** 格式化供悬浮球气泡展示的紧凑 DSH 思考/审批内容（全模式通用，绝不展示容器日志/端口状态）。 */
     public static String formatThinkingForBubble() {
+        if (hasActiveApproval()) {
+            String t = (sApprovalTitle != null && !sApprovalTitle.isEmpty()) ? sApprovalTitle : "等待审批";
+            String b = tailSingleLine(sApprovalBody, 42);
+            if (!b.isEmpty() && !b.equals(t)) {
+                return "🔔 " + t + "\n" + b;
+            }
+            return "🔔 " + t;
+        }
         if (hasFreshThinkingStream()) {
             String title = labelForThinkPhase(sThinkPhase, sThinkTool);
             String snippet = "";
@@ -259,6 +354,8 @@ public class DshService extends Service {
             } else if ("done".equals(sThinkPhase)) {
                 String src = (sThinkReply != null && !sThinkReply.isEmpty()) ? sThinkReply : sThinkText;
                 if (src != null && !src.isEmpty()) snippet = tailSingleLine(src, 40);
+            } else if ("error".equals(sThinkPhase) && sThinkText != null && !sThinkText.isEmpty()) {
+                snippet = tailSingleLine(sThinkText, 42);
             }
             String icon = "working".equals(sThinkPhase) ? "⚡ "
                     : ("answering".equals(sThinkPhase) ? "💬 "
@@ -268,10 +365,6 @@ public class DshService extends Service {
                 return icon + title + "\n" + snippet;
             }
             return icon + title;
-        }
-        String webThink = getLiveThinking();
-        if (!webThink.isEmpty()) {
-            return tailSingleLine(webThink, 48);
         }
         return "";
     }
@@ -931,17 +1024,27 @@ public class DshService extends Service {
                     snap = now;
                 }
                 long nowMs = System.currentTimeMillis();
+                boolean alive = isAlive();
+                if (!alive && sThinkTapSeen) {
+                    sThinkTapSeen = false;
+                    sThinkPhase = "";
+                    sThinkUpdatedAt = 0L;
+                    sApprovalActive = false;
+                }
                 boolean cpuBusy = AutoBall.stillActive(activeAt, nowMs);
                 boolean pageActive = pageBusy();
-                boolean thinkStreamActive = Env.IS_SU && isThinkingStreamActive();
-                boolean thinkStreamFresh = Env.IS_SU && hasFreshThinkingStream();
-                boolean busy = Env.IS_SU
-                        ? (thinkStreamActive || pageActive)
-                        : (cpuBusy || pageActive);
-                // Tdsh—su 以 DSH 真实思考流 + 网页信号为准，不把容器启动/GC CPU 当成思考过程
-                boolean stageActive = Env.IS_SU
-                        ? (thinkStreamActive || pageActive)
-                        : (pageActive || heater.hot());
+                boolean approvalActive = hasActiveApproval();
+                boolean thinkStreamActive = isThinkingStreamActive();
+                boolean thinkStreamFresh = hasFreshThinkingStream();
+                boolean tapOnline = Env.IS_SU || sThinkTapSeen;
+
+                boolean busy = tapOnline
+                        ? (approvalActive || thinkStreamActive || pageActive)
+                        : (approvalActive || thinkStreamActive || cpuBusy || pageActive);
+                // 已接入精确后端思考流时，不再拿空闲容器 GC CPU 冒充思考中
+                boolean stageActive = tapOnline
+                        ? (approvalActive || thinkStreamActive || pageActive)
+                        : (approvalActive || thinkStreamActive || pageActive || heater.hot());
                 if (stageActive) {
                     if (busyStartAt == 0L) busyStartAt = nowMs;
                 }
@@ -952,20 +1055,46 @@ public class DshService extends Service {
                 wasBusy = stageActive;
 
                 try {
-                    if (Env.IS_SU) {
-                        // Tdsh—su 优先采信 DSH 真实思考流，其次网页阶段；不把容器 stdout/serviceState 当任务
-                        int effStage = thinkStreamFresh
-                                ? mapThinkPhaseToStage(getThinkingPhase())
-                                : pageStage();
-                        long effAge = thinkStreamFresh
-                                ? 0L
-                                : pageStageAge();
-                        BallWindow.updateStage(this, "", Long.MAX_VALUE,
-                                stageActive, justFinished, "",
-                                effStage, effAge, stageActive, stageMemo, heater.pct());
+                    if (approvalActive) {
+                        stageMemo.doneAt = 0L;
+                        String apprTitle = (sApprovalTitle != null && !sApprovalTitle.isEmpty())
+                                ? sApprovalTitle : "等待审批";
+                        setLiveStage(BallStage.THINKING, apprTitle);
+                        BallWindow.syncAuthoritativeStage(BallStage.THINKING, apprTitle);
+                    } else if (thinkStreamFresh) {
+                        // 全模式统一优先采信 DSH 后端真实思考流，避免被 ballLoop 的 CPU/stdout/dwell 反向覆盖
+                        int authStage = mapThinkPhaseToStage(getThinkingPhase());
+                        String authLabel = labelForThinkPhase(getThinkingPhase(), getThinkingTool());
+                        if (authStage == BallStage.DONE) {
+                            stageMemo.doneAt = nowMs;
+                            stageMemo.lineAtDone = getCurrentLine() == null ? "" : getCurrentLine().trim();
+                        } else if (authStage != BallStage.IDLE) {
+                            stageMemo.doneAt = 0L;
+                        }
+                        if (authStage >= BallStage.IDLE) {
+                            setLiveStage(authStage, authLabel);
+                            BallWindow.syncAuthoritativeStage(authStage, authLabel);
+                        }
+                    } else if (tapOnline) {
+                        // 后端 SSE 观测在线但当前无流：仅在未就绪时认 BOOT，就绪后只信新鲜网页信号，彻底消除空闲误报
+                        if (!alive && !Env.IS_SU) {
+                            BallWindow.updateStage(this, getCurrentLine(), getCurrentLineAgeMs(),
+                                    false, false, getState(),
+                                    -1, Long.MAX_VALUE, false, stageMemo, heater.pct());
+                        } else {
+                            int webSt = pageActive ? pageStage() : (pageStage() == BallStage.DONE ? BallStage.DONE : BallStage.IDLE);
+                            long webAge = (pageActive || pageStage() == BallStage.DONE) ? pageStageAge() : Long.MAX_VALUE;
+                            BallWindow.updateStage(this, "", Long.MAX_VALUE,
+                                    pageActive, justFinished && pageActive, "",
+                                    webSt, webAge, pageActive, stageMemo, heater.pct());
+                        }
                     } else {
-                        BallWindow.updateStage(this, getCurrentLine(), getCurrentLineAgeMs(),
-                                stageActive, justFinished, getState(),
+                        // 无后端观测的兜底路径：容器已就绪且完全空闲时不再扫描服务器杂项日志，避免误报出错/干活
+                        boolean allowLine = !alive || pageActive || heater.hot();
+                        BallWindow.updateStage(this,
+                                allowLine ? getCurrentLine() : "",
+                                allowLine ? getCurrentLineAgeMs() : Long.MAX_VALUE,
+                                stageActive, justFinished, alive ? "" : getState(),
                                 pageStage(), pageStageAge(), pageActive, stageMemo, heater.pct());
                     }
                     if (ballOn) BallWindow.refreshBubbleIfVisible();
@@ -1574,6 +1703,9 @@ public class DshService extends Service {
             final boolean[] seenLoaderHandoff = new boolean[]{false};
             final String[] loaderProofLine = new String[]{""};
             RuntimeRegistry.reportActiveRuntime(targetMode, false, "启动中");
+            if (!ChatGptPlan.prepare(this, relayEnv)) {
+                appendReport("  · ChatGPT 套餐未连接。请在「模型与中转站」重新登录或选择模型。\n");
+            }
             ProcessBuilder launchPb = runtime.buildDshWebProcess(this, base, apiKey, tokenDir, relayEnv, heapMb);
             Process p = launchPb.start();
             sProcess = p;
@@ -1725,6 +1857,8 @@ public class DshService extends Service {
             Log.e(TAG, "startDsh failed", t);
             setState("启动失败: " + t.getClass().getSimpleName() + " " + t.getMessage());
             updateNotification("DSH 启动失败，详见 App 内日志");
+        } finally {
+            ChatGptBridge.stop();
         }
     }
 

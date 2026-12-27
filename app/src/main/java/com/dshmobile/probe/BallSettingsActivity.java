@@ -19,6 +19,7 @@ import android.widget.Toast;
 public class BallSettingsActivity extends Activity {
 
     private boolean hadDrawPerm;
+    private int skinRevision;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -26,8 +27,10 @@ public class BallSettingsActivity extends Activity {
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
         hadDrawPerm = BallWindow.canDraw(this);
+        skinRevision = PetSkin.revision();
 
-        LinearLayout root = Ui.scaffold(this, "悬浮球与原子岛",
+        boolean modern = InnerSettings.modern(this);
+        LinearLayout root = modern ? InnerSettings.page(this,"悬浮球与原子岛") : Ui.scaffold(this, "悬浮球与原子岛",
                 "两种后台浮窗模式互斥，开启一个会自动关闭另一个", v -> finish());
 
         final boolean canDraw = hadDrawPerm;
@@ -35,7 +38,11 @@ public class BallSettingsActivity extends Activity {
         final boolean hudOn = !ballOn && HudOverlayService.isEnabled(this);
 
         // 若缺少悬浮窗权限，先在最上方给清晰入口
-        if (!canDraw) {
+        if (!canDraw && modern) {
+            InnerSettings.row(InnerSettings.group(root,null),"🛡",Ui.WARN,"允许显示浮窗",
+                    "前往系统设置授权",v -> BallWindow.requestPermission(this));
+            root.addView(Ui.gap(this,12));
+        } else if (!canDraw) {
             LinearLayout cPerm = Ui.card(this, "需要悬浮窗权限",
                     "悬浮球与原子岛都需要「显示在其他应用上层」权限才能在后台显示。");
             cPerm.addView(Ui.row(this, "前往系统设置授权",
@@ -49,14 +56,14 @@ public class BallSettingsActivity extends Activity {
         }
 
         // ── 顶部：三选一互斥模式切换 ──
-        LinearLayout cMode = Ui.card(this, "浮窗模式", null);
+        LinearLayout cMode = modern ? InnerSettings.column(this) : Ui.card(this, "浮窗模式", null);
         LinearLayout modeBar = new LinearLayout(this);
         modeBar.setOrientation(LinearLayout.HORIZONTAL);
-        Ui.badge(cMode,hudOn ? "原子岛" : ballOn ? "悬浮球" : "已关闭");
-        modeBar.setBackground(Ui.round(Ui.FIELD,0,24,this));
+        if (!modern) Ui.badge(cMode,hudOn ? "原子岛" : ballOn ? "悬浮球" : "已关闭");
+        modeBar.setBackground(Ui.round(modern ? (Ui.isLight()?0xffe8edf5:0xff1a2436) : Ui.FIELD,0,modern?16:24,this));
         int inset = Ui.dp(this,4);
         modeBar.setPadding(inset,inset,inset,inset);
-        cMode.addView(Ui.gap(this,10));
+        if (!modern) cMode.addView(Ui.gap(this,10));
 
         addModeChip(modeBar, "关闭", !ballOn && !hudOn, false, v -> {
             BallWindow.hide(this);
@@ -64,16 +71,17 @@ public class BallSettingsActivity extends Activity {
             Toast.makeText(this, "已关闭悬浮球与原子岛", Toast.LENGTH_SHORT).show();
             recreate();
         });
-        addModeChip(modeBar, "悬浮球", ballOn, false, v -> {
+        addModeChip(modeBar, PetSkin.pet(this) ? "桌宠" : "悬浮球", ballOn, false, v -> {
             if (!BallWindow.canDraw(this)) {
                 BallWindow.requestPermission(this);
                 Toast.makeText(this, "请先授予「显示在其他应用上层」权限", Toast.LENGTH_LONG).show();
                 return;
             }
             HudOverlayService.stop(this);
+            BallWindow.prepareFirstPet(this);
             BallWindow.show(this);
-            BallWindow.reconcile(this, !BallWindow.autoMode(this) || !Foreground.ours());
-            Toast.makeText(this, "已切换为悬浮球（原子岛已关闭）", Toast.LENGTH_SHORT).show();
+            BallWindow.reconcile(this, !Foreground.ours());
+            Toast.makeText(this, PetSkin.pet(this) ? (BallWindow.autoMode(this)?"桌宠仅在后台有任务时显示":"桌宠已开启，返回桌面即可查看") : "已切换为悬浮球（原子岛已关闭）", Toast.LENGTH_SHORT).show();
             recreate();
         });
         addModeChip(modeBar, "原子岛", hudOn, true, v -> {
@@ -96,6 +104,26 @@ public class BallSettingsActivity extends Activity {
         });
         cMode.addView(modeBar);
         root.addView(cMode);
+        addPreview(root,hudOn);
+
+        if (modern) {
+            if (hudOn) {
+                hudRows(root,true);
+                ballRows(root,false);
+            } else {
+                ballRows(root,ballOn);
+                hudRows(root,false);
+            }
+            LinearLayout voice=InnerSettings.group(root,"快捷操作");
+            InnerSettings.row(voice,"🎙",InnerSettings.mint(),"长按语音指令","使用说明与试音",v ->
+                Panels.alert(this).setTitle("长按语音指令")
+                        .setMessage(Env.IS_SU
+                            ? "长按浮窗即可用语音或文字向 DSH 发送指令。试音会打开输入气泡。"
+                            : "长按浮窗即可收音并识别指令。试音时，倒计时结束或手动确认后会向 DSH 发送指令。")
+                        .setNegativeButton("取消",null)
+                        .setPositiveButton("立即试音",(d,w) -> VoiceCommandOverlay.startFromTrigger(this,"设置测试")).show());
+            return;
+        }
 
         // ── 长按语音指令卡片（悬浮球 & 原子岛通用）──
         LinearLayout cVoice = Ui.card(this, "长按语音指令",
@@ -122,14 +150,58 @@ public class BallSettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         boolean now = BallWindow.canDraw(this);
-        if (now != hadDrawPerm) {
+        if (now != hadDrawPerm || skinRevision != PetSkin.revision()) {
             hadDrawPerm = now;
             recreate();
         }
     }
 
+    private void addPreview(LinearLayout root,boolean island) {
+        LinearLayout card=new LinearLayout(this);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setBackground(Ui.round(InnerSettings.card(),InnerSettings.edge(),18,this));
+        int pad=Ui.dp(this,12);
+        card.setPadding(pad,pad,pad,pad);
+        android.widget.ImageView icon=new android.widget.ImageView(this);
+        icon.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        if(PetSkin.pet(this)) {
+            PetSkin.load(this,PetSkin.style(this),0,image->{
+                if(!isDestroyed()&&!isFinishing())icon.setImageBitmap(image);
+            });
+        } else icon.setImageBitmap(BallView.loadIcon(this,BallIcon.current(this)));
+        card.addView(icon,Ui.dp(this,76),Ui.dp(this,84));
+        LinearLayout copy=InnerSettings.column(this);
+        copy.setPadding(pad,0,0,0);
+        TextView title=InnerSettings.label(this,PetSkin.name(this),17,Ui.TEXT);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        copy.addView(title);
+        copy.addView(Ui.gap(this,4));
+        copy.addView(InnerSettings.label(this,island?"原子岛与桌宠可共用形象":"拖动定位，轻点切换气泡",12,Ui.SUB));
+        copy.addView(Ui.gap(this,6));
+        copy.addView(InnerSettings.label(this,"更换形象与自定义  ›",13,InnerSettings.blue()));
+        card.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
+        card.setOnClickListener(v->startActivity(new Intent(this,BallIconActivity.class)));
+        Ui.press(card,18);
+        root.addView(Ui.gap(this,12));
+        root.addView(card);
+    }
+
     private void addModeChip(LinearLayout parent, String label, boolean active,
                              boolean last, View.OnClickListener click) {
+        if (InnerSettings.modern(this)) {
+            TextView chip=InnerSettings.label(this,label,14,active?InnerSettings.blue():Ui.SUB);
+            chip.setGravity(Gravity.CENTER);
+            chip.setMinHeight(Ui.dp(this,48));
+            chip.setSelected(active);
+            if (active) {
+                chip.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                chip.setBackground(Ui.round(InnerSettings.card(),InnerSettings.edge(),13,this));
+            }
+            chip.setOnClickListener(click);
+            Ui.press(chip,13);
+            parent.addView(chip,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f));
+            return;
+        }
         TextView t = Ui.chip(this, label, active, click);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -137,6 +209,85 @@ public class BallSettingsActivity extends Activity {
         t.setLayoutParams(lp);
         t.setGravity(Gravity.CENTER);
         parent.addView(t);
+    }
+
+    private void picker(LinearLayout group,String icon,String title,String note,int[] values,
+                        int current,String[] labels,OnPick pick) {
+        int best=0;
+        for(int i=1;i<values.length;i++)
+            if(Math.abs(values[i]-current)<Math.abs(values[best]-current)) best=i;
+        final int checked=best;
+        InnerSettings.row(group,icon,InnerSettings.blue(),title,labels[checked],v -> {
+            LinearLayout header=InnerSettings.column(this);
+            int p=Ui.dp(this,20);
+            header.setPadding(p,p,p,Ui.dp(this,8));
+            header.addView(InnerSettings.label(this,title,18,Ui.TEXT));
+            header.addView(Ui.hint(this,note));
+            Panels.alert(this).setCustomTitle(header)
+                    .setSingleChoiceItems(labels,checked,(d,which)->{
+                        d.dismiss();
+                        if(which!=checked) { pick.pick(which); recreate(); }
+                    }).setNegativeButton("取消",null).show();
+        });
+    }
+
+    private void hudRows(LinearLayout root,boolean active) {
+        LinearLayout box=InnerSettings.group(root,active?"原子岛 · 使用中":"原子岛");
+        boolean classic=PetSkin.classicIsland(this);
+        InnerSettings.toggle(box,"◐","极简外观",classic?"经典胶囊":"桌宠头像与任务计时",
+                "收起时显示头像和简短状态，任务结束后用小勾替代计时。点击胶囊查看详情。关闭可恢复经典原子岛。",!classic)
+                .setOnCheckedChangeListener((v,on)->{
+                    PetSkin.setClassicIsland(this,!on); recreate();
+                });
+        boolean always=HudOverlayService.alwaysShow(this);
+        InnerSettings.toggle(box,"eye","常驻显示",always?"空闲时保留胶囊":"仅后台有任务时显示",
+                "关闭后，回到应用或任务结束时自动收起。开启后，空闲时也能看到顶部胶囊。",always)
+                .setOnCheckedChangeListener((v,on)->{
+                    HudOverlayService.setAlwaysShow(this,on); recreate();
+                });
+        picker(box,"⬆","顶部位置","根据前置摄像头和状态栏位置调整高度。",
+                HudOverlayService.Y_OFFSETS,HudOverlayService.yOffsetDp(this),
+                new String[]{"偏高","贴顶","标准","偏低","更低"},
+                i->HudOverlayService.setYOffsetDp(this,HudOverlayService.Y_OFFSETS[i]));
+        picker(box,"◐","不透明度","数值越低，越容易看见胶囊下方的背景。",
+                HudOverlayService.ALPHA_PCTS,HudOverlayService.alphaPct(this),
+                new String[]{"65%","80%","90%","100%"},
+                i->HudOverlayService.setAlphaPct(this,HudOverlayService.ALPHA_PCTS[i]));
+        boolean tap=HudOverlayService.tapToOpen(this);
+        InnerSettings.toggle(box,"📱","触摸交互",tap?"单击展开，双击返回":"触摸穿透",
+                "开启后，单击展开进度，拖动边缘调整大小，双击回到 Tdsh。关闭后，所有触摸交给下层应用。",tap)
+                .setOnCheckedChangeListener((v,on)->{
+                    HudOverlayService.setTapToOpen(this,on); recreate();
+                });
+        InnerSettings.row(box,"📈",InnerSettings.mint(),"状态与手势",null,v ->
+            InnerSettings.explain(this,"原子岛",HudOverlayService.statusText(this)
+                    + "\n\n开启触摸交互后，轻点查看进度，拖动底边或侧边调整大小，上拉收起，双击返回 Tdsh。"));
+    }
+
+    private void ballRows(LinearLayout root,boolean active) {
+        String label=PetSkin.pet(this)?"桌宠":"悬浮球";
+        LinearLayout box=InnerSettings.group(root,label+(active?" · 使用中":""));
+        boolean face=BallWindow.autoFace(this);
+        InnerSettings.toggle(box,"restart","自动换表情",null,
+                "随任务阶段切换表情。桌宠会轻轻浮动，内置大肥鱼还能眨眼、摆尾。",face)
+                .setOnCheckedChangeListener((v,on)->{
+                    BallWindow.setAutoFace(this,on); recreate();
+                });
+        String[] sizes={"最小","小","标准","大","最大"};
+        picker(box,"settings",PetSkin.pet(this)?"桌宠大小":"图标大小","调整形象的显示和触摸范围。",
+                PetSkin.pet(this)?PetSkin.SIZES:BallWindow.BALL_SIZES,BallWindow.ballSizeDp(this),sizes,
+                i->BallWindow.setBallSizeDp(this,BallWindow.BALL_SIZES[i]));
+        picker(box,"📋","气泡大小","同步调整字号、圆角、间距和最大宽度。",
+                BallWindow.BUBBLE_SCALES,BallWindow.bubbleScalePct(this),sizes,
+                i->BallWindow.setBubbleScalePct(this,BallWindow.BUBBLE_SCALES[i]));
+        boolean auto=BallWindow.autoMode(this);
+        InnerSettings.toggle(box,"eye","仅任务时显示",auto?"任务结束后收起":"后台常驻",
+                "开启后，只有离开 Tdsh 且有任务时才会出现。关闭后，离开 Tdsh 就会显示悬浮球。",auto)
+                .setOnCheckedChangeListener((v,on)->{
+                    BallWindow.setAutoMode(this,on); recreate();
+                });
+        InnerSettings.row(box,"📈",InnerSettings.mint(),"状态与手势",null,v ->
+            InnerSettings.explain(this,label,BallWindow.statusText(this)+"\n\n"+TUTORIAL));
     }
 
     /* ═══════════ 原子岛设置区块 ═══════════ */
@@ -213,8 +364,7 @@ public class BallSettingsActivity extends Activity {
         // 图标
         LinearLayout cIcon = Ui.card(this, "图标", null);
         cIcon.addView(Ui.row(this, "换个图标",
-                "当前：" + BallIcon.current(this).label
-                        + "（" + BallIcon.current(this).group + "）",
+                "当前：" + PetSkin.name(this),
                 v -> startActivity(new Intent(this, BallIconActivity.class))));
         root.addView(cIcon);
 
@@ -233,7 +383,7 @@ public class BallSettingsActivity extends Activity {
         // 图标大小
         LinearLayout cSize = Ui.card(this, "图标大小",
                 "球本身多大。太大挡视线，太小不好点。");
-        cSize.addView(chips(BallWindow.BALL_SIZES, BallWindow.ballSizeDp(this),
+        cSize.addView(chips(PetSkin.pet(this)?PetSkin.SIZES:BallWindow.BALL_SIZES, BallWindow.ballSizeDp(this),
                 new String[]{"最小", "小", "标准", "大", "最大"},
                 idx -> {
                     BallWindow.setBallSizeDp(this, BallWindow.BALL_SIZES[idx]);
@@ -276,11 +426,11 @@ public class BallSettingsActivity extends Activity {
 
     private static final String TUTORIAL =
             "平时是一个小球（可以换成表情包或投稿图）浮在其他应用之上，不挡视线。\n\n"
-          + "· 点一次球：在侧边平滑冒出气泡，告诉你现在进行到哪一步；\n"
-          + "· 再点一次，或点气泡本身：气泡收起，球稳在原位不跳动；\n"
+          + "· 桌宠默认显示气泡，单击桌宠可隐藏，再点一次恢复；\n"
+          + "· 点气泡也能隐藏。桌宠会记住选择，切换任务不会自动弹出；\n"
           + "· 连点两次：回到 Tdsh 主界面；\n"
           + "· 按住球拖动可以换位置（会自动避开屏幕顶部的系统手势区）；\n"
-          + "· 任务阶段变化时气泡会自动弹出来几秒 —— 不用特意去点。\n\n"
+          + "· 经典悬浮球仍会在任务阶段变化时短暂显示气泡。\n\n"
           + "关闭浮窗不会关掉 DSH，容器继续在后台跑。";
 
     private interface OnPick { void pick(int index); }

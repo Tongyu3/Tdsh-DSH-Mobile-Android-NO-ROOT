@@ -6,17 +6,17 @@
 
 <p align="center">
   <strong>把 <a href="https://github.com/deepseek-ai">DeepSeek Harness</a>（DSH）完整装进安卓手机里运行的开源本地工作台</strong><br/>
-  免 Root · 免电脑 · 免服务器 · 随包支持 <code>DSH 0.3.0-rc.4</code> + <code>Node v24.22.3</code> · 安装包仅约 <strong>19.3 MB</strong>
+  免 Root · 免电脑 · 免服务器 · 随包支持 <code>DSH 0.4.0-rc.1</code> + <code>Node v24.22.3</code> · 安装包约 <strong>32.5 MB</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/Tongyu3/Tdsh-DSH-Mobile-Android-NO-ROOT/releases">
-    <img src="https://img.shields.io/badge/Tdsh-v0.4.10.6--r4-4f8cff?style=flat-square" alt="Tdsh Version" />
+    <img src="https://img.shields.io/badge/Tdsh-v0.4.10.6--r5.6-4f8cff?style=flat-square" alt="Tdsh Version" />
   </a>
   <a href="https://github.com/Tongyu3/Tdsh-su/releases">
-    <img src="https://img.shields.io/badge/Tdsh—su-v0.1.3--su--r4%20(零%20proot)-e2c28b?style=flat-square" alt="Tdsh-su Version" />
+    <img src="https://img.shields.io/badge/Tdsh—su-v0.1.3--su--r5.6%20(零%20proot)-e2c28b?style=flat-square" alt="Tdsh-su Version" />
   </a>
-  <img src="https://img.shields.io/badge/DSH%20Kernel-0.3.0--rc.4-82cba5?style=flat-square" alt="DSH Kernel" />
+  <img src="https://img.shields.io/badge/DSH%20Kernel-0.4.0--rc.1-82cba5?style=flat-square" alt="DSH Kernel" />
   <img src="https://img.shields.io/badge/Android-7.0%2B%20(arm64--v8a)-2b3137?style=flat-square" alt="Android 7.0+" />
   <img src="https://img.shields.io/badge/License-MIT-6e7681?style=flat-square" alt="MIT License" />
 </p>
@@ -24,7 +24,7 @@
 > [!TIP]
 > ### ⚡ 双版本选择：正式版 `Tdsh` vs 零 proot 极速版 **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)**
 > 想要摆脱 proot 系统调用开销、体验 **零 Ubuntu 容器、秒级冷启动**？欢迎同步体验独立极速分支 **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)**：
-> - **零 proot 原生直跑**：内置 4 MB 精简 arm64 glibc 2.39 + busybox，通过 `ld-linux-aarch64.so.1` 直接原速拉起 Node 24 与 DSH `0.3.0-rc.4`；
+> - **零 proot 原生直跑**：内置精简 arm64 glibc + busybox，通过 `ld-linux-aarch64.so.1` 直接原速拉起 Node 24 与 DSH `0.4.0-rc.1`；
 > - **全套新体验同步**：同样具备全新宇宙极简原生 UI、120Hz 宇宙双模式与自定义 HTML 开屏、Service Worker 系统提醒、跨设备互联 `dsh-anywhere` 与私有目录免 Root 直读（SAF）；
 > - **同机并存互不覆盖**：独立包名（`com.dshmobile.su`）、独立端口（`3088 / 3199`）与独立共享目录（`/sdcard/.dsh-su`），可与正式版同时安装使用。
 > 👉 仓库与下载：**https://github.com/Tongyu3/Tdsh-su**（[Releases 下载页](https://github.com/Tongyu3/Tdsh-su/releases)）
@@ -113,7 +113,7 @@
 | [docs/插件市场说明.md](docs/插件市场说明.md) | 插件搜索/安装/卸载、安全边界与插件安全模式自救 |
 | [docs/Shizuku授权教程.md](docs/Shizuku授权教程.md) | 免电脑完成 `WRITE_SECURE_SETTINGS` 一次性授权 |
 | [docs/第三方插件清单.md](docs/第三方插件清单.md) | 第三方插件清单与免责声明 |
-| [CHANGELOG.md](CHANGELOG.md) | 完整逐版本更新日志（`v0.1.x` → `v0.4.10.6-r4`） |
+| [CHANGELOG.md](CHANGELOG.md) | 完整逐版本更新日志（`v0.1.x` → `v0.4.10.6-r5.6`） |
 
 ### 限制与注意事项（安装前建议先看）
 

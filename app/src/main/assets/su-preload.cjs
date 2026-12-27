@@ -673,6 +673,106 @@ if (IS_BARE) {
     }
   }
 
+  // DSH compares canonical session directories with durable workspace paths.
+  // Only its workspace registry should see the PRoot namespace. In particular,
+  // never change the realpath used by Node's module loader or plugin storage.
+  if (ROOTFS && typeof mod.registerHooks === 'function') {
+    const home = path.resolve(ROOTFS, 'root');
+    const key = Symbol.for('tdsh.workspace.paths.v1');
+    const fsView = 'tdsh:workspace-fs';
+    const originalEntries = new Set();
+    const workspaceEntry = /\/@deepseek-ai\/dsh-workspace\/lib\/index\.js(?:[?#]|$)/;
+    const patched = new WeakSet();
+    function logicalDirectory(p, realHome) {
+      if (typeof p !== 'string' || !realHome) return p;
+      for (const base of [realHome, home]) {
+        if (p === base) return '/root';
+        if (p.startsWith(base + path.sep) && path.normalize(p) === p) {
+          return '/root/' + p.slice(base.length + 1).split(path.sep).join('/');
+        }
+      }
+      return p;
+    }
+    function trustedHome() {
+      try {
+        if (!origLstatSyncRaw(home).isDirectory()) return undefined;
+        return origRealpathSyncNative(home);
+      } catch { return undefined; }
+    }
+    async function workspaceRealpath(input, opts) {
+      // Resolve first: a symlink to an unrelated directory must never match
+      // the old workspace merely because its spelling begins with /root.
+      const resolved = await origPromisesRealpath(rewriteContainerPath(input), opts);
+      return logicalDirectory(resolved, trustedHome());
+    }
+    function adaptRegistry(Registry) {
+      const proto = Registry && Registry.prototype;
+      if (!proto || patched.has(proto) || typeof proto.rebuildEntities !== 'function') return;
+      const rebuild = proto.rebuildEntities;
+      proto.rebuildEntities = function (...args) {
+        const result = rebuild.apply(this, args);
+        const realHome = trustedHome();
+        const host = this.host;
+        if (!realHome || !(this.entities instanceof Map) || !host ||
+            typeof host.candidateMatches !== 'function') return result;
+        // update() filters against the original durable record, not the view.
+        // Never rename, merge, or rewrite existing records or session headers.
+        if (!patched.has(host)) {
+          const matches = host.candidateMatches;
+          host.candidateMatches = (id, p) => matches.call(host, id, logicalDirectory(p, realHome));
+          patched.add(host);
+        }
+        for (const entity of this.entities.values()) {
+          const desc = Object.getOwnPropertyDescriptor(entity, 'record');
+          if (!desc?.configurable || !desc.writable || !desc.value ||
+              logicalDirectory(desc.value.path, realHome) === desc.value.path) continue;
+          // Entity.mutate replaces its snapshot after each durable update.
+          // Keep presenting its logical name even after a rename or reordering.
+          let view;
+          Object.defineProperty(entity, 'record', {
+            enumerable: desc.enumerable, configurable: true,
+            get() { return view; },
+            set(record) { view = { ...record, path: logicalDirectory(record.path, realHome) }; },
+          });
+          entity.record = desc.value;
+        }
+        return result;
+      };
+      patched.add(proto);
+    }
+    globalThis[key] = Object.freeze({ workspaceRealpath, adaptRegistry });
+    // A narrow ESM facade keeps the official module and its source intact.
+    mod.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const parent = context.parentURL || '';
+        if ((specifier === 'node:fs/promises' || specifier === 'fs/promises') &&
+            workspaceEntry.test(parent)) {
+          return { url: fsView, format: 'module', shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      },
+      load(url, context, nextLoad) {
+        const bridge = "globalThis[Symbol.for('tdsh.workspace.paths.v1')]";
+        if (url === fsView) {
+          return { format: 'module', shortCircuit: true, source:
+            "export * from 'node:fs/promises'; export { default } from 'node:fs/promises'; " +
+            'export const realpath = ' + bridge + '.workspaceRealpath;' };
+        }
+        if (url.startsWith('file:') && workspaceEntry.test(url) && !originalEntries.has(url)) {
+          // Keep import.meta.resolve/require.resolve pointing at a real file.
+          const original = new URL(url);
+          original.searchParams.set('tdsh_workspace_original', '1');
+          originalEntries.add(original.href);
+          const sourceUrl = JSON.stringify(original.href);
+          return { format: 'module', shortCircuit: true, source:
+            'import * as ws from ' + sourceUrl + '; export * from ' + sourceUrl +
+            '; export { default } from ' + sourceUrl + '; ' + bridge + '.adaptRegistry(ws.WorkspaceRegistry);' };
+        }
+        return nextLoad(url, context);
+      },
+    });
+  }
+
   // 1d. Redirect loopback bridge port 3099 -> BRIDGE_PORT (3199) for bundled plugins
   if (BRIDGE_PORT !== 3099) {
     function rewriteBridgeReqArgs(args) {
@@ -1724,16 +1824,17 @@ if (IS_BARE) {
 
 
 // ============================================================================
-// MODULE 4: FETCH BRIDGE REDIRECT + PASSIVE DSH THINKING STREAM TAP (Tdsh—su)
+// MODULE 4: FETCH BRIDGE REDIRECT + PASSIVE DSH THINKING STREAM TAP (All Modes)
 // ============================================================================
 (function initFetchAndThinkingTap() {
-  if (!IS_BARE || typeof globalThis.fetch !== 'function') return;
+  if (typeof globalThis.fetch !== 'function') return;
   const TAP_MARKER = Symbol.for('tdsh.su.fetch.tap.v1');
   if (globalThis[TAP_MARKER]) return;
   globalThis[TAP_MARKER] = true;
 
   const origFetch = globalThis.fetch.bind(globalThis);
   let turnSeq = 0;
+  const activeStreamTurns = new Set();
 
   function readBridgeTokenQuick() {
     const cands = [TOKEN_FILE, ROOTFS ? path.join(ROOTFS, 'run', 'dsh-phone', 'token') : '', '/run/dsh-phone/token'].filter(Boolean);
@@ -1771,8 +1872,20 @@ if (IS_BARE) {
     } catch (_e) {}
   }
 
+  // 启动后发送一次轻量 ready 握手，告知宿主当前进程已具备精确后端流观测能力（避免靠 CPU/stdout 猜状态）
+  try {
+    const readyTimer = setTimeout(() => {
+      try {
+        if (readBridgeTokenQuick()) {
+          postThinkingToBridge({ turnId: '', phase: 'ready', tool: '', thinking: '', reply: '' });
+        }
+      } catch (_e) {}
+    }, 300);
+    if (readyTimer && typeof readyTimer.unref === 'function') readyTimer.unref();
+  } catch (_e) {}
+
   function rewriteFetchUrl(input) {
-    if (BRIDGE_PORT === 3099) return input;
+    if (!IS_BARE || BRIDGE_PORT === 3099) return input;
     try {
       if (typeof input === 'string' && /^https?:\/\/(127\.0\.0\.1|localhost):3099(\/|\?|$)/.test(input)) {
         return input.replace(':3099', ':' + BRIDGE_PORT);
@@ -1800,11 +1913,22 @@ if (IS_BARE) {
     return String(m).toUpperCase();
   }
 
+  function bodyExplicitlyNonStream(init) {
+    try {
+      const b = init && init.body;
+      if (typeof b === 'string' && b.length > 0 && b.length < 262144) {
+        if (/"stream"\s*:\s*false\b/i.test(b)) return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
   function looksLikeLlmStreamReq(urlStr, method, init) {
     if (method !== 'POST') return false;
     if (!urlStr || /^https?:\/\/(127\.0\.0\.1|localhost):(3080|3088|3099|3199)\b/i.test(urlStr)) return false;
     // DSH 0.3.0 新增官方朗读(TTS)、语音转写(STT)、MCP SSE 与 LiveShare，绝不误判为模型思考流
-    if (/\/(audio|tts|speech|transcrib|read-aloud|liveshare|mcp)(\/|\?|$)/i.test(urlStr)) return false;
+    if (/\/(audio|tts|speech|transcrib|read-aloud|liveshare|mcp|count_tokens)(\/|\?|$)/i.test(urlStr)) return false;
+    if (bodyExplicitlyNonStream(init)) return false;
     try {
       const h = init && init.headers;
       if (h) {
@@ -1818,7 +1942,14 @@ if (IS_BARE) {
         }
       }
     } catch (_e) {}
-    return /\/(messages|chat\/completions|responses)(\?|$)/i.test(urlStr);
+    return /\/(messages|chat\/completions|responses)(\?|$)|:streamGenerateContent(\?|$)/i.test(urlStr);
+  }
+
+  function isAbortLikeError(err) {
+    if (!err) return false;
+    const name = String(err.name || '');
+    const msg = String(err.message || '');
+    return name === 'AbortError' || /abort|cancel/i.test(name) || /aborted|cancelled/i.test(msg);
   }
 
   async function consumeSseTap(stream, turnId) {
@@ -1830,12 +1961,19 @@ if (IS_BARE) {
     let thinkingBuf = '';
     let replyBuf = '';
     let lastStopReason = '';
+    let sawToolCall = false;
+    let sawTerminal = false;
+    let aborted = false;
+    let streamErrMsg = '';
     let lastPushAt = 0;
+    let lastPushedPhase = '';
 
     const pushNow = (force) => {
       const now = Date.now();
-      if (!force && now - lastPushAt < 380) return;
+      const phaseChanged = phase !== lastPushedPhase;
+      if (!force && !phaseChanged && now - lastPushAt < 380) return;
       lastPushAt = now;
+      lastPushedPhase = phase;
       postThinkingToBridge({
         turnId,
         phase,
@@ -1856,6 +1994,7 @@ if (IS_BARE) {
           pushNow(true);
         } else if (cb.type === 'tool_use') {
           phase = 'working';
+          sawToolCall = true;
           tool = String(cb.name || cb.tool_name || '工具调用');
           pushNow(true);
         } else if (cb.type === 'text') {
@@ -1879,6 +2018,7 @@ if (IS_BARE) {
           pushNow(false);
         } else if (d.type === 'input_json_delta') {
           phase = 'working';
+          sawToolCall = true;
           pushNow(false);
         }
         return;
@@ -1888,11 +2028,13 @@ if (IS_BARE) {
         return;
       }
       if (obj.type === 'message_stop') {
+        sawTerminal = true;
         phase = (lastStopReason === 'tool_use') ? 'working' : 'done';
         pushNow(true);
         return;
       }
       if (obj.type === 'error') {
+        sawTerminal = true;
         phase = 'error';
         const msg = (obj.error && obj.error.message) ? String(obj.error.message) : '模型响应异常';
         thinkingBuf = (thinkingBuf ? thinkingBuf + '\n' : '') + '⚠ ' + msg;
@@ -1900,7 +2042,66 @@ if (IS_BARE) {
         return;
       }
 
-      // 2) OpenAI / DeepSeek Chat Completions SSE
+      // 2) OpenAI Responses API SSE (/v1/responses, ChatGPT / Codex)
+      if (typeof obj.type === 'string' && obj.type.startsWith('response.')) {
+        if (obj.type === 'response.reasoning_summary_text.delta' || obj.type === 'response.reasoning_text.delta') {
+          phase = 'thinking';
+          if (typeof obj.delta === 'string' && obj.delta) {
+            thinkingBuf += obj.delta;
+            if (thinkingBuf.length > 2400) thinkingBuf = thinkingBuf.slice(-1600);
+          }
+          pushNow(false);
+          return;
+        }
+        if (obj.type === 'response.output_item.added' && obj.item) {
+          const it = obj.item;
+          if (it.type === 'function_call' || it.type === 'custom_tool_call' || it.type === 'web_search_call') {
+            phase = 'working';
+            sawToolCall = true;
+            tool = String(it.name || (it.type === 'web_search_call' ? '联网搜索' : '工具调用'));
+            pushNow(true);
+          } else if (it.type === 'reasoning') {
+            phase = 'thinking';
+            pushNow(true);
+          }
+          return;
+        }
+        if (obj.type === 'response.function_call_arguments.delta' || obj.type === 'response.custom_tool_call_input.delta') {
+          phase = 'working';
+          sawToolCall = true;
+          pushNow(false);
+          return;
+        }
+        if (obj.type === 'response.output_text.delta') {
+          phase = 'answering';
+          if (typeof obj.delta === 'string' && obj.delta) {
+            replyBuf += obj.delta;
+            if (replyBuf.length > 1000) replyBuf = replyBuf.slice(-600);
+          }
+          pushNow(false);
+          return;
+        }
+        if (obj.type === 'response.completed' || obj.type === 'response.incomplete') {
+          sawTerminal = true;
+          const outItems = obj.response && Array.isArray(obj.response.output) ? obj.response.output : [];
+          const hasTool = sawToolCall || outItems.some((it) => it && (it.type === 'function_call' || it.type === 'custom_tool_call'));
+          lastStopReason = hasTool ? 'tool_calls' : 'stop';
+          phase = hasTool ? 'working' : 'done';
+          pushNow(true);
+          return;
+        }
+        if (obj.type === 'response.failed') {
+          sawTerminal = true;
+          phase = 'error';
+          const msg = (obj.response && obj.response.error && obj.response.error.message)
+            ? String(obj.response.error.message) : '模型响应失败';
+          thinkingBuf = (thinkingBuf ? thinkingBuf + '\n' : '') + '⚠ ' + msg;
+          pushNow(true);
+          return;
+        }
+      }
+
+      // 3) OpenAI / DeepSeek Chat Completions SSE
       if (Array.isArray(obj.choices) && obj.choices.length > 0) {
         const ch = obj.choices[0];
         const d = ch && ch.delta;
@@ -1919,6 +2120,7 @@ if (IS_BARE) {
             if (tc && tc.function && tc.function.name) {
               tool = String(tc.function.name);
             }
+            sawToolCall = true;
             phase = 'working';
             pushNow(true);
           }
@@ -1932,8 +2134,46 @@ if (IS_BARE) {
         if (ch && ch.finish_reason) {
           lastStopReason = String(ch.finish_reason);
           if (lastStopReason === 'tool_calls') {
+            sawToolCall = true;
             phase = 'working';
             pushNow(true);
+          }
+        }
+        return;
+      }
+
+      // 4) Google Gemini SSE (streamGenerateContent?alt=sse)
+      if (Array.isArray(obj.candidates) && obj.candidates.length > 0) {
+        const cand = obj.candidates[0];
+        const parts = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [];
+        for (const part of parts) {
+          if (!part || typeof part !== 'object') continue;
+          if (part.functionCall) {
+            sawToolCall = true;
+            phase = 'working';
+            if (part.functionCall.name) tool = String(part.functionCall.name);
+            pushNow(true);
+          } else if (part.thought === true && typeof part.text === 'string' && part.text) {
+            phase = 'thinking';
+            thinkingBuf += part.text;
+            if (thinkingBuf.length > 2400) thinkingBuf = thinkingBuf.slice(-1600);
+            pushNow(false);
+          } else if (typeof part.text === 'string' && part.text) {
+            phase = 'answering';
+            replyBuf += part.text;
+            if (replyBuf.length > 1000) replyBuf = replyBuf.slice(-600);
+            pushNow(false);
+          }
+        }
+        if (cand && cand.finishReason) {
+          const fr = String(cand.finishReason).toUpperCase();
+          if (fr === 'SAFETY' || fr === 'RECITATION' || fr === 'MALFORMED_FUNCTION_CALL' || fr === 'BLOCKLIST') {
+            sawTerminal = true;
+            phase = 'error';
+            thinkingBuf = (thinkingBuf ? thinkingBuf + '\n' : '') + '⚠ 模型中断：' + fr;
+            pushNow(true);
+          } else if (fr === 'STOP') {
+            lastStopReason = sawToolCall ? 'tool_calls' : 'stop';
           }
         }
       }
@@ -1953,8 +2193,9 @@ if (IS_BARE) {
           const payload = line.slice(5).trim();
           if (!payload || payload === '[DONE]') {
             if (payload === '[DONE]') {
-              phase = (lastStopReason === 'tool_calls' || lastStopReason === 'tool_use') ? 'working' : 'done';
-              pushNow(true);
+              sawTerminal = true;
+              phase = (lastStopReason === 'tool_calls' || lastStopReason === 'tool_use' || sawToolCall) ? 'working' : 'done';
+              if (activeStreamTurns.size <= 1 || phase === 'working') pushNow(true);
             }
             continue;
           }
@@ -1963,12 +2204,31 @@ if (IS_BARE) {
           } catch (_e) {}
         }
       }
-    } catch (_e) {
+    } catch (err) {
+      if (isAbortLikeError(err)) {
+        aborted = true;
+      } else {
+        streamErrMsg = (err && err.message) ? String(err.message) : '流读取中断';
+      }
     } finally {
+      activeStreamTurns.delete(turnId);
       try { reader.releaseLock(); } catch (_e) {}
-      if (phase !== 'done' && phase !== 'error') {
-        phase = (lastStopReason === 'tool_use' || lastStopReason === 'tool_calls') ? 'working' : 'done';
-        pushNow(true);
+      if (aborted) {
+        if (activeStreamTurns.size === 0) {
+          phase = 'idle';
+          pushNow(true);
+        }
+      } else if (streamErrMsg && !sawTerminal) {
+        if (activeStreamTurns.size === 0) {
+          phase = 'error';
+          thinkingBuf = (thinkingBuf ? thinkingBuf + '\n' : '') + '⚠ ' + streamErrMsg;
+          pushNow(true);
+        }
+      } else if (!sawTerminal && phase !== 'done' && phase !== 'error') {
+        phase = (lastStopReason === 'tool_use' || lastStopReason === 'tool_calls' || sawToolCall) ? 'working' : 'done';
+        if (activeStreamTurns.size === 0 || phase === 'working') {
+          pushNow(true);
+        }
       }
     }
   }
@@ -1979,8 +2239,10 @@ if (IS_BARE) {
     const method = extractMethod(nextInput, init);
     const maybeLlm = looksLikeLlmStreamReq(urlStr, method, init);
     const turnId = maybeLlm ? ('t' + (++turnSeq) + '-' + Date.now()) : '';
+    const startedAt = Date.now();
 
     if (maybeLlm) {
+      activeStreamTurns.add(turnId);
       postThinkingToBridge({
         turnId,
         phase: 'thinking',
@@ -1990,20 +2252,63 @@ if (IS_BARE) {
       });
     }
 
-    const res = await origFetch(nextInput, init);
+    let res;
+    try {
+      res = await origFetch(nextInput, init);
+    } catch (err) {
+      if (maybeLlm) {
+        activeStreamTurns.delete(turnId);
+        if (activeStreamTurns.size === 0) {
+          if (isAbortLikeError(err)) {
+            postThinkingToBridge({ turnId, phase: 'idle', tool: '', thinking: '', reply: '' });
+          } else {
+            const msg = (err && err.message) ? String(err.message) : '网络请求失败';
+            postThinkingToBridge({ turnId, phase: 'error', tool: '', thinking: '⚠ ' + msg, reply: '' });
+          }
+        }
+      }
+      throw err;
+    }
+
     try {
       const ct = String((res && res.headers && res.headers.get('content-type')) || '').toLowerCase();
-      if (maybeLlm && res && res.ok && res.body && typeof res.body.tee === 'function' && ct.includes('text/event-stream')) {
-        const [forCaller, forTap] = res.body.tee();
-        const tid = turnId || ('t' + (++turnSeq) + '-' + Date.now());
-        consumeSseTap(forTap, tid).catch(() => {});
-        return new Response(forCaller, {
-          status: res.status,
-          statusText: res.statusText,
-          headers: res.headers,
-        });
+      if (maybeLlm) {
+        if (res && res.ok && res.body && typeof res.body.tee === 'function' && ct.includes('text/event-stream')) {
+          const [forCaller, forTap] = res.body.tee();
+          consumeSseTap(forTap, turnId).catch(() => {});
+          return new Response(forCaller, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers,
+          });
+        }
+        // 非 SSE 响应或 HTTP 异常：立即收敛状态，绝不让球/岛在「思考中」卡死 90 秒
+        activeStreamTurns.delete(turnId);
+        if (activeStreamTurns.size === 0) {
+          if (!res || !res.ok) {
+            const code = res ? res.status : 0;
+            postThinkingToBridge({
+              turnId,
+              phase: 'error',
+              tool: '',
+              thinking: code > 0 ? ('⚠ 模型请求失败（HTTP ' + code + '）') : '⚠ 模型请求失败',
+              reply: '',
+            });
+          } else {
+            const quick = (Date.now() - startedAt) < 400;
+            postThinkingToBridge({
+              turnId,
+              phase: quick ? 'idle' : 'done',
+              tool: '',
+              thinking: '',
+              reply: '',
+            });
+          }
+        }
       }
-    } catch (_e) {}
+    } catch (_e) {
+      if (maybeLlm) activeStreamTurns.delete(turnId);
+    }
     return res;
   };
 })();

@@ -195,6 +195,7 @@ public final class NativeLoaderRuntime implements ContainerRuntime {
         pb.directory(wsDir.isDirectory() ? wsDir : new File(dataRoot, "root"));
         populateNativeEnv(ctx, base, pb.environment(), tokenDir, apiKey);
         ExpressSuRuntime.applyExtraDshEnv(pb.environment(), relayEnv, heapMb);
+        ExpressSuRuntime.applyWebRegistryDefault(ctx, dataRoot, pb.environment());
         return pb;
     }
 

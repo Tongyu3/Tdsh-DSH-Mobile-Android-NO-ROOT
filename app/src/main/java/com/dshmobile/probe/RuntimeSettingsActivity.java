@@ -33,7 +33,8 @@ public class RuntimeSettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
         Ui.applyTheme(this);
         Ui.applySystemBars(this);
-        root = Ui.scaffold(this, "容器运行模式", "自研加载器 · 极速直跑 · 兼容基线", v -> finish());
+        root = InnerSettings.modern(this) ? InnerSettings.page(this,"容器运行模式")
+                : Ui.scaffold(this, "容器运行模式", "自研加载器 · 极速直跑 · 兼容基线", v -> finish());
         renderContent();
     }
 
@@ -51,6 +52,11 @@ public class RuntimeSettingsActivity extends Activity {
         File base = Env.base(this);
         RuntimeMode selected = RuntimeRegistry.selectedMode(this);
         RuntimeMode active = RuntimeRegistry.activeMode();
+
+        if (InnerSettings.modern(this)) {
+            renderDirectory(base, selected, active);
+            return;
+        }
 
         // 1. 当前真实运行状态
         LinearLayout statusCard = Ui.card(this, "当前运行状态（绝不静默降级）", null);
@@ -136,6 +142,79 @@ public class RuntimeSettingsActivity extends Activity {
         diagOut.setTypeface(android.graphics.Typeface.MONOSPACE);
         toolsCard.addView(diagOut);
         root.addView(toolsCard);
+    }
+
+    private void renderDirectory(File base, RuntimeMode selected, RuntimeMode active) {
+        boolean fallback = active != null && active != selected;
+        boolean unverified = active == RuntimeMode.NATIVE_LOADER_EXP && !RuntimeRegistry.activePassedSelfLoader();
+        String state = active == null ? "待启动" : fallback ? "已回退" : "运行中";
+        if (unverified) state += " · 校验未通过";
+        String detail = fallback ? "已选 " + selected.displayName : "查看运行详情";
+        InnerSettings.hero(root,state,active == null ? selected.displayName : active.displayName,
+                detail,fallback || unverified,v -> {
+                    String info = "实际状态\n" + RuntimeRegistry.activeBadge(this)
+                            + "\n\n已选模式\n" + selected.displayName + " · " + selected.id
+                            + "\n\n开发环境\n" + DevExecHostManager.statusSummary(base);
+                    if (active == RuntimeMode.NATIVE_LOADER_EXP) {
+                        info += "\n\n加载器验证\n" + (unverified ? "未检测到装载记录" : "已通过 tdsh-loader 装载")
+                                + "\n" + RuntimeRegistry.activeProofSummary();
+                    }
+                    InnerSettings.explain(this,"运行详情",info);
+                });
+
+        LinearLayout modes = InnerSettings.group(root,"运行模式");
+        for (ContainerRuntime runtime : RuntimeRegistry.all()) {
+            RuntimeMode mode = runtime.mode();
+            ContainerRuntime.ProbeResult probe = runtime.probe(this,base);
+            boolean compat = mode == RuntimeMode.COMPAT_PROOT;
+            boolean fast = mode == RuntimeMode.EXPRESS_SU;
+            String brief = compat ? "完整 Ubuntu 开发环境" : fast ? "轻量启动，适合对话" : "快速启动，按需加载开发环境";
+            if (!probe.available) brief = "不可用 · " + probe.statusLabel;
+            else if (!probe.ready) brief = probe.statusLabel;
+            InnerSettings.row(modes,compat ? "terminal" : fast ? "⚡" : "🔌",
+                    !probe.available ? Ui.WARN : mode == selected ? InnerSettings.mint() : InnerSettings.blue(),
+                    mode.displayName + (mode == selected ? " · 已选" : ""),brief,v -> {
+                        String info = probe.statusLabel + " · " + mode.shortBadge;
+                        if (probe.missingReason != null && !probe.missingReason.isEmpty())
+                            info += "\n" + probe.missingReason;
+                        info += "\n\n" + mode.description + "\n\n开发能力\n" + mode.devCapability
+                                + "\n\n下载与空间\n" + mode.diskRequirement
+                                + "\n\n运行目录\n" + runtime.runtimeRoot(base).getName() + "/";
+                        android.app.AlertDialog.Builder about = Panels.alert(this).setTitle(mode.displayName)
+                                .setMessage(info).setNegativeButton("关闭",null);
+                        if (mode != selected && probe.available && !switching)
+                            about.setPositiveButton("切换模式",(d,w) -> confirmAndSwitch(mode));
+                        about.show();
+                    });
+        }
+        LinearLayout prefs = InnerSettings.group(root,"启动偏好");
+        Switch ask = InnerSettings.toggle(prefs,"▶","启动时询问模式","仅前台启动时询问",
+                "关闭后直接使用已选模式。后台启动和开机自启时都不会弹出选择器。",
+                RuntimeRegistry.isAskOnLaunch(this));
+        ask.setOnCheckedChangeListener((v,on) -> RuntimeRegistry.setAskOnLaunch(this,on));
+
+        LinearLayout tools = InnerSettings.group(root,"诊断与维护");
+        InnerSettings.row(tools,"🛡",InnerSettings.blue(),"校验加载器",null,v -> {
+            diagOut = Ui.hint(this,"正在校验…");
+            diagOut.setTypeface(android.graphics.Typeface.MONOSPACE);
+            diagOut.setTextIsSelectable(true);
+            int pad = Ui.dp(this,20);
+            diagOut.setPadding(pad,pad,pad,pad);
+            android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+            scroll.addView(diagOut);
+            Panels.alert(this).setTitle("离线校验 · tdsh-loader").setView(scroll)
+                    .setPositiveButton("关闭",null).show();
+            runLoaderSelfCheck();
+        });
+        InnerSettings.row(tools,"restart",InnerSettings.blue(),"释放开发进程",null,v ->
+            Panels.alert(this).setTitle("释放开发进程？")
+                    .setMessage("将停止按需启动的开发进程。请先保存正在进行的工作。")
+                    .setNegativeButton("取消",null)
+                    .setPositiveButton("释放",(d,w) -> {
+                        int n = DevExecHostManager.stopAllDevDaemons(base);
+                        Toast.makeText(this,"已释放 " + n + " 个进程",Toast.LENGTH_SHORT).show();
+                        renderContent();
+                    }).show());
     }
 
     private void confirmAndSwitch(final RuntimeMode target) {

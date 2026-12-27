@@ -24,10 +24,7 @@ import java.util.List;
 /**
  * 🧩 插件市场：列出 npm 上的 DSH 插件，一键安装。
  *
- * <h3>为什么"市场"放在 App 里而不是做成 DSH 插件</h3>
- * 装插件要跑 {@code dsh plugin add}，那需要容器里的 proot 环境 ——
- * 而**只有 App 能起它**。DSH 插件自己跑在 dsh 进程里，
- * 没法再起一个 dsh 去改自己的 profile。所以这个界面只能在 App 侧。
+ * 安装与卸载通过当前容器后端的 DSH CLI 处理。可单独查看本机 web 配置。
  *
  * <h3>搜索从哪来</h3>
  * 直接问 npm registry 的 {@code keywords:dsh-plugin} —— 这正是 DSH 官方的
@@ -48,7 +45,7 @@ public class PluginMarketActivity extends Activity {
     /* ─────────────── 分类 ─────────────── */
 
     private static final String[] CAT_NAMES = {
-            "全部", "记忆", "主题皮肤", "预设", "界面", "工具", "其它"
+            "全部", "本地", "记忆", "主题皮肤", "预设", "界面", "工具", "其它"
     };
 
     /**
@@ -56,7 +53,7 @@ public class PluginMarketActivity extends Activity {
      * 最后一个"其它"是兜底，也参与不了匹配 —— 所以表只到「工具」。
      */
     private static final String[][] CAT_WORDS = {
-            {},
+            {}, {},
             {"memory", "mem", "recall", "context", "session", "记忆", "历史", "上下文"},
             {"theme", "skin", "wallpaper", "appearance", "壁纸", "美化", "外观", "皮肤"},
             {"preset", "persona", "agent", "prompt", "人格", "预设", "角色", "提示词"},
@@ -65,6 +62,7 @@ public class PluginMarketActivity extends Activity {
     };
 
     private static final int CAT_ALL = 0;
+    private static final int CAT_LOCAL = 1;
     private static final int CAT_OTHER = CAT_NAMES.length - 1;
 
     private static final int PAGE_SIZE = 40;
@@ -82,7 +80,10 @@ public class PluginMarketActivity extends Activity {
     private int requestId;
     private String lastQuery = "";
 
-    private List<String> installed = new ArrayList<>();
+    private PhoneBridge.MarketProfile profile;
+    private int profileRequest;
+    private String profileStatus = "正在读取本地清单…";
+    private String localQuery = "";
     private HitAdapter adapter;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -119,6 +120,11 @@ public class PluginMarketActivity extends Activity {
         srow.addView(search, new LinearLayout.LayoutParams(
                 0, Ui.dp(this,48), 1f));
         TextView go = Ui.button(this, "搜索", true, v -> {
+            if (category == CAT_LOCAL) {
+                localQuery = search.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
+                refreshInstalled();
+                return;
+            }
             loaded.clear();
             total = 0;
             applyCategory();
@@ -148,6 +154,9 @@ public class PluginMarketActivity extends Activity {
             final int index = i;
             TextView chip = Ui.inlineButton(this,CAT_NAMES[i],false,v -> {
                 category = index;
+                search.setHint(index == CAT_LOCAL ? "筛选本地插件" : "搜索插件（留空 = 全部）");
+                search.setText(index == CAT_LOCAL ? localQuery : lastQuery);
+                if (index == CAT_LOCAL) refreshInstalled();
                 selectCategory(chips);
                 applyCategory();
             });
@@ -176,7 +185,10 @@ public class PluginMarketActivity extends Activity {
         moreBtn.setVisibility(View.GONE);
         footer.addView(moreBtn);
 
-        footer.addView(Ui.inlineButton(this, "刷新已安装", false, v -> refreshInstalled()));
+        footer.addView(Ui.inlineButton(this, "刷新本地", false, v -> {
+            localQuery = "";
+            chips.getChildAt(CAT_LOCAL).performClick();
+        }));
         ((LinearLayout.LayoutParams)footer.getChildAt(1).getLayoutParams()).rightMargin = 0;
         root.addView(footer);
 
@@ -202,7 +214,7 @@ public class PluginMarketActivity extends Activity {
         for (String k : h.keywords) sb.append(k).append(' ');
         sb.append(h.name).append(' ').append(h.description);
         String hay = sb.toString().toLowerCase(java.util.Locale.ROOT);
-        for (int c = 1; c < CAT_WORDS.length; c++) {
+        for (int c = CAT_LOCAL + 1; c < CAT_WORDS.length; c++) {
             for (String w : CAT_WORDS[c]) {
                 if (hay.contains(w)) return c;
             }
@@ -212,12 +224,27 @@ public class PluginMarketActivity extends Activity {
 
     private void applyCategory() {
         shown.clear();
+        if (category == CAT_LOCAL) {
+            if (profile != null) {
+                for (String name : profile.names) {
+                    if (!name.toLowerCase(java.util.Locale.ROOT).contains(localQuery)) continue;
+                    String version = profile.versions.get(name);
+                    shown.add(new PhoneBridge.PluginHit(name, version == null ? "本地" : version,
+                            profile.state(name), "", null));
+                }
+            }
+            moreBtn.setVisibility(View.GONE);
+            adapter.notifyDataSetChanged();
+            status.setText(profile == null ? profileStatus : "本地 " + shown.size()
+                    + " 项 · web 配置状态，实际加载请看 DSH 插件管理");
+            return;
+        }
         for (PhoneBridge.PluginHit h : loaded) {
             if (category == CAT_ALL || categoryOf(h) == category) shown.add(h);
         }
         adapter.notifyDataSetChanged();
         String catName = CAT_NAMES[category];
-        status.setText("共 " + total + " 个 · 已载入 " + loaded.size()
+        status.setText((profile == null ? profileStatus + "\n" : "") + "共 " + total + " 个 · 已载入 " + loaded.size()
                 + " · 当前「" + catName + "」" + shown.size() + " 个"
                 + (category == CAT_ALL ? "" : "（筛选只作用于已载入的部分）"));
         // "其它"这一档只有在已经翻到底时才是准的，所以照常允许继续加载
@@ -227,8 +254,26 @@ public class PluginMarketActivity extends Activity {
     /* ─────────────── 数据 ─────────────── */
 
     private void refreshInstalled() {
-        installed = PhoneBridge.marketInstalled(this);
+        final int request = ++profileRequest;
+        profile = null;
+        profileStatus = "正在读取本地清单…";
         applyCategory();
+        new Thread(() -> {
+            try {
+                PhoneBridge.MarketProfile state = PhoneBridge.marketProfile(this);
+                ui.post(() -> {
+                    if (request != profileRequest || isFinishing() || isDestroyed()) return;
+                    profile = state;
+                    applyCategory();
+                });
+            } catch (Exception ex) {
+                ui.post(() -> {
+                    if (request != profileRequest || isFinishing() || isDestroyed()) return;
+                    profileStatus = ex.getMessage() == null ? "读取失败，请刷新本地清单。" : ex.getMessage();
+                    applyCategory();
+                });
+            }
+        }, "market-profile").start();
     }
 
     private void doSearch(final int from) {
@@ -256,6 +301,7 @@ public class PluginMarketActivity extends Activity {
                 ui.post(() -> {
                     if (request != requestId) return;
                     moreBtn.setEnabled(true);
+                    if (category == CAT_LOCAL) return;
                     status.setText("搜索失败：" + t.getMessage()
                         + "\n（需要联网；容器里装插件同样需要联网）");
                 });
@@ -392,19 +438,27 @@ public class PluginMarketActivity extends Activity {
             }
 
             final PhoneBridge.PluginHit h = shown.get(position);
-            boolean isInstalled = installed.contains(h.name);
+            boolean listed = profile != null && profile.names.contains(h.name);
 
             name.setText(h.name);
-            name.setTextColor(isInstalled ? Ui.ok() : Ui.TEXT);
+            name.setTextColor(listed ? Ui.ok() : Ui.TEXT);
 
             String d = h.description == null || h.description.isEmpty()
                     ? "（作者没写描述）" : h.description;
             if (d.length() > 80) d = d.substring(0, 80) + "…";
             version.setText(h.version);
+            if (listed && category != CAT_LOCAL) d = profile.state(h.name) + " · " + d;
             desc.setText(d);
 
-            if (isInstalled) {
-                btn.setText("已安装 · 卸载");
+            boolean readOnly = profile == null || (listed && !profile.removable(h.name));
+            btn.setEnabled(!readOnly);
+            if (readOnly) {
+                btn.setOnClickListener(null);
+                btn.setText(profile == null ? "待核对" : "只读");
+                btn.setTextColor(Ui.SUB);
+                btn.setBackground(Ui.round(Ui.BG, 0, 24, PluginMarketActivity.this));
+            } else if (listed) {
+                btn.setText("卸载");
                 btn.setTextColor(Ui.WARN);
                 btn.setBackground(Ui.round(Ui.tint(Ui.WARN,22), 0, 24, PluginMarketActivity.this));
                 btn.setOnClickListener(v -> confirmRemove(h.name));
@@ -414,7 +468,7 @@ public class PluginMarketActivity extends Activity {
                 btn.setBackground(Ui.round(Ui.tint(Ui.ACCENT,24), Ui.tint(Ui.ACCENT,70), 24, PluginMarketActivity.this));
                 btn.setOnClickListener(v -> confirmInstall(h.name));
             }
-            Ui.press(btn,24);
+            if (!readOnly) Ui.press(btn,24);
             return card;
         }
     }

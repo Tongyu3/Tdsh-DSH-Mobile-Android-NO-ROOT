@@ -173,6 +173,7 @@ public final class ExpressSuRuntime implements ContainerRuntime {
         pb.directory(wsDir.isDirectory() ? wsDir : new File(dataRoot, "root"));
         populateIsolatedEnv(ctx, base, pb.environment(), tokenDir, apiKey);
         applyExtraDshEnv(pb.environment(), relayEnv, heapMb);
+        applyWebRegistryDefault(ctx, dataRoot, pb.environment());
         return pb;
     }
 
@@ -351,6 +352,21 @@ public final class ExpressSuRuntime implements ContainerRuntime {
         injectHostTimezone(dataRoot, env);
     }
 
+    /** Web 插件管理器从父进程继承 npm 配置。仅补缺省值，已有配置由 pnpm 自行解析。 */
+    static void applyWebRegistryDefault(Context ctx, File dataRoot, Map<String, String> env) {
+        if (ctx == null || BuildConfig.IS_SU_EDITION) return;
+        for (String key : env.keySet()) {
+            if ("npm_config_registry".equalsIgnoreCase(key) || "npm_config_userconfig".equalsIgnoreCase(key)
+                    || "npm_config_globalconfig".equalsIgnoreCase(key)) return;
+        }
+        // 不读取可能含凭据的配置内容，也不以环境变量覆盖用户目录或 web 项目中的源。
+        File home = new File(dataRoot, "root");
+        if (new File(home, ".npmrc").exists() || new File(home, ".dsh/profiles/web/.npmrc").exists()
+                || new File(dataRoot, "etc/npmrc").exists()) return;
+        String[] registries = Region.npmRegistries(ctx);
+        if (registries.length > 0) env.put("npm_config_registry", registries[0]);
+    }
+
     /**
      * 统一裸机模式（自研 / 极速）下 Android toybox 与 glibc（Node/Python）的时区。
      * 若 rootfs 内存在 zoneinfo 则注入 TZ=<IANA> + TZDIR；否则使用标准 POSIX TZ（如 CST-8），
@@ -462,7 +478,7 @@ public final class ExpressSuRuntime implements ContainerRuntime {
             data = bos.toByteArray();
         }
         File parent = dst.getParentFile();
-        if (parent != null) mkdirs(parent);
+        if (parent != null) { mkdirs(parent); }
         try (FileOutputStream fos = new FileOutputStream(dst)) {
             fos.write(data);
         }
@@ -484,13 +500,13 @@ public final class ExpressSuRuntime implements ContainerRuntime {
                     mkdirs(out);
                 } else if (entry.isSymbolicLink()) {
                     File parent = out.getParentFile();
-                    if (parent != null) mkdirs(parent);
+                    if (parent != null) { mkdirs(parent); }
                     //noinspection ResultOfMethodCallIgnored
                     out.delete();
                     Os.symlink(entry.getLinkName(), out.getAbsolutePath());
                 } else if (entry.isFile()) {
                     File parent = out.getParentFile();
-                    if (parent != null) mkdirs(parent);
+                    if (parent != null) { mkdirs(parent); }
                     //noinspection ResultOfMethodCallIgnored
                     out.delete();
                     try (FileOutputStream fos = new FileOutputStream(out)) {

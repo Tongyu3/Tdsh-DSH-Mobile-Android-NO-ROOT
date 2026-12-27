@@ -521,100 +521,119 @@ public final class PhoneBridge {
         return new MarketPage(new java.util.ArrayList<PluginHit>(), 0);
     }
 
-    /** profile 里已装的 bundle 列表。 */
-    public static java.util.List<String> marketInstalled(Context ctx) {
-        java.util.List<String> out = new java.util.ArrayList<>();
-        try {
-            File pkg = new File(Env.base(ctx), "rootfs/root/.dsh/profiles/web/package.json");
-            if (!pkg.exists()) return out;
-            org.json.JSONObject o = new org.json.JSONObject(readFile(pkg));
-            org.json.JSONObject dsh = o.optJSONObject("dsh");
-            org.json.JSONObject prof = dsh == null ? null : dsh.optJSONObject("profile");
-            org.json.JSONArray b = prof == null ? null : prof.optJSONArray("bundles");
-            for (int i = 0; b != null && i < b.length(); i++) out.add(b.optString(i));
-        } catch (Throwable ignore) { }
-        return out;
-    }
+    /** web 清单中的依赖、选中项和 App 隔离项是三个独立状态。 */
+    static final class MarketProfile {
+        final java.util.Set<String> installed = new java.util.LinkedHashSet<>();
+        final java.util.Set<String> enabled = new java.util.LinkedHashSet<>();
+        final java.util.Set<String> disabled = new java.util.LinkedHashSet<>();
+        final java.util.Set<String> names = new java.util.LinkedHashSet<>();
+        final java.util.Map<String, String> versions = new java.util.HashMap<>();
 
-    /** 从 npm 装一个插件。要在后台线程调用（可能跑十几秒）。 */
-    public static String marketAdd(Context ctx, String pkg) {
-        try {
-            File base = Env.base(ctx);
-            String tokenDir = PhoneBridge.tokenDir(ctx);
-            if (Env.IS_SU) {
-                if (!SuRuntime.isInstalled(base)) {
-                    return "运行时尚未初始化完成，请先回首页完成初始化。";
-                }
-                SuRuntime.ensureRuntime(ctx, base);
-                // 先补齐随包插件与所有 file:./*.tgz，避免 pnpm 解析依赖树时因缺本地 tarball 报错
-                Env.installPhonePlugin(ctx, base, tokenDir, "");
-                // 同步确保纯 JS pnpm 9.15.9 就绪（首次打开市场可能后台线程还没下完）
-                String pnpmMsg = SuRuntime.ensureSuPnpm(ctx, base);
-                if (!SuRuntime.pnpmCjs(base).isFile()) {
-                    return "无法准备插件安装器 pnpm：" + pnpmMsg;
-                }
-                String[] regs = Region.npmRegistries(ctx);
-                String lastOut = "";
-                for (int i = 0; i < regs.length; i++) {
-                    ProcessBuilder pb = SuRuntime.buildDirectDshPluginProcess(
-                            ctx, base, tokenDir, regs[i], "add", pkg);
-                    lastOut = runDirectProcess(pb, "su-plugin-add", 240_000L);
-                    if (marketInstalled(ctx).contains(pkg)) {
-                        return "OK 已安装 " + pkg + "。\n重启 DSH 后生效（App 内「重试」或重开 App）。\n\n" + tailOf(lastOut, 400);
-                    }
-                    // 若镜像尚未同步该新包（404 / ETARGET / ENOTFOUND / ECONN），自动切备用源重试一次
-                    boolean maybeRegistryMiss = lastOut.contains("404") || lastOut.contains("ETARGET")
-                            || lastOut.contains("Not Found") || lastOut.contains("ECONN")
-                            || lastOut.contains("ETIMEDOUT") || lastOut.contains("ENOTFOUND");
-                    if (!maybeRegistryMiss) break;
-                }
-                return "没能装上 " + pkg + "：\n" + tailOf(lastOut, 900);
-            }
-            String[] cmd = Env.dshPluginCommand(base, tokenDir, "add", pkg);
-            String r = runInContainer(ctx, cmd, "plugin-add");
-            // 以 profile 里的实际结果为准，不看退出码
-            if (marketInstalled(ctx).contains(pkg)) {
-                return "OK 已安装 " + pkg + "。\n重启 DSH 后生效（App 内「重试」或重开 App）。\n\n" + tailOf(r, 400);
-            }
-            return "没能装上 " + pkg + "：\n" + tailOf(r, 800);
-        } catch (Throwable t) {
-            return "安装出错: " + t;
+        String state(String name) {
+            if (disabled.contains(name)) return "已隔离 · 请到插件管理恢复";
+            if (!installed.contains(name)) return "已选用 · 未单独安装";
+            String label = enabled.contains(name) ? "已安装 · 已启用" : "已安装 · 未启用";
+            return versions.containsKey(name) ? label : label + " · 本地包未确认";
+        }
+
+        boolean removable(String name) {
+            if (!installed.contains(name) || disabled.contains(name) || Env.safeBundles().contains(name)) return false;
+            for (String[] item : Env.bundledPlugins()) if (name.equals(item[1])) return false;
+            return validMarketName(name);
         }
     }
 
-    /** 卸载一个插件。 */
-    public static String marketRemove(Context ctx, String pkg) {
+    private static boolean validMarketName(String name) {
+        return name != null && name.length() <= 214
+                && name.matches("(@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*");
+    }
+
+    static MarketProfile marketProfile(Context ctx) throws java.io.IOException {
+        File file = Env.profilePkg(ctx);
+        if (!file.isFile()) throw new java.io.IOException("web 配置尚未生成，请先启动 DSH 后刷新。");
+        MarketProfile result = new MarketProfile();
         try {
-            if ("@deepseek-ai/dsh-base".equals(pkg) || "@deepseek-ai/dsh-web-app".equals(pkg)) {
-                return "这是 DSH 自带的必需组件，不能卸载。";
+            org.json.JSONObject manifest = new org.json.JSONObject(Env.readFileText(file));
+            org.json.JSONArray selected = manifest.getJSONObject("dsh").getJSONObject("profile")
+                    .getJSONArray("bundles");
+            if (manifest.has("dependencies")) {
+                org.json.JSONObject deps = manifest.getJSONObject("dependencies");
+                java.util.Iterator<String> keys = deps.keys();
+                while (keys.hasNext()) result.installed.add(keys.next());
             }
-            File base = Env.base(ctx);
-            String tokenDir = PhoneBridge.tokenDir(ctx);
-            if (Env.IS_SU) {
-                if (!SuRuntime.isInstalled(base)) {
-                    return "运行时尚未初始化完成。";
-                }
-                SuRuntime.ensureRuntime(ctx, base);
-                String pnpmMsg = SuRuntime.ensureSuPnpm(ctx, base);
-                if (!SuRuntime.pnpmCjs(base).isFile()) {
-                    return "无法准备插件管理器 pnpm：" + pnpmMsg;
-                }
-                ProcessBuilder pb = SuRuntime.buildDirectDshPluginProcess(
-                        ctx, base, tokenDir, null, "remove", pkg);
-                String r = runDirectProcess(pb, "su-plugin-remove", 180_000L);
-                if (!marketInstalled(ctx).contains(pkg)) {
-                    return "OK 已卸载 " + pkg + "。重启 DSH 后生效。";
-                }
-                return "没能卸载 " + pkg + "：\n" + tailOf(r, 700);
+            for (int i = 0; i < selected.length(); i++) {
+                Object name = selected.get(i);
+                if (!(name instanceof String)) throw new java.io.IOException("web 插件清单格式异常，已暂停变更。");
+                result.enabled.add((String) name);
             }
-            String[] cmd = Env.dshPluginCommand(base, tokenDir, "remove", pkg);
-            String r = runInContainer(ctx, cmd, "plugin-remove");
-            if (!marketInstalled(ctx).contains(pkg)) {
-                return "OK 已卸载 " + pkg + "。重启 DSH 后生效。";
+        } catch (org.json.JSONException e) {
+            throw new java.io.IOException("无法读取 web 插件清单，请检查配置或稍后刷新。");
+        }
+        result.disabled.addAll(Env.disabledBundles(ctx));
+        result.names.addAll(result.installed);
+        result.names.addAll(result.enabled);
+        result.names.addAll(result.disabled);
+        File modules = new File(file.getParentFile(), "node_modules");
+        for (String name : result.installed) {
+            if (!validMarketName(name) || result.disabled.contains(name)) continue;
+            String version = Env.pluginInstalledVersion(new File(modules, name));
+            if (!version.isEmpty()) result.versions.put(name, version);
+        }
+        return result;
+    }
+
+    public static String marketAdd(Context ctx, String pkg) {
+        return changeMarketPlugin(ctx, pkg, true);
+    }
+
+    public static String marketRemove(Context ctx, String pkg) {
+        return changeMarketPlugin(ctx, pkg, false);
+    }
+
+    /** 与容器切换共用互斥锁，profile 变更仍交给 DSH 自己的 CLI 和文件锁。 */
+    private static String changeMarketPlugin(Context ctx, String pkg, boolean add) {
+        if (!validMarketName(pkg)) return "插件包名无效。";
+        File base = Env.base(ctx);
+        File lock = new File(base, "runtime-switch.lock");
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(lock, "rw");
+             java.nio.channels.FileChannel channel = raf.getChannel();
+             java.nio.channels.FileLock held = channel.tryLock()) {
+            if (held == null) return "正在切换容器或处理插件，请稍后刷新。";
+            MarketProfile before = marketProfile(ctx);
+            if (add && before.names.contains(pkg)) return before.state(pkg) + "，未重复安装。";
+            if (!add && !before.removable(pkg)) return "该项未单独安装、已隔离或由应用维护，不能在市场卸载。";
+
+            ContainerRuntime runtime = RuntimeRegistry.current(ctx);
+            if (runtime.usesBareHostPaths()) {
+                String message = SuRuntime.ensureSuPnpm(ctx, base);
+                if (SuRuntime.pnpmCjs(base).length() == 0L)
+                    return "无法准备插件安装器 pnpm：" + Env.redactSecrets(message);
             }
-            return "没能卸载 " + pkg + "：\n" + tailOf(r, 600);
-        } catch (Throwable t) {
-            return "卸载出错: " + t;
+            String action = add ? "add" : "remove";
+            String[] sources = add && runtime.usesBareHostPaths()
+                    ? Region.npmRegistries(ctx) : new String[]{null};
+            String output = "";
+            for (String source : sources) {
+                ProcessBuilder pb = runtime.buildDshPluginProcess(ctx, base, tokenDir(ctx), source, action, pkg);
+                output = runDirectProcess(pb.redirectErrorStream(true), "plugin-" + action, add ? 240_000L : 180_000L);
+                if (output.startsWith("ERROR")) return "操作结果待核实，请先刷新本地列表。\n" + Env.redactSecrets(output);
+                MarketProfile after = marketProfile(ctx);
+                boolean changed = add ? after.installed.contains(pkg)
+                        : !after.installed.contains(pkg) && !after.enabled.contains(pkg);
+                if (output.startsWith("exit=0\n") && changed) {
+                    if (!add) return "OK 已卸载 " + pkg + "。重启 DSH 后生效。";
+                    return "OK " + pkg + " " + after.state(pkg) + "。重启 DSH 后检查实际加载状态。";
+                }
+                // 只在明确的源错误且没有留下安装记录时切换；超时和部分成功不重放。
+                if (!add || after.names.contains(pkg) || output.startsWith("exit=0\n")
+                        || !(output.contains("ERR_PNPM_FETCH_404") || output.contains("ETARGET")
+                        || output.contains("ENOTFOUND") || output.contains("ECONNREFUSED"))) break;
+            }
+            return "未确认操作成功，请核对本地列表。\n" + tailOf(Env.redactSecrets(output), 900);
+        } catch (java.nio.channels.OverlappingFileLockException e) {
+            return "正在切换容器或处理插件，请稍后刷新。";
+        } catch (Exception e) {
+            return "插件操作中断，请刷新后核对。" + Env.redactSecrets(e.toString());
         }
     }
 
@@ -651,20 +670,21 @@ public final class PhoneBridge {
                 return out.toString();
             }
             if ("list".equals(op)) {
-                StringBuilder sb = new StringBuilder("已安装的插件：\n\n");
-                for (String s : marketInstalled(ctx)) sb.append("  · ").append(s).append('\n');
+                MarketProfile state = marketProfile(ctx);
+                StringBuilder sb = new StringBuilder("web 插件清单（配置状态）：\n\n");
+                for (String s : state.names) sb.append("  · ").append(s).append("  ").append(state.state(s)).append('\n');
                 return sb.toString();
             }
             String pkgName = p.getOrDefault("pkg", "");
             if (pkgName.isEmpty()) return "ERROR 需要 pkg=<包名>\n";
-            if (!pkgName.matches("[A-Za-z0-9@/._-]+")) return "ERROR 包名不合法\n";
+            if (!"add".equals(op) && !"remove".equals(op)) return "ERROR 未知操作\n";
             return "remove".equals(op) ? marketRemove(ctx, pkgName) : marketAdd(ctx, pkgName);
         } catch (Throwable t) {
             return "ERROR " + t + "\n";
         }
     }
 
-    /** Tdsh—su 零 proot 直跑进程并带超时回收输出。 */
+    /** 执行当前后端的插件进程并带超时回收输出。 */
     private static String runDirectProcess(ProcessBuilder pb, String tag, long timeoutMs) {
         try {
             Process p = pb.start();
@@ -685,7 +705,7 @@ public final class PhoneBridge {
             boolean done = Proc.waitFor(p, timeoutMs);
             if (!done) {
                 Proc.killForcibly(p);
-                return "ERROR 安装超时（" + (timeoutMs / 1000) + " 秒），已放弃\n";
+                return "ERROR 插件操作超时（" + (timeoutMs / 1000) + " 秒），已放弃\n";
             }
             r.join(2000);
             String log;
@@ -693,47 +713,6 @@ public final class PhoneBridge {
             return "exit=" + p.exitValue() + "\n" + log + "\n";
         } catch (Throwable t) {
             return "ERROR " + t + "\n";
-        }
-    }
-
-    /** 在容器里跑一条命令并把输出带回来（有超时，绝不让请求线程无限等）。 */
-    private static String runInContainer(Context ctx, String[] cmd, String tag) {
-        try {
-            File base = Env.base(ctx);
-            String libDir = Env.prepareProot(ctx, base);
-            Process p = Env.buildProcess(base, cmd, libDir).start();
-            StringBuilder out = new StringBuilder();
-            Thread r = new Thread(() -> {
-                try (java.io.BufferedReader br = new java.io.BufferedReader(
-                        new java.io.InputStreamReader(p.getInputStream(), "UTF-8"))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        synchronized (out) { out.append(line).append('\n'); }
-                    }
-                } catch (Throwable ignore) { }
-            }, "phone-" + tag + "-reader");
-            r.setDaemon(true);
-            r.start();
-            boolean done = Proc.waitFor(p, 180_000L);
-            if (!done) { Proc.killForcibly(p); return "ERROR 安装超时（180 秒），已放弃\n"; }
-            r.join(2000);
-            String log;
-            synchronized (out) { log = out.toString().trim(); }
-            return "exit=" + p.exitValue() + "\n" + log + "\n";
-        } catch (Throwable t) {
-            return "ERROR " + t + "\n";
-        }
-    }
-
-    private static String readFile(File f) {
-        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-            return new String(bos.toByteArray(), "UTF-8");
-        } catch (Throwable t) {
-            return "{}";
         }
     }
 
@@ -1975,6 +1954,7 @@ public final class PhoneBridge {
             }
             if (workerKey == null) nm.notify(id, nb.build());
             else nm.notify(workerTag(workerKey), id, nb.build());
+            DshService.onNotificationSignal(safeTitle, safeBody, workerKey != null ? workerKey : tag);
             return "OK:" + id;
         } catch (Throwable t) {
             Log.w(TAG, "postAppNotification 失败", t);
@@ -1987,6 +1967,7 @@ public final class PhoneBridge {
         android.app.NotificationManager nm = (android.app.NotificationManager)
                 ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) nm.cancel(workerTag(key), WORKER_ID);
+        DshService.onNotificationCleared(key);
     }
 
     // 仅返回调用者已知的标识，不把其他页面的 tag 或通知内容暴露给 JS。
@@ -2025,6 +2006,7 @@ public final class PhoneBridge {
                 id = computeNotificationId(s);
             }
             nm.cancel(id);
+            DshService.onNotificationCleared(s);
             return "OK";
         } catch (Throwable t) {
             return "ERROR " + t;

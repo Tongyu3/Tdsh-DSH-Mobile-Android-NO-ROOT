@@ -198,9 +198,15 @@ public final class BallWindow {
         BallWindow b = sInstance;
         if (b == null) return;
         b.ui.post(() -> {
+            b.stageFaceId = null;
             b.iconCache = null;
             b.iconCachedId = null;
             b.applyBallIcon();
+            if (b.petMode != PetSkin.pet(b.app)) {
+                b.petMode = PetSkin.pet(b.app);
+                b.ui.removeCallbacks(b.autoCollapse);
+                if (b.mode != MODE_FULL) b.applyMode(b.restingMode(), false);
+            }
         });
     }
 
@@ -344,7 +350,7 @@ public final class BallWindow {
                             + " / " + text);
                 }
                 /*
-                 * 阶段**真的变了** → 自动把气泡弹出来几秒。
+                 * 阶段变化时经典球短暂提示，桌宠仅更新已打开的气泡。
                  * 用户的要求：「到下一步时、任务开始时自动弹气泡提示（正在思考怎么做等等）」。
                  * 注意判据是 changed 而不是"每次刷新"：否则气泡会被 1.5 秒一拍的心跳
                  * 反复顶出来，变成永远收不掉的常驻框。
@@ -455,22 +461,42 @@ public final class BallWindow {
     }
 
     /**
-     * Tdsh—su：DSH 后端思考流推送时毫秒级同步悬浮球阶段、表情与气泡思考文案。
+     * DSH 后端思考流或审批信号推送时毫秒级同步悬浮球阶段、表情与气泡思考文案。
      */
     static void onThinkingStreamPush(int stage, String label) {
+        syncAuthoritativeStage(stage, label, true);
+    }
+
+    /**
+     * ballLoop 对齐权威后端状态：直接保留精确阶段与工具/审批文案，不走 dwell 拦截，
+     * 且仅在阶段真正变化时才触发换脸与自动弹泡（回到空闲时不弹泡）。
+     */
+    static void syncAuthoritativeStage(int stage, String label) {
+        syncAuthoritativeStage(stage, label, false);
+    }
+
+    private static void syncAuthoritativeStage(int stage, String label, boolean fromPush) {
         long now = System.currentTimeMillis();
         boolean changed = stage != stageNow;
+        String resolved = (label != null && !label.isEmpty()) ? label : BallStage.text(stage, null);
+        boolean textChanged = !resolved.equals(stageTextNow);
         stageNow = stage;
-        stageTextNow = (label != null && !label.isEmpty()) ? label : BallStage.text(stage, null);
+        stageTextNow = resolved;
         stageAt = now;
+        stagePending = -1;
         if (changed) stageChangedAt = now;
         BallWindow b = sInstance;
         if (b == null) return;
+        if (!changed && !textChanged && !fromPush) return;
         b.ui.post(() -> {
             try {
                 if (changed) {
                     b.swapFaceForStage(stage);
-                    b.autoPopOnUi();
+                    if (stage != BallStage.IDLE) {
+                        b.autoPopOnUi();
+                    } else if (b.mode == MODE_BUBBLE) {
+                        b.refreshBubbleAndResizeOnUi();
+                    }
                 } else if (b.mode == MODE_BUBBLE) {
                     b.refreshBubbleAndResizeOnUi();
                 }
@@ -490,18 +516,38 @@ public final class BallWindow {
         applyMode(keep, false);
     }
 
-    // ─────────────────── 阶段变化时自动弹气泡 ───────────────────
+    // 桌宠的气泡跟随用户选择，经典球继续按任务阶段临时提示。
+    private static final String PET_BUBBLE = "dot_bubble_visible";
+    private boolean petMode;
+
+    private int restingMode() {
+        return PetSkin.pet(app) && app.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE)
+                .getBoolean(PET_BUBBLE, true) ? MODE_BUBBLE : MODE_DOT;
+    }
+
+    private void chooseBubble(boolean show) {
+        if (PetSkin.pet(app)) {
+            ui.removeCallbacks(autoCollapse);
+            app.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE)
+                    .edit().putBoolean(PET_BUBBLE, show).apply();
+        }
+        applyMode(show ? MODE_BUBBLE : MODE_DOT, true);
+    }
+
+    // ─────────────────── 经典球阶段变化时自动弹气泡 ───────────────────
 
     /** 自动弹出的气泡挂多久自动收起。够看清一句"正在思考怎么做"，又不至于挡视线。 */
     private static final long AUTOPOP_MS = 6000L;
 
-    private final Runnable autoCollapse = () -> {
+    private final Runnable autoCollapse = this::collapseClassicBubble;
+
+    private void collapseClassicBubble() {
         try {
-            if (mode == MODE_BUBBLE) applyMode(MODE_DOT, true);
+            if (!PetSkin.pet(app) && mode == MODE_BUBBLE) applyMode(MODE_DOT, true);
         } catch (Throwable t) {
             android.util.Log.w(TAG, "自动收起气泡失败", t);
         }
-    };
+    }
 
     /**
      * 阶段变了 → 把气泡弹出来几秒（由 {@link #updateStage} 触发）。
@@ -523,6 +569,11 @@ public final class BallWindow {
         try {
             if (!visible) return;
             if (mode == MODE_FULL) return;
+            if (PetSkin.pet(app)) {
+                // 包括已排队的阶段通知，只允许更新已经显示的气泡。
+                refreshBubbleAndResizeOnUi();
+                return;
+            }
             if (mode != MODE_BUBBLE) applyMode(MODE_BUBBLE, true);
             ui.removeCallbacks(autoCollapse);
             ui.postDelayed(autoCollapse, AUTOPOP_MS);
@@ -554,6 +605,8 @@ public final class BallWindow {
     static void setAutoFace(Context c, boolean on) {
         c.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_AUTO_FACE, on).apply();
+        HudOverlayService.refresh(c);
+        if (on) onStageChanged(stageNow);
         if (!on) {
             BallWindow b = sInstance;
             if (b != null) b.ui.post(() -> {
@@ -607,6 +660,11 @@ public final class BallWindow {
     private void swapFaceForStage(int stage) {
         try {
             if (!autoFace(app)) return;
+            if (PetSkin.pet(app)) {
+                // Poses retain the same footprint. Never move or enlarge the window on a tick.
+                applyBallIcon();
+                return;
+            }
             String want = faceForStage(stage);
             if (want.equals(stageFaceId)) return;
             stageFaceId = want;
@@ -681,6 +739,13 @@ public final class BallWindow {
 
     /** 记在 prefs 里，让界面上的入口能反映真实状态。 */
     static final String KEY_ON = "overlay_on";
+
+    // Only the first explicit enable may default to a companion visible on the desktop.
+    static void prepareFirstPet(Context c) {
+        android.content.SharedPreferences prefs=c.getSharedPreferences(DshService.PREFS,Context.MODE_PRIVATE);
+        if(PetSkin.pet(c) && !prefs.contains(KEY_ON) && !prefs.contains(KEY_AUTO))
+            setAutoMode(c,false);
+    }
 
     /** 自动模式默认**开**（用户要的就是这个行为）；关掉则球常驻。 */
     public static boolean autoMode(Context c) {
@@ -776,11 +841,19 @@ public final class BallWindow {
              */
             ballX = app.getResources().getDisplayMetrics().widthPixels - dotSize() - dp(12);
             ballY = topSafeOffset();
+            if (PetSkin.pet(app)) {
+                android.content.SharedPreferences prefs=app.getSharedPreferences(DshService.PREFS,Context.MODE_PRIVATE);
+                int rangeX=Math.max(0,app.getResources().getDisplayMetrics().widthPixels-dotSize());
+                int rangeY=Math.max(0,app.getResources().getDisplayMetrics().heightPixels-ballY-dotSize());
+                if(prefs.contains("dot_x")) ballX=Math.round(rangeX*prefs.getFloat("dot_x",1f));
+                ballY+=Math.round(rangeY*prefs.getFloat("dot_y",.6f));
+            }
             lp.x = ballX;
             lp.y = ballY;
             lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
 
-            applyMode(MODE_DOT, false);
+            petMode = PetSkin.pet(app);
+            applyMode(restingMode(), false);
             wm.addView(root, lp);
             /*
              * 建窗时就把可见性定对 —— 不能在设置页里"闪一下"。
@@ -800,6 +873,7 @@ public final class BallWindow {
     }
 
     private void detach() {
+        ui.removeCallbacks(autoCollapse);
         try {
             if (web != null) {
                 web.stopLoading();
@@ -843,6 +917,8 @@ public final class BallWindow {
     /** 当前球直径（dp）。 */
     static int ballSizeDp(Context c) {
         try {
+            if (PetSkin.pet(c)) return Math.max(56, Math.min(120,
+                    c.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE).getInt(PetSkin.SIZE,88)));
             return c.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE)
                     .getInt(KEY_BALL_SIZE, BALL_SIZES[BALL_SIZE_DEFAULT]);
         } catch (Throwable t) {
@@ -862,7 +938,7 @@ public final class BallWindow {
 
     static void setBallSizeDp(Context c, int v) {
         c.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE)
-                .edit().putInt(KEY_BALL_SIZE, v).apply();
+                .edit().putInt(PetSkin.pet(c) ? PetSkin.SIZE : KEY_BALL_SIZE, v).apply();
         refreshSizes(c);
     }
 
@@ -900,7 +976,7 @@ public final class BallWindow {
     private void applySizesToViews() {
         if (bubbleView == null || bubbleText == null) return;
         float k = bubbleK();
-        bubbleText.setTextSize(11f * k);
+        bubbleText.setTextSize((PetSkin.pet(app)?12f:11f) * k);
         bubbleText.setTypeface(bubbleText.getTypeface(), android.graphics.Typeface.BOLD);
         bubbleText.setLineSpacing(bdp(2), 1f);
         // 背景（尾巴方向）+ gravity + 球的 LayoutParams + 内边距一起刷
@@ -928,7 +1004,7 @@ public final class BallWindow {
      */
     private boolean currentIsSticker() {
         try {
-            return currentOption().isSticker();
+            return PetSkin.pet(app) || currentOption().isSticker();
         } catch (Throwable t) {
             return true;
         }
@@ -1044,7 +1120,8 @@ public final class BallWindow {
 
             case MODE_BUBBLE: {
                 // ① 量气泡（纯 WindowManager 窗口没有 Activity 的测量流程，必须自己量）
-                int maxW = Math.min((int) (screenW * 0.62f), bdp(250));
+                int maxW = Math.max(1, Math.min(screenW-D-dp(8),
+                        Math.min((int) (screenW * 0.62f), bdp(250))));
                 bubbleText.setText(statusLine());
                 bubbleView.measure(
                         View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST),
@@ -1166,7 +1243,8 @@ public final class BallWindow {
             if (bubbleView != null) bubbleView.setLayoutParams(bubLp);
         }
         if (bubbleView != null) {
-            bubbleView.setBackground(new BubbleBg(0xFFFFFFFF, 0xFFD8DCE6,
+            if (bubbleText!=null) bubbleText.setTextColor(PetSkin.pet(app)?0xFFF0F7FF:0xFF2B3A8F);
+            bubbleView.setBackground(new BubbleBg(PetSkin.pet(app)?0xFA162842:0xFFFFFFFF, PetSkin.pet(app)?0x805995DF:0xFFD8DCE6,
                     bdp(14), bdp(7), Math.max(1f, dp(1)), tailOnLeft()));
         }
     }
@@ -1209,6 +1287,11 @@ public final class BallWindow {
          *
          * setVisibility 本身是幂等的（设成当前值不会重绘），所以无条件设最省心。
          */
+        if (want && !visible && PetSkin.pet(app) && mode != MODE_FULL) {
+            int target = restingMode();
+            if (mode != target) applyMode(target, false);
+            else refreshBubbleAndResizeOnUi();
+        }
         visible = want;
         try {
             root.setVisibility(want ? View.VISIBLE : View.GONE);
@@ -1243,7 +1326,7 @@ public final class BallWindow {
                  */
                 if (tapMovedAway(e)) return false;
                 // 点一次 → 冒气泡（或收起气泡）
-                applyMode(mode == MODE_BUBBLE ? MODE_DOT : MODE_BUBBLE, true);
+                chooseBubble(mode != MODE_BUBBLE);
                 return true;
             }
 
@@ -1303,7 +1386,8 @@ public final class BallWindow {
                             cancelGesture(gd, ev);   // 让 GestureDetector 彻底放弃这一次手势
                         }
                         if (moved) {
-                            ballX = startBallX + (int) (ev.getRawX() - downX);
+                            if(ballView!=null)ballView.dragPet(startBallX+ev.getRawX()-downX-ballX);
+                        ballX = startBallX + (int) (ev.getRawX() - downX);
                             ballY = startBallY + (int) (ev.getRawY() - downY);
                             clampToScreen();
                             // 交给 applyMode 统一算窗口矩形（带幂等短路，不会抖）
@@ -1324,6 +1408,7 @@ public final class BallWindow {
             private void handleDrag(MotionEvent ev) {
                 switch (ev.getActionMasked()) {
                     case MotionEvent.ACTION_MOVE:
+                        if(ballView!=null)ballView.dragPet(startBallX+ev.getRawX()-downX-ballX);
                         ballX = startBallX + (int) (ev.getRawX() - downX);
                         ballY = startBallY + (int) (ev.getRawY() - downY);
                         clampToScreen();
@@ -1331,6 +1416,14 @@ public final class BallWindow {
                         break;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
+                        if (ev.getActionMasked()==MotionEvent.ACTION_UP && PetSkin.pet(app)) {
+                            int top=topSafeOffset();
+                            int rangeX=Math.max(1,app.getResources().getDisplayMetrics().widthPixels-dotSize());
+                            int rangeY=Math.max(1,app.getResources().getDisplayMetrics().heightPixels-top-dotSize());
+                            app.getSharedPreferences(DshService.PREFS,Context.MODE_PRIVATE).edit()
+                                    .putFloat("dot_x",ballX/(float)rangeX)
+                                    .putFloat("dot_y",(ballY-top)/(float)rangeY).apply();
+                        }
                         pressFeedback(false);
                         dragging = false;
                         break;
@@ -1390,6 +1483,7 @@ public final class BallWindow {
      */
     private void pressFeedback(boolean down) {
         if (ballView == null) return;
+        ballView.holdPet(down);
         try {
             ballView.animate().cancel();
             /*
@@ -1424,8 +1518,26 @@ public final class BallWindow {
      * <p>同一张图**只解一次**（{@link #iconCache}）：切形态、换可见性都会走到这里，
      * 每次都重解毫无必要。
      */
+    private int imageRequest;
     private void applyBallIcon() {
         if (ballView == null) return;
+        final int request=++imageRequest;
+        if (PetSkin.pet(app)) {
+            int pose=autoFace(app)?PetSkin.pose(stageNow):0;
+            ballView.setStickerMode(true);
+            ballView.setContentDescription(PetSkin.name(app)+" · "+PetSkin.LABELS[pose]);
+            String skin=PetSkin.style(app);
+            boolean builtin=PetSkin.FISH.equals(skin) || (!PetSkin.has(app,pose) && !PetSkin.has(app,0));
+            PetSkin.load(app,skin,pose,image->{
+                if (request!=imageRequest || ballView==null || sInstance!=this) return;
+                ballView.petPose(image==null?-1:pose,builtin);
+                ballView.setStickerMode(image!=null);
+                ballView.setIcon(image);
+            });
+            return;
+        }
+        ballView.petPose(-1,false);
+        ballView.setContentDescription("悬浮球");
         // 用同一个入口决定"画哪张"，避免贴纸模式与实际贴的图对不上
         final BallIcon.Option o = currentOption();
         /*
@@ -1446,7 +1558,7 @@ public final class BallWindow {
                 if (ballView == null) return;
                 // 期间用户又换了图标 / 阶段又变了 → 丢弃这次结果，避免贴错图
                 BallIcon.Option now = currentOption();
-                if (!wantId.equals(now.id)) return;
+                if (request!=imageRequest || !wantId.equals(now.id)) return;
                 iconCache = b;
                 iconCachedId = b == null ? null : wantId;
                 ballView.setStickerMode(now.isSticker());
@@ -1553,7 +1665,7 @@ public final class BallWindow {
     private LinearLayout buildBubble() {
         LinearLayout box = new LinearLayout(app);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(new BubbleBg(0xFFFFFFFF, 0xFFD8DCE6,
+        box.setBackground(new BubbleBg(PetSkin.pet(app)?0xFA162842:0xFFFFFFFF, PetSkin.pet(app)?0x805995DF:0xFFD8DCE6,
                 bdp(14), bdp(7), Math.max(1f, dp(1)), tailOnLeft()));
         // 尾巴那一侧多留尾巴的宽度（与 applyBubblePadding 同一套算法）
         int bp = bdp(12);
@@ -1561,8 +1673,8 @@ public final class BallWindow {
         box.setPadding(tailOnLeft() ? bp + bside : bp, bdp(9),
                 tailOnLeft() ? bp : bp + bside, bdp(9));
         bubbleText = new TextView(app);
-        bubbleText.setTextColor(0xFF2B3A8F);            // 参考图的深蓝
-        bubbleText.setTextSize(11f * bubbleK());
+        bubbleText.setTextColor(PetSkin.pet(app)?0xFFF0F7FF:0xFF2B3A8F);            // 参考图的深蓝
+        bubbleText.setTextSize((PetSkin.pet(app)?12f:11f) * bubbleK());
         bubbleText.setTypeface(bubbleText.getTypeface(), android.graphics.Typeface.BOLD);
         bubbleText.setLineSpacing(bdp(2), 1f);
         bubbleText.setMaxLines(4);
@@ -1571,18 +1683,19 @@ public final class BallWindow {
         box.addView(bubbleText);
 
         // 点气泡本身 = 收起（用户："再点一次就会隐藏气泡"）
-        box.setOnClickListener(v -> applyMode(MODE_DOT, true));
+        box.setOnClickListener(v -> chooseBubble(false));
         return box;
     }
 
     /**
      * 气泡显示内容：
-     * Tdsh—su 优先展示 DSH 真实的思考过程 / 工具调用 / 回复进展，绝不拿容器启动/端口状态充当任务进度。
+     * 全版本优先展示 DSH 真实的审批提醒 / 思考过程 / 工具调用 / 回复进展，绝不拿容器杂项日志充当任务进度。
      */
     private String statusLine() {
+        String thinkBubble = DshService.formatThinkingForBubble();
+        if (thinkBubble != null && !thinkBubble.isEmpty()) return thinkBubble;
+
         if (Env.IS_SU) {
-            String thinkBubble = DshService.formatThinkingForBubble();
-            if (thinkBubble != null && !thinkBubble.isEmpty()) return thinkBubble;
             String stageText = currentStageText();
             if (stageText != null && !stageText.isEmpty()
                     && !"空闲".equals(stageText) && !stageText.contains("运行环境")) {
@@ -1644,7 +1757,7 @@ public final class BallWindow {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         bar.addView(title);
         bar.addView(smallButton("刷新", v -> { if (web != null) web.reload(); }));
-        bar.addView(smallButton("收起", v -> applyMode(MODE_DOT, true)));
+        bar.addView(smallButton("收起", v -> applyMode(restingMode(), true)));
         box.addView(bar);
         fullBox = box;
         return box;
@@ -1721,7 +1834,7 @@ public final class BallWindow {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
             app.startActivity(i);
             // 回到主界面后浮层没必要占着整屏 → 缩回球
-            ui.postDelayed(() -> applyMode(MODE_DOT, true), 400);
+            ui.postDelayed(() -> applyMode(restingMode(), true), 400);
         } catch (Throwable t) {
             Toast.makeText(app, "打不开主界面：" + t, Toast.LENGTH_SHORT).show();
         }

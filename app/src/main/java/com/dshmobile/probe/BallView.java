@@ -45,6 +45,63 @@ public class BallView extends View {
     private final RectF box = new RectF();
 
     private Bitmap bmp;
+    private PetMotion motion;
+    private boolean rigged, reduced;
+    private long nextCheck;
+    private final Paint glint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    void petPose(int pose,boolean builtIn){
+        if(pose<0){motion=null;invalidate();return;}
+        if(motion==null)motion=new PetMotion();
+        rigged=builtIn;
+        motion.bind(pose,builtIn,android.os.SystemClock.uptimeMillis());
+        invalidate();
+    }
+    void holdPet(boolean down){
+        if(motion!=null)motion.hold(down,android.os.SystemClock.uptimeMillis());
+    }
+    void dragPet(float dx){
+        if(motion!=null)motion.drag(dx/getResources().getDisplayMetrics().density);
+    }
+
+    @Override public void onVisibilityAggregated(boolean visible){
+        super.onVisibilityAggregated(visible);
+        if(visible && motion!=null){nextCheck=0;invalidate();}
+    }
+
+    private void drawPet(Canvas canvas,int w,int h){
+        long now=android.os.SystemClock.uptimeMillis();
+        if(now>=nextCheck){
+            reduced=IslandMotion.reduced(this);
+            nextCheck=now+1800;
+        }
+        motion.sample(now,reduced);
+        canvas.save();
+        canvas.translate(0,-motion.lift*h);
+        canvas.rotate(motion.angle,w*.5f,h*.62f);
+        canvas.scale(motion.scale,motion.scale,w*.5f,h*.72f);
+        if(rigged && !reduced){
+            float[] xy=motion.vertices;
+            for(int i=0;i<xy.length;i+=2){
+                xy[i]=box.left+xy[i]*box.width();
+                xy[i+1]=box.top+xy[i+1]*box.height();
+            }
+            canvas.drawBitmapMesh(bmp,PetMotion.COLS,PetMotion.ROWS,xy,0,null,0,icon);
+        }else canvas.drawBitmap(bmp,null,box,icon);
+        canvas.restore();
+        if(motion.sparkle>0){
+            glint.setColor(0xFFFFE397);
+            glint.setAlpha((int)(255*motion.sparkle));
+            for(int i=0;i<3;i++){
+                float x=w*(i==1?.87f:i==2?.19f:.13f), y=h*(.16f+i*.13f+.19f*motion.sparkle);
+                float d=w*.055f*motion.sparkle;
+                canvas.drawOval(x-d,y-d*.21f,x+d,y+d*.21f,glint);
+                canvas.drawOval(x-d*.21f,y-d,x+d*.21f,y+d,glint);
+            }
+        }
+        // Drawing drives the next frame. No handler loop survives a hidden or detached view.
+        if(isShown() && isAttachedToWindow())postInvalidateDelayed(reduced?1800:24);
+    }
 
     /**
      * 贴纸模式：不画圆底、不裁剪、不画外圈。
@@ -90,7 +147,8 @@ public class BallView extends View {
             float s = Math.min((float) w / bmp.getWidth(), (float) h / bmp.getHeight());
             float dw = bmp.getWidth() * s, dh = bmp.getHeight() * s;
             box.set((w - dw) / 2f, (h - dh) / 2f, (w + dw) / 2f, (h + dh) / 2f);
-            cv.drawBitmap(bmp, null, box, icon);
+            if(motion!=null)drawPet(cv,w,h);
+            else cv.drawBitmap(bmp, null, box, icon);
             return;
         }
 

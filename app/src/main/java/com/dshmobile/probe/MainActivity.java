@@ -1134,8 +1134,14 @@ public class MainActivity extends Activity {
             prefs.edit().putBoolean(key, next).apply();
             if (changed != null) changed.run();
         });
-        group.addView(toggle);
-        group.addView(Ui.hint(this, hint));
+        if (InnerSettings.modern(this) && (HIDE_STATUS.equals(key) || KEEP_SCREEN.equals(key))) {
+            toggle.setText(null);
+            InnerSettings.row(group,HIDE_STATUS.equals(key)?"📱":"◐",InnerSettings.blue(),
+                    label,null,toggle,v -> InnerSettings.explain(this,label,hint));
+        } else {
+            group.addView(toggle);
+            group.addView(Ui.hint(this,hint));
+        }
     }
 
     /**
@@ -8037,15 +8043,16 @@ public class MainActivity extends Activity {
             cBoot.addView(Ui.item(this, "⚠️", Ui.WARN, "最近一次初始化失败",
                     firstLine(sLastFailure), null, null));
         }
-        cBoot.addView(Ui.item(this, "⚡", Ui.ACCENT,
+        View modeEntry = Ui.item(this, "⚡", Ui.ACCENT,
                 "容器运行模式",
                 RuntimeRegistry.activeBadge(this),
                 Ui.chevron(this),
                 v -> {
                     if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
                     startActivity(new Intent(MainActivity.this, RuntimeSettingsActivity.class));
-                }));
-        cBoot.addView(Ui.item(this, ">_", Ui.TEXT, "容器终端与修复",
+                });
+        cBoot.addView(modeEntry);
+        View terminalEntry = Ui.item(this, ">_", Ui.TEXT, "容器终端与修复",
                 "命令行排查、体检与一键修复", Ui.chevron(this),
                 v -> {
                     if (holder[0] != null) { try { holder[0].dismiss(); } catch (Throwable ignore) { } }
@@ -8054,7 +8061,8 @@ public class MainActivity extends Activity {
                     } catch (Throwable t) {
                         uiHandler.post(() -> toast("打不开容器终端：" + t));
                     }
-                }));
+                });
+        cBoot.addView(terminalEntry);
         final boolean safeNow = Env.safeModeActive(this);
         final int offNow = Env.disabledBundles(this).size();
         cBoot.addView(Ui.row(this, (safeNow ? "安全启动：已开启" : "安全启动（禁用第三方插件）"),
@@ -8162,7 +8170,7 @@ public class MainActivity extends Activity {
         credHint.setTextSize(12f);
         credHint.setPadding(0, pad / 2, 0, 0);
         cKey.addView(credHint);
-        cKey.addView(Ui.row(this,"自定义中转站","模型提供方、官方 API 与重试策略",
+        cKey.addView(Ui.row(this,"模型与中转站","ChatGPT 登录、Google、官方 API 与自定义接口",
                 v -> startActivity(new Intent(this,RelayActivity.class))));
         {
             TextView dns = Ui.pill(this,NetworkEpochMonitor.dnsMode(this),Ui.ACCENT);
@@ -8213,120 +8221,15 @@ public class MainActivity extends Activity {
             public void afterTextChanged(android.text.Editable s) { paintCredHint.run(); }
         });
 
-        // ── 4. 外观与交互 ──
-        LinearLayout appearance = Ui.card(this,"外观与交互",null);
+        LinearLayout appearance = InnerSettings.column(this);
         box.addView(appearance);
-        addPreferenceSwitch(appearance, HIDE_STATUS, "隐藏状态栏（沉浸模式）",
-                "仅隐藏顶部系统栏，向下滑动可临时查看。", () -> {
-                    showStatusBarAfterSplash();
-                    applyContentPadding();
-                    syncSafeTopToWeb();
-                    getWindow().getDecorView().requestApplyInsets();
-                });
-        addPreferenceSwitch(appearance, KEEP_SCREEN, "保持屏幕常亮",
-                "仅在主界面前台生效，切到后台或按电源键时释放。", this::updateAwake);
-        android.widget.Switch safeToggle = new android.widget.Switch(this);
-        safeToggle.setText("顶部显示安全区");
-        Ui.styleSwitch(safeToggle);
-        safeToggle.setChecked(isTopSafeAreaMode(this));
-        safeToggle.setOnCheckedChangeListener((view,next) -> {
-            setTopSafeAreaMode(MainActivity.this,next);
-            toast(next ? "已开启顶部显示安全区（即时生效）" : "已切回全屏壁纸覆盖（即时生效）");
-            if (holder[0] != null) holder[0].dismiss();
-        });
-        appearance.addView(safeToggle);
-        appearance.addView(Ui.hint(this,"开启可避免插件遮挡状态栏，关闭后壁纸延伸到顶部。"));
-
-        appearance.addView(Ui.row(this, "开屏动画风格 · " + CustomSplash.activeStyleLabel(this),
-                "可选宇宙色彩 / 黑白简约 / 自定义 HTML，下次启动生效", v -> {
-                    if (holder[0] != null) holder[0].dismiss();
-                    String[] opts = {
-                            "宇宙色彩（默认）",
-                            "黑白简约",
-                            CustomSplash.hasCustomHtml(this) ? "自定义 HTML 动画（已上传）" : "自定义 HTML 动画（上传文件）"
-                    };
-                    String curStyle = CustomSplash.activeStyle(this);
-                    int checked = CustomSplash.STYLE_MONO.equals(curStyle) ? 1
-                            : (CustomSplash.STYLE_HTML.equals(curStyle) ? 2 : 0);
-                    Panels.alert(this)
-                            .setTitle("选择开屏动画风格")
-                            .setSingleChoiceItems(opts, checked, (d, which) -> {
-                                d.dismiss();
-                                if (which == 0) {
-                                    CustomSplash.setStyle(this, CustomSplash.STYLE_COSMIC);
-                                    toast("已切换为宇宙色彩（默认）");
-                                } else if (which == 1) {
-                                    CustomSplash.setStyle(this, CustomSplash.STYLE_MONO);
-                                    toast("已切换为黑白简约");
-                                } else if (CustomSplash.hasCustomHtml(this)) {
-                                    CustomSplash.setStyle(this, CustomSplash.STYLE_HTML);
-                                    toast("已切换为自定义 HTML 开屏");
-                                } else {
-                                    try {
-                                        startActivityForResult(CustomSplash.buildPickerIntent(), REQ_SPLASH_HTML);
-                                    } catch (Throwable t) {
-                                        toast("打不开文件选择器：" + t.getMessage());
-                                    }
-                                }
-                            })
-                            .setNegativeButton("取消", null)
-                            .show();
-                }));
-        appearance.addView(Ui.row(this, "自定义 HTML 开屏动画",
-                CustomSplash.summary(this), v -> {
-                    if (holder[0] != null) holder[0].dismiss();
-                    String[] acts = {
-                            "上传本地 HTML 文件",
-                            "生成示例 HTML 模板并启用",
-                            "复制智能体编辑路径（" + CustomSplash.sharedHtmlFile().getAbsolutePath() + "）",
-                            "清除自定义并恢复默认"
-                    };
-                    Panels.alert(this)
-                            .setTitle("自定义 HTML 开屏动画")
-                            .setItems(acts, (d, which) -> {
-                                if (which == 0) {
-                                    try {
-                                        startActivityForResult(CustomSplash.buildPickerIntent(), REQ_SPLASH_HTML);
-                                    } catch (Throwable t) {
-                                        toast("打不开文件选择器：" + t.getMessage());
-                                    }
-                                } else if (which == 1) {
-                                    String err = CustomSplash.installStarterTemplate(this, true);
-                                    toast(err == null ? "已生成示例模板并启用自定义开屏" : "生成失败：" + err);
-                                } else if (which == 2) {
-                                    android.content.ClipboardManager cm =
-                                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                                    if (cm != null) {
-                                        cm.setPrimaryClip(android.content.ClipData.newPlainText(
-                                                "custom-splash-path", CustomSplash.sharedHtmlFile().getAbsolutePath()));
-                                    }
-                                    toast("已复制路径，可直接让智能体修改此 HTML 动画");
-                                } else if (which == 3) {
-                                    CustomSplash.clear(this);
-                                    toast("已清除自定义开屏并恢复宇宙色彩");
-                                }
-                            })
-                            .setNegativeButton("关闭", null)
-                            .show();
-                }));
-
-        android.widget.Switch surfaceToggle = new android.widget.Switch(this);
-        surfaceToggle.setText(R.string.panel_surface);
-        Ui.styleSwitch(surfaceToggle);
-        surfaceToggle.setChecked(Surface.enabled(this));
-        appearance.addView(surfaceToggle);
-        TextView surfBtn = Ui.hint(this,"");
-        paintSurfaceRow(surfBtn);
-        surfaceToggle.setOnCheckedChangeListener((view, now) -> {
-            Surface.setEnabled(MainActivity.this, now);
-            paintSurfaceRow(surfBtn);
-            appendReport("  [设置] Surface 注入 " + (now ? "已开启" : "已关闭") + "\n");
-            toast(now ? "Surface 注入已开启：AI 下一轮就能看到 App 的状态"
-                      : "Surface 注入已关闭：AI 下一轮起看不到 App 的状态");
-        });
-        surfBtn.setOnClickListener(v -> surfaceToggle.toggle());
-        Ui.press(surfBtn,14);
-        appearance.addView(surfBtn);
+        Runnable refreshAppearance = () -> {
+            boolean modern = InnerSettings.modern(this);
+            if (Boolean.valueOf(modern).equals(appearance.getTag())) return;
+            appearance.removeAllViews();
+            appearance.addView(buildAppearance(holder,modern));
+            appearance.setTag(modern);
+        };
 
         // ── 5. 内存与维护 ──
         LinearLayout cMaint = Ui.card(this, "内存与维护", null);
@@ -8405,7 +8308,16 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignore) { }
 
-        holder[0] = Panels.settings(this,box,ready ? "保存并重启 DSH" : "保存",() -> {
+        Panels.LaunchHeader header = Panels.launchDirectory(this,box,ready,refreshAppearance,modeEntry::performClick,terminalEntry::performClick,
+                () -> Panels.alert(this).setTitle("重启 DSH？")
+                        .setMessage("进行中的任务会中断，未保存的设置不会应用。")
+                        .setNegativeButton("取消",null)
+                        .setPositiveButton("重启",(d,which)->{
+                            if (holder[0] != null) holder[0].dismiss();
+                            manualRestartDsh();
+                        }).show(),
+                cBoot,cHist,cKey,appearance,cMaint);
+        holder[0] = Panels.settings(this,box,header,ready ? "保存并重启 DSH" : "保存",() -> {
             // 洗一遍再存：手机上的 Key 几乎都是复制来的，夹着零宽空格是常态
             String k = ApiKey.sanitize(input.getText().toString());
             DshService.setApiKey(this, k);
@@ -8431,6 +8343,147 @@ public class MainActivity extends Activity {
                 settingsKey = null;
             }
         });
+    }
+
+    private LinearLayout buildAppearance(android.app.Dialog[] holder, boolean modern) {
+        LinearLayout appearance = modern ? InnerSettings.column(this) : Ui.card(this,"外观与交互",null);
+        LinearLayout display = modern ? InnerSettings.group(appearance,"屏幕显示") : appearance;
+        addPreferenceSwitch(display, HIDE_STATUS, modern ? "隐藏状态栏" : "隐藏状态栏（沉浸模式）",
+                "仅隐藏顶部系统栏，向下滑动可临时查看。", () -> {
+                    showStatusBarAfterSplash();
+                    applyContentPadding();
+                    syncSafeTopToWeb();
+                    getWindow().getDecorView().requestApplyInsets();
+                });
+        addPreferenceSwitch(display, KEEP_SCREEN, "保持屏幕常亮",
+                "仅在主界面前台生效，切到后台或按电源键时释放。", this::updateAwake);
+        String safeHelp = "开启后为顶部系统栏留出空间，避免按钮被遮挡。关闭后壁纸延伸到顶部。";
+        android.widget.Switch safeToggle = modern
+                ? InnerSettings.toggle(display,"🛡","顶部安全区",null,safeHelp,isTopSafeAreaMode(this))
+                : new android.widget.Switch(this);
+        if (!modern) {
+            safeToggle.setText("顶部显示安全区");
+            Ui.styleSwitch(safeToggle);
+            safeToggle.setChecked(isTopSafeAreaMode(this));
+            appearance.addView(safeToggle);
+            appearance.addView(Ui.hint(this,safeHelp));
+        }
+        safeToggle.setOnCheckedChangeListener((view,next) -> {
+            setTopSafeAreaMode(MainActivity.this,next);
+            toast(next ? "已开启顶部显示安全区（即时生效）" : "已切回全屏壁纸覆盖（即时生效）");
+            if (holder[0] != null) holder[0].dismiss();
+        });
+        LinearLayout splash = modern ? InnerSettings.group(appearance,"开屏动画") : appearance;
+        View.OnClickListener styleClick = v -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    String[] opts = {
+                            "宇宙色彩（默认）",
+                            "黑白简约",
+                            CustomSplash.hasCustomHtml(this) ? "自定义 HTML 动画（已上传）" : "自定义 HTML 动画（上传文件）"
+                    };
+                    String curStyle = CustomSplash.activeStyle(this);
+                    int checked = CustomSplash.STYLE_MONO.equals(curStyle) ? 1
+                            : (CustomSplash.STYLE_HTML.equals(curStyle) ? 2 : 0);
+                    Panels.alert(this)
+                            .setTitle(modern ? "动画风格 · 下次启动生效" : "选择开屏动画风格")
+                            .setSingleChoiceItems(opts, checked, (d, which) -> {
+                                d.dismiss();
+                                if (which == 0) {
+                                    CustomSplash.setStyle(this, CustomSplash.STYLE_COSMIC);
+                                    toast("已切换为宇宙色彩（默认）");
+                                } else if (which == 1) {
+                                    CustomSplash.setStyle(this, CustomSplash.STYLE_MONO);
+                                    toast("已切换为黑白简约");
+                                } else if (CustomSplash.hasCustomHtml(this)) {
+                                    CustomSplash.setStyle(this, CustomSplash.STYLE_HTML);
+                                    toast("已切换为自定义 HTML 开屏");
+                                } else {
+                                    try {
+                                        startActivityForResult(CustomSplash.buildPickerIntent(), REQ_SPLASH_HTML);
+                                    } catch (Throwable t) {
+                                        toast("打不开文件选择器：" + t.getMessage());
+                                    }
+                                }
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                };
+        View.OnClickListener htmlClick = v -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    String[] acts = {
+                            "上传本地 HTML 文件",
+                            "生成示例 HTML 模板并启用",
+                            "复制智能体编辑路径（" + CustomSplash.sharedHtmlFile().getAbsolutePath() + "）",
+                            "清除自定义并恢复默认"
+                    };
+                    Panels.alert(this)
+                            .setTitle(modern ? "自定义 HTML · "+CustomSplash.summary(this) : "自定义 HTML 开屏动画")
+                            .setItems(acts, (d, which) -> {
+                                if (which == 0) {
+                                    try {
+                                        startActivityForResult(CustomSplash.buildPickerIntent(), REQ_SPLASH_HTML);
+                                    } catch (Throwable t) {
+                                        toast("打不开文件选择器：" + t.getMessage());
+                                    }
+                                } else if (which == 1) {
+                                    String err = CustomSplash.installStarterTemplate(this, true);
+                                    toast(err == null ? "已生成示例模板并启用自定义开屏" : "生成失败：" + err);
+                                } else if (which == 2) {
+                                    android.content.ClipboardManager cm =
+                                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                                    if (cm != null) {
+                                        cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                                                "custom-splash-path", CustomSplash.sharedHtmlFile().getAbsolutePath()));
+                                    }
+                                    toast("已复制路径，可直接让智能体修改此 HTML 动画");
+                                } else if (which == 3) {
+                                    CustomSplash.clear(this);
+                                    toast("已清除自定义开屏并恢复宇宙色彩");
+                                }
+                            })
+                            .setNegativeButton("关闭", null)
+                            .show();
+                };
+        if (modern) {
+            InnerSettings.row(splash,"◐",InnerSettings.blue(),"动画风格",CustomSplash.activeStyleLabel(this),styleClick);
+            InnerSettings.row(splash,"terminal",InnerSettings.blue(),"自定义 HTML",
+                    CustomSplash.hasCustomHtml(this) ? "已导入" : "选择本地文件",htmlClick);
+        } else {
+            appearance.addView(Ui.row(this,"开屏动画风格 · "+CustomSplash.activeStyleLabel(this),
+                    "可选宇宙色彩 / 黑白简约 / 自定义 HTML，下次启动生效",styleClick));
+            appearance.addView(Ui.row(this,"自定义 HTML 开屏动画",CustomSplash.summary(this),htmlClick));
+        }
+        android.widget.Switch surfaceToggle = new android.widget.Switch(this);
+        Ui.styleSwitch(surfaceToggle);
+        surfaceToggle.setChecked(Surface.enabled(this));
+        TextView surfBtn = Ui.hint(this,"");
+        paintSurfaceRow(surfBtn);
+        if (modern) {
+            LinearLayout context = InnerSettings.group(appearance,"应用交互");
+            InnerSettings.row(context,"🔌",InnerSettings.mint(),"Surface 注入","允许 AI 读取应用状态与最近操作",
+                    surfaceToggle,v -> InnerSettings.explain(this,"Surface 注入",
+                            "开启后，AI 可读取应用状态和最近操作。关闭后仅能看到容器内的信息。"
+                            +"\n\n记录位置\n/sdcard/.dsh-phone/surface.md\n/sdcard/.dsh-phone/surface.json"));
+        } else {
+            surfaceToggle.setText(R.string.panel_surface);
+            appearance.addView(surfaceToggle);
+            surfBtn.setOnClickListener(v -> surfaceToggle.toggle());
+            Ui.press(surfBtn,14);
+            appearance.addView(surfBtn);
+        }
+        surfaceToggle.setOnCheckedChangeListener((view, now) -> {
+            Surface.setEnabled(MainActivity.this, now);
+            paintSurfaceRow(surfBtn);
+            appendReport("  [设置] Surface 注入 " + (now ? "已开启" : "已关闭") + "\n");
+            toast(now ? "Surface 注入已开启：AI 下一轮就能看到 App 的状态"
+                      : "Surface 注入已关闭：AI 下一轮起看不到 App 的状态");
+        });
+        if (modern) {
+            TextView help = InnerSettings.label(this,"轻点名称查看说明，右侧开关直接生效。",12,Ui.SUB);
+            help.setPadding(Ui.dp(this,5),Ui.dp(this,12),0,Ui.dp(this,12));
+            appearance.addView(help);
+        }
+        return appearance;
     }
 
     private void paintSurfaceRow(TextView tv) {

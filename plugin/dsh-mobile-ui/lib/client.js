@@ -5,8 +5,397 @@
     var exports = module.exports;
     Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
-    function runPatch() {
+    function runPatch(tdshMobilePluginContext) {
       try {
+// R5.1 · Mobile UI 1.0.16. Only the Mobile UI plugin supplies this lexical binding. The APK's
+// standalone injection keeps the classic UI, including when it runs first.
+(function (ctx) {
+  if (!ctx || window.__tdshSettings6) return;
+  var root = document.documentElement, key = 'dsh-mobile-ui.settings.layout';
+  var classic = false, active, frame, failed, style, watch;
+  try { classic = localStorage.getItem(key) === 'classic'; } catch (_) {}
+  function el(tag, cls, label) {
+    var node = document.createElement(tag);
+    node.className = cls;
+    if (tag === 'button') node.type = 'button';
+    if (label) node.textContent = label;
+    return node;
+  }
+  function flag(node, name, value) {
+    if (value == null) node.removeAttribute(name);
+    else if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+  }
+  function isLocal(b) { return b.matches('[data-dsh-appsettings],[data-dsh-phoneperm]'); }
+  function connect(dialog, nav, list, title, header, panel, previous) {
+    var seats = [title,nav,list,header,panel], names = ['title','nav','list','header','panel'];
+    var restoreFrame = 0;
+    // Some extensions apply horizontal tab styles directly to the host list.
+    // Keep the directory vertical and restore the original properties in classic mode.
+    var fixes = [], layout = {'display':'flex','flex-direction':'column','flex-wrap':'nowrap',
+      'overflow-x':'hidden','overflow-y':'auto','min-height':'0','flex-grow':'1','flex-basis':'0px'};
+    function alignList() {
+      Object.keys(layout).forEach(function (name) {
+        var css=list.style, value=css.getPropertyValue(name), priority=css.getPropertyPriority(name);
+        if (value===layout[name] && priority==='important') return;
+        if (!fixes.some(function (f) { return f[0]===name; })) fixes.push([name,value,priority]);
+        css.setProperty(name,layout[name],'important');
+      });
+      list.scrollLeft=nav.scrollLeft=dialog.scrollLeft=0;
+    }
+    function restoreList() {
+      while (fixes.length) {
+        var f=fixes.pop(), css=list.style;
+        if (css.getPropertyValue(f[0])===layout[f[0]] && css.getPropertyPriority(f[0])==='important')
+          css.setProperty(f[0],f[1],f[2]);
+      }
+    }
+    var pluginTitle = el('div','td6-plugin-title'), pluginName = el('span','td6-name');
+    pluginTitle.setAttribute('role','heading');
+    pluginTitle.setAttribute('aria-level','2');
+    pluginTitle.appendChild(pluginName);
+    pluginTitle.appendChild(el('span','td6-badge','插件'));
+    var kernelLabel = 'Tdsh';
+    try {
+      var info = JSON.parse(window.DshAndroid.getKernelCapabilities());
+      if (info.installedKernel) kernelLabel = 'DSH ' + info.installedKernel;
+    } catch (_) { /* standalone browser has no Android bridge */ }
+    var buttons = [], heads = [], last, detail = false, saved = 0;
+    var search = el('input','td6-search'), bar = el('div','td6-bar');
+    var reset = el('button','td6-mode','新版布局'), toggle = el('button','td6-mode','切换到经典版');
+    var footer = el('div','td6-footer'); footer.appendChild(toggle);
+    var back = el('button','td6-back','设置'), empty = el('div','td6-empty','没有匹配的设置或插件');
+    search.type = 'search';
+    search.placeholder = '搜索设置或插件';
+    search.setAttribute('aria-label', search.placeholder);
+    empty.setAttribute('role','status');
+    bar.appendChild(search);
+    back.setAttribute('aria-label','返回设置目录');
+    ['常用设置','插件设置','Tdsh'].forEach(function (name, i) {
+      var h = el('div','td6-group',name);
+      h.style.order = String(i * 2);
+      h.setAttribute('role','heading'); h.setAttribute('aria-level','2');
+      heads.push(h);
+    });
+    function tag(b, value) {
+      flag(b,'data-td6-row',value);
+      flag(b,'data-td-kernel',value === 'launch' ? kernelLabel : null);
+      flag(b,'data-td6-edge',null);
+    }
+    function view(show, focus) {
+      detail = show;
+      var narrow = dialog.clientWidth < 720;
+      flag(dialog,'data-td6',narrow ? (show ? 'detail' : 'list') : 'wide');
+      flag(root,'data-dsh-view',narrow && show ? 'detail' : 'list');
+      cancelAnimationFrame(restoreFrame);
+      if (focus && narrow) (show ? back : last && last.isConnected && last.offsetWidth ? last : search).focus({preventScroll:true});
+      // SettingsRoot scrolls a focused cell into view. Restore *after* that handler.
+      if (!show || !narrow) {
+        alignList();
+        if (!show) list.scrollTop = saved;
+        restoreFrame=requestAnimationFrame(function () {
+          if (!classic && dialog.isConnected) {
+            alignList();
+            if (!show) list.scrollTop = saved;
+          }
+        });
+      }
+    }
+    function render() {
+      if (classic) return;
+      var q = search.value.trim().toLowerCase(), groups = [[],[],[]], entries = [];
+      try {
+        if (ctx.slots) entries = ctx.slots.entries('settings.section').map(function (e) { return e.options; })
+          .sort(function (a,b) { return (a.order || 0) - (b.order || 0); });
+      } catch (_) { /* old hosts expose labels only */ }
+      buttons = Array.prototype.filter.call(list.children,function (n) { return n.tagName === 'BUTTON'; });
+      if (!buttons.length || buttons.some(function(b){return !b.textContent.trim();})) throw Error('unsupported settings');
+      if (entries.length !== buttons.filter(function(b){return !isLocal(b);}).length) entries = [];
+      var index = 0, count = 0, plugin = '';
+      buttons.forEach(function (b) {
+        var label = b.textContent.trim(), local = isLocal(b);
+        var entry = local ? null : entries[index++];
+        var general = entry ? /^(account|general|models|agent-presets|remote-connection|archived-sessions)$/.test(entry.id)
+          : /^(账号与余额|账户与余额|通用设置|模型|Agent\s*预设|远程连接|已归档会话|Account( & Balance)?|General( Settings)?|Models|Agent Presets|Remote Connection|Archived Sessions)$/i.test(label);
+        var i = local ? 2 : general ? 0 : 1;
+        if (i === 1 && b.getAttribute('aria-current') === 'true') plugin = label;
+        if (q && (label+' '+heads[i].textContent).toLowerCase().indexOf(q) < 0) tag(b,'hide');
+        else if (b.hasAttribute('data-dsh-appsettings') && b.children.length >= 2) {
+          tag(b,'launch'); count++;
+        } else { tag(b,String(i)); groups[i].push(b); count++; }
+      });
+      groups.forEach(function (group,i) {
+        heads[i].hidden = !group.length;
+        if (!group.length) return;
+        flag(group[0],'data-td6-edge',group.length === 1 ? 'both' : 'top');
+        if (group.length > 1) flag(group[group.length-1],'data-td6-edge','bottom');
+      });
+      empty.hidden = !!count;
+      // Only fill a missing title. All fields and save handlers stay with their owner.
+      var ownHeading = panel.querySelector('h1,h2,[role=heading]:not(.td6-plugin-title)');
+      if (plugin && !(ownHeading && ownHeading.textContent.trim() === plugin)) {
+        if (pluginName.textContent !== plugin) pluginName.textContent = plugin;
+        // Keep plugin-owned :first-child, :only-child and percentage heights intact.
+        if (pluginTitle.parentNode !== dialog) dialog.appendChild(pluginTitle);
+      } else pluginTitle.remove();
+      if (last && !list.contains(last)) { last = null; view(false,false); }
+    }
+    function select(e) {
+      var b = e.target.closest('button');
+      if (classic || !b || b === toggle || !list.contains(b)) return;
+      last = b; saved = list.scrollTop;
+      if (isLocal(b)) { view(false,false); return; }
+      if (b.getAttribute('aria-current') !== 'true') panel.scrollTop=panel.scrollLeft=0;
+      view(true,true);
+    }
+    function markFileButton() {
+      var action = header.querySelector('div button');
+      if (action && action.textContent.trim() === '打开配置文件') flag(action,'data-td6-file','');
+    }
+    function clear() {
+      cancelAnimationFrame(restoreFrame);
+      restoreList();
+      seats.forEach(function (node) { flag(node,'data-td6-part',null); });
+      var file = dialog.querySelector('[data-td6-file]');
+      if (file) file.removeAttribute('data-td6-file');
+      [bar,back,reset,empty,footer,pluginTitle].concat(heads).forEach(function (n) { n.remove(); });
+      buttons.forEach(function (b) { tag(b,null); });
+      flag(dialog,'data-td6',null);
+      flag(root,'data-dsh-view','list');
+    }
+    function mount() {
+      clear();
+      if (classic) { title.appendChild(reset); return; }
+      seats.forEach(function (node,i) { flag(node,'data-td6-part',names[i]); });
+      markFileButton();
+      nav.insertBefore(bar,list); title.insertBefore(back,title.firstChild);
+      heads.forEach(function (h) { list.appendChild(h); });
+      list.appendChild(empty); list.appendChild(footer);
+      render();
+      var current = list.querySelector('button[aria-current="true"]');
+      var first = buttons.filter(function(b){return !isLocal(b);})[0];
+      if (previous) {
+        search.value=previous.query; saved=previous.top; last=current; detail=previous.detail;
+        previous=null; render();
+      } else if (current && current !== first && !last) { last=current; detail=true; }
+      view(detail,false);
+      if (getComputedStyle(bar).display !== 'flex') throw Error('styles blocked');
+    }
+    function guarded(fn) {
+      try { fn(); } catch (_) { failed = dialog; detach(); active = null; }
+    }
+    function switchLayout() {
+      if (!classic) saved=list.scrollTop;
+      classic = !classic;
+      try { localStorage.setItem(key,classic ? 'classic' : 'directory'); } catch (_) {}
+      guarded(mount);
+    }
+    reset.onclick = toggle.onclick = switchLayout;
+    back.onclick = function () { view(false,true); };
+    search.oninput = function () { saved=0; list.scrollTop=0; guarded(render); };
+    var rows = new MutationObserver(function (changes) {
+      if (classic) return;
+      guarded(function () {
+        render();
+        if (changes.some(function(c){return c.attributeName==='aria-current';})) {
+          var b = list.querySelector('button[aria-current="true"]');
+          if (b && b !== last && !isLocal(b)) { last=b; saved=list.scrollTop; view(true,false); }
+        }
+      });
+    });
+    var actions = new MutationObserver(function () { if (!classic) markFileButton(); });
+    actions.observe(header,{childList:true,subtree:true,characterData:true});
+    var structure = new MutationObserver(schedule);
+    structure.observe(dialog,{childList:true});
+    structure.observe(nav,{childList:true});
+    var content = new MutationObserver(function () { if (!classic) guarded(render); });
+    content.observe(panel,{childList:true});
+    rows.observe(list,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['aria-current']});
+    list.addEventListener('click',select,true);
+    function resize() { if (!classic) { if (!detail) saved=list.scrollTop; view(detail,false); } }
+    window.addEventListener('resize',resize);
+    function detach() {
+      actions.disconnect(); rows.disconnect(); structure.disconnect(); content.disconnect();
+      list.removeEventListener('click',select,true);
+      window.removeEventListener('resize',resize);
+      clear();
+    }
+    guarded(mount);
+    if (failed === dialog) return null;
+    return { dialog:dialog, detach:detach, intact:function () {
+      return nav.parentElement===dialog && list.parentElement===nav && title.parentElement===dialog &&
+        header.parentElement===dialog && panel.parentElement===dialog;
+    }, state:function () {
+      return {query:search.value,top:detail ? saved : list.scrollTop,detail:detail};
+    }, back:function () {
+      if (classic || !dialog.isConnected || dialog.getAttribute('data-td6') !== 'detail') return false;
+      view(false,true); return true;
+    }};
+  }
+  function sync() {
+    frame = 0;
+    var d = document.querySelector('[role="dialog"][data-shortcut-modal="settings"]');
+    var previous=null;
+    if (active && active.dialog === d) {
+      if (active.intact()) return;
+      previous=active.state();
+    }
+    // React can remove a section and mount its successor on a later frame.
+    // Keep observing the dialog until the replacement nodes are ready.
+    if (active && active.dialog!==d) { active.detach(); active=null; }
+    if (!d) { failed=null; return; }
+    if (d === failed) return;
+    var nav=d.querySelector(':scope > nav'), title=document.getElementById(d.getAttribute('aria-labelledby'));
+    var cell=nav && nav.querySelector(':scope > div > button[aria-current="true"]');
+    var header=nav && nav.nextElementSibling, panel=header && header.nextElementSibling;
+    if (!cell || !title || title.parentElement!==d || !panel || panel.tagName!=='DIV' || panel.classList.contains('td6-plugin-title') ||
+        !header.querySelector(':scope > button')) return;
+    if (active) { active.detach(); active=null; }
+    try { active=connect(d,nav,cell.parentElement,title,header,panel,previous); }
+    catch (_) { failed=d; d.removeAttribute('data-td6'); }
+  }
+  function schedule() { if (!frame) frame=requestAnimationFrame(sync); }
+  function dispose() {
+    if (frame) cancelAnimationFrame(frame);
+    if (watch) watch.disconnect();
+    if (active) active.detach();
+    if (style) style.remove();
+    delete window.__tdshSettings6;
+  }
+  try {
+    style=el('style','td6-style');
+    style.textContent = `/* Mobile UI · approved v3 palette; keep DSH's original controls and focus handling. */
+[role=dialog][data-shortcut-modal=settings] .td6-mode,
+[role=dialog][data-shortcut-modal=settings] .td6-back {
+  border:0;background:none;color:var(--dsw-alias-label-secondary,#63718a);
+  padding:0 6px;min-height:40px;font-family:inherit;font-size:13px;font-weight:500;line-height:1.3;white-space:nowrap;cursor:pointer;vertical-align:middle;
+}
+[role=dialog][data-shortcut-modal=settings]:not([data-td6]) .td6-mode{margin:-9px 0 -9px 4px;padding:0 3px;min-height:36px;font-size:12px}
+@ {
+  --td-bg:#f6f7fa;--td-fg:#161c28;--td-sub:#657185;--td-weak:#94a0b2;--td-card:#fff;--td-line:#e8ebf1;
+  --td-accent:#315ecb;--td-tint:#eaf0ff;--td-green:#00866c;--td-mint:#e4f6f1;--td-soft:#f0f3f8;
+  color:var(--td-fg);background:var(--td-bg)!important;display:grid!important;
+  font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+  grid-template-rows:auto minmax(0,1fr)!important;
+  grid-template-columns:minmax(0,1fr) auto!important;
+  grid-template-areas:"title header" "nav nav"!important;
+}
+html body[data-ds-dark-theme] [role=dialog][data-shortcut-modal=settings][data-td6]:not([hidden]) {
+  --td-bg:#0b1019;--td-fg:#f1f6ff;--td-sub:#a7bbd5;--td-weak:#8d9fb8;--td-card:#151d2b;--td-line:#242e3e;
+  --td-accent:#b5d4ff;--td-tint:#233b5a;--td-green:#65e2c4;--td-mint:#182f39;--td-soft:#1e293b;
+}
+@[data-td6=wide]{width:min(960px,96vw);border-radius:26px;grid-template-columns:clamp(252px,32%,320px) minmax(0,1fr)!important;grid-template-areas:"title header" "nav plugin" "nav options"!important;grid-template-rows:auto auto minmax(0,1fr)!important}
+@[data-td6=detail]{grid-template-areas:"title header" "plugin plugin" "options options"!important;grid-template-rows:auto auto minmax(0,1fr)!important}
+@ > [data-td6-part=title],@ > [data-td6-part=header]{background:var(--td-bg)!important}
+@ > [data-td6-part=title]{grid-area:title!important;display:flex;align-items:center;min-height:74px;box-sizing:border-box;color:var(--td-fg);font:700 25px/1.3 "Microsoft YaHei UI",system-ui,sans-serif;letter-spacing:-.6px;padding:16px 0 11px 22px!important}
+@ > [data-td6-part=header]{grid-area:header!important;display:flex;align-items:center;gap:8px;padding:16px 17px 11px 4px!important;height:auto!important;box-sizing:border-box}
+@ > [data-td6-part=header] > button{color:var(--td-fg);width:40px;height:42px}
+@ > [data-td6-part=header] > button svg{width:18px;height:18px}
+@ [data-td6-file]{display:flex;align-items:center;min-height:42px;gap:6px;color:var(--td-sub);font-size:0;padding:0 6px;background:none;border:0;box-shadow:none}
+@ [data-td6-file] > *{display:none}
+@ [data-td6-file]::before{content:"";width:17px;height:17px;background:currentColor;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='M5 2h9l5 5v15H5zM13 2v6h6M9 12h6M9 16h5'/%3E%3C/svg%3E") center / contain no-repeat;}
+@ [data-td6-file]::after{content:"配置文件";font-size:13px}
+@[data-td6=list] > .td6-plugin-title{display:none!important}
+@[data-td6=wide] > .td6-plugin-title{padding-inline:31px}
+@ > .td6-plugin-title{grid-area:plugin;min-width:0;max-height:22vh;overflow:auto;box-sizing:border-box;background:var(--td-bg);display:flex;align-items:center;gap:10px;padding:5px 21px 14px;font:650 25px/1.25 "Microsoft YaHei UI",system-ui,sans-serif;color:var(--td-fg);letter-spacing:-.6px}
+@ .td6-name{min-width:0;overflow-wrap:anywhere}
+@ .td6-badge{flex:none;font:500 11px/14px system-ui;background:var(--td-tint);color:var(--td-accent);border-radius:7px;letter-spacing:0;padding:4px 8px}
+@ > [data-td6-part=panel]{background:var(--td-bg)!important;grid-area:options!important;min-height:0!important;min-width:0!important;width:100%!important;max-width:100%!important;box-sizing:border-box!important;overflow:auto!important;overscroll-behavior:contain;padding:0 18px 24px!important}
+@ > [data-td6-part=panel] > :not(style):not(script){min-width:0;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere}
+@ > [data-td6-part=panel] img,@ > [data-td6-part=panel] iframe,@ > [data-td6-part=panel] video{max-width:100%;box-sizing:border-box}
+/* Workbench project rows reserve a hover-only action column even on small screens.
+   Keep the real controls, including disabled states, outside the text column. */
+@[data-td6=detail] > [data-td6-part=panel] .pptw.w-page:not(.ppt-in-project) > .w-page-header{flex-direction:column;align-items:stretch;gap:10px;padding:12px}
+@[data-td6=detail] > [data-td6-part=panel] .pptw.w-page:not(.ppt-in-project) .w-header-actions{min-width:0;flex-wrap:wrap;gap:6px}
+@[data-td6=detail] > [data-td6-part=panel] .pptw.w-page .w-header-actions > .w-button{max-width:100%;height:auto;min-height:36px;white-space:normal}
+@[data-td6=detail] > [data-td6-part=panel] .dshw.w-page .w-row.dsh-row{flex-direction:column;align-items:stretch;min-width:0}
+@[data-td6=detail] > [data-td6-part=panel] .dshw.w-page .w-row > .w-row-button{width:100%;max-width:100%;box-sizing:border-box;flex:none;padding:12px;white-space:normal}
+@[data-td6=detail] > [data-td6-part=panel] .dshw.w-page .w-row > .dsh-row-actions{display:flex;flex-wrap:wrap;gap:6px;padding:0 12px 12px;opacity:1!important;translate:none!important;pointer-events:auto!important}
+@[data-td6=detail] > [data-td6-part=panel] .dshw.w-page .w-row > .dsh-row-actions > button{flex:1 1 auto;min-height:36px;max-width:100%}
+@[data-td6=wide] > [data-td6-part=panel]{padding:0 28px 25px!important}
+@[data-td6=list] > [data-td6-part=panel],@[data-td6=detail] > nav,@:not([data-td6=detail]) .td6-back{display:none!important}
+@[data-td6=detail] > [data-td6-part=title]{font-size:0;padding-left:10px!important}
+@ .td6-back{display:flex;align-items:center;gap:2px;color:var(--td-accent);font-size:15px}
+@ .td6-back::before{content:"";width:22px;height:22px;background:currentColor;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='M15 5l-7 7 7 7'/%3E%3C/svg%3E") center / contain no-repeat;}
+@ > nav{grid-area:nav!important;min-width:0!important;max-height:none!important;width:100%!important;display:flex!important;min-height:0!important;flex-direction:column!important;padding:0!important;overflow:hidden!important;background:var(--td-bg);-webkit-tap-highlight-color:transparent}
+@[data-td6=wide] > nav{border-right:1px solid var(--td-line)}
+@ .td6-bar{display:flex;align-items:center;gap:8px;padding:0 13px;margin:0 18px;flex:none;background:var(--td-card);height:44px;border:1px solid var(--td-line);border-radius:13px;box-sizing:border-box;color:var(--td-sub)}
+@ .td6-bar::before{content:"";flex:none;width:20px;height:20px;background:currentColor;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0M16 16l5 5'/%3E%3C/svg%3E") center / contain no-repeat;}
+@ .td6-bar:focus-within{border-color:var(--td-accent)}
+@ .td6-search{box-sizing:border-box;min-width:0;width:100%;height:100%;padding:0 2px;color:var(--td-fg);font-family:inherit;font-size:14px;border:0;outline:none;background:transparent}
+@ .td6-search::placeholder{color:var(--td-weak)}
+@ > nav > [data-td6-part=list]{display:flex!important;width:100%!important;min-width:0;flex:1 1 0px;flex-direction:column!important;gap:0!important;overflow-y:auto!important;overflow-x:hidden!important;min-height:0;box-sizing:border-box;padding:0 18px 22px!important;overscroll-behavior:contain}
+@ .td6-group{margin:21px 4px 8px;color:var(--td-sub);font-size:13px;font-weight:500;line-height:17px;flex:none}
+@ .td6-empty{text-align:center;color:var(--td-sub);margin-top:42px;order:6}
+@ .td6-footer{order:7;display:flex;justify-content:center;flex:none}
+@ > nav .td6-footer .td6-mode{display:flex;justify-content:center!important;min-width:0!important;flex:0 0 auto!important;align-items:center;gap:6px;align-self:center;font:inherit;font-size:12px;color:var(--td-sub);margin:8px auto 0;flex:none}
+@ > nav .td6-mode::before{content:"";width:15px;height:15px;background:currentColor;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='M3 8.5L6.5 5V12L3 8.5ZM6.5 8.5H21M21 15.5L17.5 12V19L21 15.5ZM17.5 15.5H3'/%3E%3C/svg%3E") center / contain no-repeat;}
+@ > nav [data-td6-row]{display:flex!important;position:relative;align-items:center;justify-content:flex-start!important;gap:12px;min-height:58px;height:auto;box-sizing:border-box;width:100%;min-width:0!important;flex:0 0 auto!important;padding:11px 14px!important;border:1px solid var(--td-line);border-width:0 1px;border-radius:0;color:var(--td-fg);background:var(--td-card);font-family:inherit;font-weight:500;font-size:15px;overflow:hidden}
+@[data-td6=wide] > nav [data-td6-row]{font-size:14px;gap:9px;padding:10px 12px!important}
+@ [data-td6-row="0"]{order:1}
+@ [data-td6-row="1"]{order:3}
+@ [data-td6-row="2"]{order:5}
+@ > nav [data-td6-row=hide],@ .td6-group[hidden],@ .td6-empty[hidden]{display:none!important}
+@ > nav [data-td6-edge=top],@ > nav [data-td6-edge=both]{border-top-width:1px;border-top-left-radius:18px;border-top-right-radius:18px}
+@ > nav [data-td6-edge=bottom],@ > nav [data-td6-edge=both]{border-bottom-width:1px;border-bottom-left-radius:18px;border-bottom-right-radius:18px}
+@ [data-td6-row]:not([data-td6-row=launch]):not([data-td6-edge=both]):not([data-td6-edge=top])::before{content:"";position:absolute;left:60px;right:15px;top:0;height:1px;background:var(--td-line)}
+@ [data-td6-row] > span:first-child{display:grid;place-items:center;flex:0 0 33px;height:33px;border-radius:10px;color:var(--td-sub);background:var(--td-soft)}
+@ [data-td6-row="1"] > span:first-child{color:var(--td-green);background:var(--td-mint)}
+@ [data-td6-row="2"] > span:first-child{color:var(--td-accent);background:var(--td-tint)}
+@ [data-td6-row] > span:first-child svg{width:19px;height:19px}
+@ [data-td6-row] > span:last-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:start}
+@ [data-td6-row]::after{content:"";flex:none;width:16px;height:16px;background:var(--td-weak);margin-left:auto;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='M9 5l7 7-7 7'/%3E%3C/svg%3E") center / contain no-repeat;}
+@ [data-td6-row]:active,@[data-td6=wide] [data-td6-row][aria-current=true]{background:var(--td-tint);color:var(--td-accent)}
+@ > nav button:focus-visible,@ .td6-back:focus-visible{outline:2px solid var(--td-accent);outline-offset:-2px}
+/* The original local action remains the only click target. Its planet is decorative. */
+@ > nav [data-td6-row=launch]{
+  order:-1;min-height:112px;margin-top:16px;border-radius:20px;border:1px solid #35547e;
+  color:#f1f7ff;isolation:isolate;text-align:left;position:relative;
+  background:radial-gradient(ellipse at 82% 0%,#2c5286 0%,transparent 63%),linear-gradient(128deg,#1c3457,#11213a 75%,#253d64);
+  box-shadow:0 5px 14px #07193214;
+}
+@ > nav [data-td6-row=launch]::before{
+  content:"";position:absolute;top:0;right:0;bottom:0;left:0;z-index:-1;opacity:.85;
+  background:radial-gradient(circle at 56% 24%,#89b9ec 1px,transparent 1.5px),radial-gradient(circle at 94% 26%,#97cafa 1px,transparent 1.5px),radial-gradient(circle at 64% 78%,#87bcfa 1px,transparent 1.5px),radial-gradient(circle at 69% 10%,#effaff 1px,transparent 1.5px);
+}
+@ > nav [data-td6-row=launch]::after{
+  content:attr(data-td-kernel);color:#bad6fa;position:absolute;left:18px;bottom:15px;font-size:12px;font-weight:400;
+  width:auto;height:auto;background:none;-webkit-mask:none;
+}
+@ [data-td6-row=launch] > span:first-child{
+  position:absolute;right:12%;top:17px;width:74px;height:74px;border-radius:50%!important;corner-shape:round!important;overflow:visible;
+  background:radial-gradient(ellipse at 56% 2%,#e8f7ff,#7fbcff 20%,#3f79c6 42%,#163764 68%,#09162b 94%);
+  box-shadow:inset 0 -1px 1px #8ab5ee66,0 6px 25px #020d2066;
+}
+@ [data-td6-row=launch] > span:first-child svg{display:none}
+@ [data-td6-row=launch] > span:first-child::before{background:radial-gradient(circle at 13% 83%,#fff 2px,transparent 3px)}
+@ [data-td6-row=launch] > span:first-child::before,@ [data-td6-row=launch] > span:first-child::after{
+  content:"";position:absolute;width:148px;height:38px;corner-shape:round!important;border:1px solid #93caff5c;border-top-color:transparent;border-bottom-color:#b7daff;border-radius:50%;transform:rotate(-25deg);
+}
+@ [data-td6-row=launch] > span:first-child::after{width:164px;height:54px;opacity:.45;transform:rotate(-26deg)}
+@ [data-td6-row=launch] > span:last-child{font-size:20px;font-weight:650;letter-spacing:-.35px;line-height:28px;color:#fff;margin-left:3px;padding-bottom:22px}
+@ [data-td6-row=launch] > span:last-child::before{content:"Tdsh";display:block;font-size:12px;line-height:17px;color:#85f1d8;font-weight:550;margin-bottom:4px;letter-spacing:.4px}
+@ [data-td6-row=launch] > span:last-child::after{content:"›";padding-left:7px;font-weight:400;color:#c5ddff}
+@ [data-td6-row=launch]:active{filter:brightness(1.12)}
+@[data-td6=wide] [data-td6-row=launch] > span:first-child{width:60px;height:60px;top:24px}
+@[data-td6=wide] [data-td6-row=launch] > span:last-child{font-size:17px}
+@[data-td6=wide] > nav [data-td6-row=launch]{padding-left:14px!important}
+@ [data-td6-row="0"] > span:first-child{color:var(--td-accent)}
+@ > nav [data-td6-row]:not([data-td6-row=launch]){font-weight:500}
+@media (prefers-reduced-motion:no-preference){
+  @[data-td6=detail] > [data-td6-part=panel],@[data-td6=list] > nav{animation:td6-reveal .18s ease-out}
+}
+@keyframes td6-reveal{from{opacity:.45;transform:translateX(10px)}to{opacity:1;transform:none}}`.replace(/@(?!media|keyframes)/g, 'html body [role=dialog][data-shortcut-modal=settings][data-td6]:not([hidden]):not([data-td6=off])');
+    document.head.appendChild(style);
+    window.__tdshSettings6 = {back:function () { return active && active.back(); }};
+    watch=new MutationObserver(schedule);
+    // SettingsRoot portals its overlay directly into body. No transcript observer.
+    watch.observe(document.body,{childList:true});
+    if (typeof ctx.on === 'function') { try { ctx.on('dispose',dispose); } catch (_) {} }
+    schedule();
+  } catch (_) { dispose(); }
+})(typeof tdshMobilePluginContext !== 'undefined' ? tdshMobilePluginContext : null);
+
+
 // DSH Mobile —— 手机窄屏设置页改造补丁
 //
 // 背景：DSH 的设置弹窗是「左分类 + 右内容」两栏布局，固定 312px 宽，
@@ -248,6 +637,18 @@
     'html[data-dsh-e2e="1"][data-dsh-mobile="1"] [data-slot="sidebar"] > [role="dialog"],'
         + 'html[data-dsh-e2e="1"][data-dsh-mobile="1"] [data-sidebar-right-panel]{',
     '  padding-top:var(--dsh-top-pad,0px)!important;box-sizing:border-box!important;',
+    '}',
+    /* DSH 0.3.0 全局整页（连接器 / 插件市场 / 定时任务 / Agent 预设等）带 data-global-panel：
+       统一让出状态栏与顶部鲸鱼/返回胶囊行，不压住页面标题。 */
+    'html[data-dsh-e2e="1"][data-dsh-mobile="1"] [data-dsh-frame] [data-global-panel]{',
+    '  padding-top:calc(var(--dsh-top-pad,0px) + 52px)!important;box-sizing:border-box!important;',
+    '}',
+    /* DSH 0.3.0 悬浮会话面板（SessionPanel）与右侧栏窄屏防溢出 */
+    'html[data-dsh-mobile="1"] [data-session-panel="overlay"]{',
+    '  max-width:calc(100vw - 16px)!important;z-index:65!important;',
+    '}',
+    'html[data-dsh-mobile="1"] [data-sidebar-right-panel]{',
+    '  max-width:100vw!important;',
     '}',
     'html[data-dsh-e2e="1"][data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"],'
         + 'html[data-dsh-e2e="1"][data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]{',
@@ -496,7 +897,8 @@
      * 注意用**精确匹配**（=）而不是 *=，否则会把抽屉里的「收起侧边栏」也误杀。
      */
     'button[aria-label="打开侧边栏"],',
-    'button[aria-label="显示侧边栏"]:not(#dsh-rail-btn){',
+    'button[aria-label="显示侧边栏"]:not(#dsh-rail-btn),',
+    'html[data-dsh-mobile="1"] [data-shell-leading] button[data-sidebar-opener]{',
     '  display:none!important;',
     '}',
     /*
@@ -816,38 +1218,41 @@
     '  height:calc(100% - var(--dsh-top-pad,0px))!important;',
     '  max-height:calc(100% - var(--dsh-top-pad,0px))!important;',
     '  margin:0!important;border-radius:0!important;overflow:hidden!important;',
+    '}',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"]:not([data-td6]),',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]:not([data-td6]){',
     '  display:grid!important;',
     '  grid-template-columns:minmax(0,1fr) auto!important;',
     '  grid-template-rows:auto auto minmax(0,1fr)!important;',
     '  grid-template-areas:"title header" "nav nav" "options options"!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] > [class*="_navTitle"],',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] > [class*="_navTitle"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"]:not([data-td6]) > [class*="_navTitle"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]:not([data-td6]) > [class*="_navTitle"]{',
     '  grid-area:title!important;padding:18px 0 0 16px!important;',
     '  overflow:hidden!important;white-space:nowrap!important;text-overflow:ellipsis!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] > [class*="_header"],',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] > [class*="_header"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"]:not([data-td6]) > [class*="_header"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]:not([data-td6]) > [class*="_header"]{',
     '  grid-area:header!important;height:auto!important;padding:16px 16px 0 10px!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] > nav,',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] > nav{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"]:not([data-td6]) > nav,',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]:not([data-td6]) > nav{',
     '  grid-area:nav!important;padding:0!important;min-width:0!important;min-height:0!important;',
     '  width:100%!important;max-width:none!important;display:flex!important;flex-direction:column!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] [class*="_navList"],',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] [class*="_navList"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"]:not([data-td6]) [class*="_navList"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]:not([data-td6]) [class*="_navList"]{',
     '  display:flex!important;flex-direction:row!important;gap:4px!important;',
     '  padding:12px 16px 14px!important;width:100%!important;max-width:none!important;',
     '  overflow-x:auto!important;overflow-y:hidden!important;box-sizing:border-box!important;',
     '  scrollbar-width:none!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] [class*="_navList"] button,',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] [class*="_navList"] button{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"]:not([data-td6]) [class*="_navList"] button,',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]:not([data-td6]) [class*="_navList"] button{',
     '  flex:1 0 auto!important;min-width:108px!important;justify-content:center!important;padding:0 14px!important;',
     '}',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"] [class*="_options"],',
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page] [class*="_options"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-shortcut-modal="settings"]:not([data-td6]) [class*="_options"],',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"] [role="dialog"][data-dsh-page]:not([data-td6]) [class*="_options"]{',
     '  grid-area:options!important;min-width:0!important;min-height:0!important;',
     '  width:100%!important;max-width:none!important;padding:0 16px 24px!important;',
     '  overflow-y:auto!important;box-sizing:border-box!important;',
@@ -866,7 +1271,7 @@
      * 强制窄屏版式兜底（2026-11-25，2026-12-04 修正选择器空格）：
      * _panel 与 [role="dialog"] 在同一个 DOM 节点上，去掉中间空格。
      */
-    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page][class*="_panel"]{',
+    'html[data-dsh-mobile="1"][data-dsh-v22real="1"][data-dsh-force-narrow="1"] [role="dialog"][data-dsh-page]:not([data-td6])[class*="_panel"]{',
     '  display:grid!important;',
     '  grid-template-columns:minmax(0,1fr) auto!important;',
     '  grid-template-rows:auto auto minmax(0,1fr)!important;',
@@ -1162,7 +1567,9 @@
   function injectAppSettingsEntry(dlg) {
     var nav = dlg.querySelector(':scope > nav');
     if (!nav) return;
-    var navList = nav.lastElementChild;           // 分类按钮容器
+    var selected = nav.querySelector(':scope > div > button[aria-current="true"]');
+    var navList = selected ? selected.parentElement : nav.querySelector('[data-td6-part="list"],[class*="_navList"]');
+    if (!navList && !dlg.hasAttribute('data-td6')) navList=nav.lastElementChild;
     if (!navList || navList.querySelector('[data-dsh-appsettings]')) return;
 
     /*
@@ -1208,6 +1615,8 @@
      * 图形也偏小，于是"大小和粗细跟别的不统一"（用户一眼就看出来了）。
      * 现在统一画在 16×16 上，描边沿用原生的（CSS 给，不用自己设）。
      */
+    var ICON_CONTAINER = '<path d="M8 2.2 13.5 5.2v5.6L8 13.8 2.5 10.8V5.2L8 2.2Z"/>'
+      + '<path d="M2.5 5.2 8 8.2l5.5-3M8 8.2v5.6"/>';
     var ICON_KEY = '<circle cx="8" cy="4.6" r="2.5"/>'      // 竖着的钥匙：上面是空心钥匙柄
                  + '<path d="M8 7.1v7.3"/>'                  // 杆
                  + '<path d="M8 10.4h2.9"/>'                 // 齿
@@ -1302,12 +1711,11 @@
 
     /*
      * 本机入口收成两个（用户要求）：
-     *   · API Key —— 单独留一个，钥匙图标
-     *   · 手机权限 —— 其余全部（手机控制/白名单/插件市场/常驻服务/内核升级/桌面图标）
-     *     收进这个大类，图标是一部线条手机
+     *   · 容器启动项 —— 容器模式、终端修复、历史备份、外观、网络与 API Key 集中入口
+     *   · 手机权限 —— 手机控制/白名单/插件市场/常驻服务/内核升级/桌面图标
      * 并且**去掉所有「（本机）」后缀** —— 混在原生分类里那一截括号最显杂乱。
      */
-    addEntry('data-dsh-appsettings', 'API Key', 'openAppSettings', ICON_KEY);
+    addEntry('data-dsh-appsettings', '容器启动项', 'openAppSettings', ICON_CONTAINER);
     addEntry('data-dsh-phoneperm', '手机权限', 'openPhonePerm', ICON_PHONE);
   }
 
@@ -1902,25 +2310,39 @@
     }
 
     if (document.documentElement.getAttribute('data-dsh-v22') === '1') {
-      var lead = document.querySelector('[data-shell-leading] button[aria-label*="侧边栏"]')
-              || document.querySelector('button[aria-label="打开侧边栏"]')
-              || document.querySelector('button[aria-label="收起侧边栏"]')
-              || document.querySelector('[data-slot="sidebar"] button[aria-label*="侧边栏"]');
-      if (!lead) { railDiag('v22: 找不到侧栏切换按钮'); return false; }
-      var lbl2 = lead.getAttribute('aria-label') || '';
+      var fr22 = document.querySelector('[data-dsh-frame]') || document.querySelector('[data-sidebar-drawer]');
+      var isCollapsed22 = !!(fr22 && fr22.hasAttribute('data-sidebar-collapsed'));
       var wantCollapse = !!hidden;
-      var isCollapse = lbl2.indexOf('收起') >= 0;
-      railDiag('v22: 按钮="' + lbl2 + '"，目标' + (wantCollapse ? '收起' : '展开'));
-      /*
-       * 按钮标签写的是**动作**：要展开就点「打开」，要收起就点「收起」。
-       * ⚠️ 用 railDelegating 包住这一击：它会再次进入我们自己的 click 监听器，
-       * 不包就会被当成"用户又点了一次"，再递归一轮（0.2.1 上正好把这一击吞掉）。
-       */
-      if (isCollapse === wantCollapse) {
-        var prevD2 = railDelegating;
+      if (wantCollapse) {
+        if (isCollapsed22) return true;
+        // DSH 0.3.0 展开抽屉时会给 [data-shell-leading] 加 inert="inert"，因此关闭优先点 [data-sidebar-mask]（永不 inert 且多语言无关）
+        var closeBtn22 = document.querySelector('[data-sidebar-mask]')
+                || document.querySelector('[data-slot="sidebar"] button[aria-label*="收起"]')
+                || document.querySelector('[data-slot="sidebar"] button[aria-label*="Collapse" i]')
+                || document.querySelector('[data-slot="sidebar"] button[aria-label*="Close" i]')
+                || document.querySelector('button[aria-label="收起侧边栏"]');
+        if (!closeBtn22) { railDiag('v22: 找不到抽屉关闭目标'); return false; }
+        railDiag('v22: 关闭抽屉 -> ' + (closeBtn22.getAttribute('aria-label') || closeBtn22.getAttribute('data-sidebar-mask') || closeBtn22.tagName));
+        var prevDc = railDelegating;
         railDelegating = true;
-        try { lead.click(); } finally { railDelegating = prevD2; }
+        try { closeBtn22.click(); } finally { railDelegating = prevDc; }
+        return true;
       }
+      if (!isCollapsed22 && fr22) return true;
+      // 展开优先点 0.3.0 稳定属性 [data-sidebar-opener]（兼容中/英/日等所有界面语言）
+      var lead = document.querySelector('[data-shell-leading] button[data-sidebar-opener]')
+              || document.querySelector('button[data-sidebar-opener]')
+              || document.querySelector('[data-shell-leading] button[aria-label*="侧边栏"]')
+              || document.querySelector('[data-shell-leading] button[aria-label*="sidebar" i]')
+              || document.querySelector('button[aria-label="打开侧边栏"]')
+              || document.querySelector('button[aria-label="Open sidebar" i]')
+              || document.querySelector('[data-slot="sidebar"] button[aria-label*="侧边栏"]');
+      if (!lead) { railDiag('v22: 找不到侧栏打开按钮'); return false; }
+      var lbl2 = lead.getAttribute('aria-label') || 'data-sidebar-opener';
+      railDiag('v22: 打开抽屉 -> "' + lbl2 + '"');
+      var prevD2 = railDelegating;
+      railDelegating = true;
+      try { lead.click(); } finally { railDelegating = prevD2; }
       return true;
     }
 
@@ -3522,6 +3944,12 @@ function patchDownloads() {
          *    则其可见主面板子元素同样视为第三方插件整页视图，自动挂载「‹ 返回」胶囊与系统返回键支持。
          */
         var findMainFullPage = function () {
+          // 0) DSH 0.3.0 原生全局整页标记（连接器 / 插件市场 / 定时任务 / Agent 预设 / Forge 等）
+          var gp = document.querySelector('[data-dsh-frame] [data-global-panel]');
+          if (gp) {
+            var gpr = gp.getBoundingClientRect ? gp.getBoundingClientRect() : null;
+            if (gpr && gpr.width > 120 && gpr.height > 120) return gp;
+          }
           var direct = document.querySelector('[data-slot="main"] > section[class*="page"],'
                                             + ' [data-slot="main"] > [data-plugin-panel]');
           if (direct) {
@@ -3565,25 +3993,28 @@ function patchDownloads() {
         }
         if (pg && pgVisible && narrow) {
           /*
-           * 整页视图顶部避让（含边到边安全区 + 左上角鲸鱼与「‹ 返回」胶囊，不压住页面标题）
+           * 整页视图顶部避让（含边到边安全区 + 左上角鲸鱼与「‹ 返回」胶囊，不压住页面标题）。
+           * DSH 0.3.0 的 [data-global-panel] 已通过 CSS 规则精确设置 padding-top，无需再叠加 margin-top。
            */
-          var fr = document.querySelector('[data-dsh-frame]');
-          var base = fr ? Math.max(0, fr.getBoundingClientRect().top) : 0;
-          var e2ePad = parseFloat(document.documentElement.style.getPropertyValue('--dsh-top-pad') || '0') || 0;
-          var target = Math.max(base, e2ePad) + 54;
-          var curM = parseFloat(pg.style.marginTop || '0') || 0;
-          var natural = pg.getBoundingClientRect().top - curM;
-          var want = target - natural;
-          if (want < -24) want = -24;
-          if (want > 96) want = 96;
-          if (Math.abs(want) < 2) {
-            if (pg.style.marginTop) pg.style.removeProperty('margin-top');
-          } else {
-            var wantPx = Math.round(want) + 'px';
-            if (pg.style.marginTop !== wantPx) pg.style.setProperty('margin-top', wantPx, 'important');
+          if (!pg.hasAttribute('data-global-panel')) {
+            var fr = document.querySelector('[data-dsh-frame]');
+            var base = fr ? Math.max(0, fr.getBoundingClientRect().top) : 0;
+            var e2ePad = parseFloat(document.documentElement.style.getPropertyValue('--dsh-top-pad') || '0') || 0;
+            var target = Math.max(base, e2ePad) + 54;
+            var curM = parseFloat(pg.style.marginTop || '0') || 0;
+            var natural = pg.getBoundingClientRect().top - curM;
+            var want = target - natural;
+            if (want < -24) want = -24;
+            if (want > 96) want = 96;
+            if (Math.abs(want) < 2) {
+              if (pg.style.marginTop) pg.style.removeProperty('margin-top');
+            } else {
+              var wantPx = Math.round(want) + 'px';
+              if (pg.style.marginTop !== wantPx) pg.style.setProperty('margin-top', wantPx, 'important');
+            }
+            if (pg.style.minHeight) pg.style.removeProperty('min-height');
+            W.__dshShiftEl = pg;
           }
-          if (pg.style.minHeight) pg.style.removeProperty('min-height');
-          W.__dshShiftEl = pg;
         }
         // 确保整页视图顶部「‹ 返回」胶囊按钮已挂载
         if (narrow && document.body && !document.getElementById('dsh-page-back-btn')) {
@@ -3765,7 +4196,6 @@ function patchDownloads() {
       } catch (e) { }
       var h = readStatusBarHeight(force);
       if (h <= 0) return 0;
-      if (window.innerWidth > window.innerHeight) return 0;
       return Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
     }
     W.__dshSetSafeTop = function (cssPx) {
@@ -3882,8 +4312,7 @@ function patchDownloads() {
           } else {
             var h = readStatusBarHeight(forceH);
             if (h > 0) {
-              var landscape = window.innerWidth > window.innerHeight;
-              var base = landscape ? 0 : Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
+              var base = Math.max(0, Math.ceil(h / (window.devicePixelRatio || 1)));
               px = base + 'px';
             }
           }
@@ -4185,6 +4614,7 @@ function patchDownloads() {
    * 用 'true'/'false' 最省事，也不用担心 undefined。
    */
   W.__dshHandleBack = function () {
+    if (W.__tdshSettings6 && W.__tdshSettings6.back()) return 'true';
     try {
       // 1) 设置弹窗里的「分类详情」→ 先退回分类列表
       var dlg = settingsDialog();
@@ -4212,6 +4642,14 @@ function patchDownloads() {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         return 'true';
       }
+      // 3b) DSH 0.3.0 悬浮会话面板（SessionPanel）→ 先关掉面板
+      var spanel = document.querySelector('[data-session-panel="overlay"]');
+      if (spanel && spanel.getBoundingClientRect && spanel.getBoundingClientRect().width > 20) {
+        var spToggle = document.querySelector('header button[aria-expanded="true"][aria-controls*="session-panel"], header button[data-session-panel-toggle][aria-expanded="true"]');
+        if (spToggle) { spToggle.click(); return 'true'; }
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        return 'true';
+      }
       /*
        * 4) 右侧栏：**分层退**。
        * 面板里如果开着标签页（终端 / 文件预览），第一次返回应该先关掉那个标签、
@@ -4221,7 +4659,9 @@ function patchDownloads() {
       if (panel) {
         var tabClose = panel.querySelector('[class*="_tabClose"]');
         if (tabClose) { tabClose.click(); return 'true'; }
-        var collapse = document.querySelector('button[aria-label="收起右侧边栏"]');
+        var collapse = document.querySelector('button[aria-label="收起右侧边栏"]')
+                || document.querySelector('button[aria-label*="右侧边栏"]')
+                || document.querySelector('button[aria-label*="right sidebar" i]');
         if (collapse) { collapse.click(); return 'true'; }
       }
       /*
@@ -5861,13 +6301,13 @@ function patchDownloads() {
       }
     }
 
-    function apply() {
+    function apply(ctx) {
       try {
         window.__dshMobileUiActive = true;
         if (document.readyState === "loading" && !document.body) {
-          document.addEventListener("DOMContentLoaded", runPatch, { once: true });
+          document.addEventListener("DOMContentLoaded", function () { runPatch(ctx || {}); }, { once: true });
         } else {
-          runPatch();
+          runPatch(ctx || {});
         }
       } catch (e) {
         try { console.error("[dsh-mobile-ui] apply error:", e); } catch (_) { }

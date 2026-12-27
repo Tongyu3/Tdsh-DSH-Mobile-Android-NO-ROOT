@@ -52,10 +52,54 @@ public final class Relay {
 
     private Relay() { }
 
-    /** 支持的三种协议（与 DSH 的 pi-ai 适配器一一对应）。 */
+    /** 协议名与 DSH 的 pi-ai 适配器保持一致。 */
     public static final String API_OPENAI_CHAT = "openai-completions";
     public static final String API_OPENAI_RESP = "openai-responses";
     public static final String API_ANTHROPIC   = "anthropic-messages";
+    public static final String API_GEMINI = "google-generative-ai";
+    public static final String PLAN_ID = "tdsh-chatgpt-plan";
+
+    public static Route chatGptPlan(int port, String registration) {
+        Route r = new Route();
+        r.id = PLAN_ID;
+        r.name = "ChatGPT 套餐";
+        r.api = API_OPENAI_RESP;
+        r.baseUrl = "http://127.0.0.1:" + port + "/v1";
+        r.retryMode = "normal";
+        r.retryMax = 0;
+        r.registration = registration;
+        return r;
+    }
+
+    public static boolean isPlan(Route r) {
+        return PLAN_ID.equals(r.id) && r.registration != null && !r.registration.isEmpty();
+    }
+    public static final String GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
+    public static final String OPENAI_BASE = "https://api.openai.com/v1";
+
+    // Separate names avoid taking over existing catalog routes and credentials.
+    public static Route directRoute(boolean gemini) {
+        Route r = new Route();
+        r.id = gemini ? "tdsh-gemini" : "tdsh-openai";
+        r.name = gemini ? "Google Gemini" : "OpenAI";
+        r.api = gemini ? API_GEMINI : API_OPENAI_RESP;
+        r.baseUrl = gemini ? GEMINI_BASE : OPENAI_BASE;
+        return r;
+    }
+
+    public static boolean isDirect(Route r) {
+        return ("tdsh-gemini".equals(r.id) && API_GEMINI.equals(r.api) && GEMINI_BASE.equals(r.baseUrl))
+                || ("tdsh-openai".equals(r.id) && API_OPENAI_RESP.equals(r.api) && OPENAI_BASE.equals(r.baseUrl));
+    }
+
+    public static String modelListUrl(Route r) {
+        String base = r.baseUrl == null ? "" : r.baseUrl.trim();
+        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        if (API_GEMINI.equals(r.api)) return base + "/models?pageSize=1000";
+        if (API_ANTHROPIC.equals(r.api))
+            return (base.endsWith("/v1") ? base : base + "/v1") + "/models?limit=1000";
+        return base + "/models";
+    }
 
     /** 多提供方适配器那条补丁条目的 id 与包名。 */
     public static final String PI_AI_ENTRY_ID = "llm-pi-ai";
@@ -135,6 +179,8 @@ public final class Relay {
         public String name;            // 显示名称（可空）
         public String api = API_OPENAI_CHAT;
         public String baseUrl;
+        // Local account selection only. Never write to the DSH profile.
+        public String registration = "";
         public final List<Model> models = new ArrayList<>();
 
         /*
@@ -174,6 +220,7 @@ public final class Relay {
         }
 
         public String apiLabel() {
+            if (API_GEMINI.equals(api)) return "Google Gemini";
             if (API_OPENAI_RESP.equals(api)) return "OpenAI Responses";
             if (API_ANTHROPIC.equals(api)) return "Anthropic Messages";
             return "OpenAI Chat Completions";
@@ -209,10 +256,12 @@ public final class Relay {
     /** YAML 标量：需要时加引号（免得地址里的冒号、井号把文件写坏）。 */
     public static String yamlScalar(String v) {
         String s = v == null ? "" : v;
+        if (s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0 || s.indexOf('\0') >= 0)
+            throw new IllegalArgumentException("multiline configuration value");
         boolean plain = !s.isEmpty() && s.matches("[A-Za-z0-9_./:@+\\-]+")
                 && !s.startsWith("-") && !s.startsWith("?") && !s.startsWith("!")
                 && !s.contains(": ") && !s.endsWith(":");
-        if (plain) return s;
+        if (plain && !s.matches("(?i)(true|false|null|[0-9]+)")) return s;
         return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 
@@ -288,11 +337,19 @@ public final class Relay {
         for (Route r : ours) ourIds.add(r.id);
 
         String[] lines = src.split("\n", -1);
+        // Only rewrite the flat id/config/providers mapping that this editor owns.
+        // A more complex Cordis patch must survive an unsupported edit intact.
+        int entries = 0;
+        for (String line : lines) {
+            if (line.matches("^-\\s+id:\\s*['\"]?llm-pi-ai['\"]?\\s*(#.*)?$")) {
+                if (++entries != 1 || !line.trim().equals("- id: " + PI_AI_ENTRY_ID))
+                    throw new IllegalArgumentException("ambiguous provider entry");
+            }
+        }
         int start = -1, end = lines.length;
         for (int i = 0; i < lines.length; i++) {
             String l = lines[i];
-            if (l.startsWith("- id: " + PI_AI_ENTRY_ID)
-                    || l.equals("- id: " + PI_AI_ENTRY_ID)) {
+            if (l.trim().equals("- id: " + PI_AI_ENTRY_ID) && l.startsWith("- ")) {
                 start = i;
                 continue;
             }
@@ -308,15 +365,25 @@ public final class Relay {
             String blockId = null;
             for (int i = start + 1; i < end; i++) {
                 String l = lines[i];
-                if (l.startsWith("    providers:")) { inProviders = true; continue; }
+                if (l.equals("    providers:") && !inProviders) { inProviders = true; continue; }
+                if (l.trim().isEmpty() || l.trim().startsWith("#")) {
+                    if (blockId != null) block.add(l);
+                    continue;
+                }
+                if (!inProviders && !(l.startsWith("  name: ") || l.equals("  config:")))
+                    throw new IllegalArgumentException("unsupported provider entry");
                 if (!inProviders) continue;
-                boolean head = l.startsWith("      ") && !l.startsWith("        ") && l.trim().endsWith(":");
+                boolean head = l.matches("      [a-zA-Z0-9_.-]+:");
+                if (!head && (!l.startsWith("        ") || blockId == null))
+                    throw new IllegalArgumentException("unsupported provider mapping");
                 if (head) {
                     if (blockId != null && !ourIds.contains(blockId)) {
                         for (String b : block) foreign.append(b).append('\n');
                     }
                     block.clear();
                     blockId = l.trim().substring(0, l.trim().length() - 1);
+                    if (ourIds.contains(blockId) && (owned == null || !owned.contains(blockId)))
+                        throw new IllegalArgumentException("provider already managed by DSH");
                 }
                 if (blockId != null) block.add(l);
             }
@@ -342,7 +409,7 @@ public final class Relay {
             out.append(entry);
             for (int i = end; i < lines.length; i++) out.append(lines[i]).append('\n');
         }
-        String res = out.toString().replaceAll("\\n{3,}", "\n\n");
+        String res = out.toString();
         while (res.endsWith("\n\n")) res = res.substring(0, res.length() - 1);
         if (!res.endsWith("\n")) res = res + "\n";
         return res;
