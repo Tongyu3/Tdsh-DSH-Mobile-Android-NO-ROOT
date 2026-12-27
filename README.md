@@ -37,7 +37,7 @@
 
 ---
 
-## 界面一览（`v0.4.10.6` 新版宇宙科技 UI）
+## 界面一览（`v0.4.10.6-r5.6` 宇宙科技 UI · 透明桌宠 · 极简原子岛）
 
 <p align="center">
   <img src="docs/img/showcase/01-cosmic-splash.jpg" width="205" alt="120Hz 宇宙双模式开屏" />
@@ -54,22 +54,22 @@
 
 ## 这是什么
 
-一个将「`proot` + `Ubuntu rootfs` + `Node v24.22.3` + `DSH 0.3.0-rc.4` + 定制移动端 WebView 与原生能力桥」打包进单个 APK 的本地 AI 工作台：
+一个将「`proot` / 极速零 `proot` 双引擎 + `Node v24.22.3` + `DSH 0.4.0-rc.1` + 定制移动端 WebView 与原生能力桥」打包进单个 APK 的本地 AI 工作台：
 
 ```text
 ┌─────────────────────────── Tdsh 安卓客户端 (免 Root) ───────────────────────────┐
 │  MainActivity (120Hz 宇宙 / 自定义 HTML 开屏 + WebView 真全屏 + 底部设置抽屉)    │
 │       │                                                                         │
-│       ├─► http://127.0.0.1:3080  (DSH 0.3.0-rc.4 Web UI + dsh-mobile-ui@1.0.13) │
+│       ├─► http://127.0.0.1:3080  (DSH 0.4.0-rc.1 Web UI + dsh-mobile-ui@1.0.16) │
 │       ├─► DshService 前台保活 + PureKernelInstall (纯 Java 零 SIGBUS 并发直装)   │
-│       │       └─ proot ── Ubuntu arm64 ── Node v24.22.3 + su-preload.cjs        │
+│       │       └─ 兼容 proot / 极速零 proot ── Node v24.22.3 + su-preload.cjs    │
 │       ├─► PhoneBridge (127.0.0.1:3099，随机 token 只读挂载)                      │
 │       │       └─ 无障碍/Shizuku 手机控制 · /notify · /splash · /net/resolve      │
-│       └─► 原子岛 & 底部语音气泡 (SenseVoice) · 本地离线 TTS (sherpa-onnx)       │
+│       └─► 透明桌宠 & 极简原子岛 · 静默语音气泡 (SenseVoice) · 本地 TTS (sherpa) │
 └─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**首次启动**会自动下载并部署运行环境与最新 DSH `0.3.0-rc.4`（纯 Java 8 线程直装，彻底绕开 Android 16 / proot 下 `npm install` 的 `SIGBUS` 崩溃），约 1~3 分钟；之后热启动 `< 0.5s` 秒开，覆盖升级**不丢容器、不丢历史会话、不丢 API Key 与插件**。
+**首次启动**会自动下载并部署运行环境与最新 DSH `0.4.0-rc.1`（纯 Java 8 线程直装，彻底绕开 Android 16 / proot 下 `npm install` 的 `SIGBUS` 崩溃），约 1~3 分钟；之后热启动 `< 0.5s` 秒开，覆盖升级**不丢容器、不丢历史会话、不丢 API Key 与插件**。
 
 <p align="center">
   <img src="docs/img/showcase/05-dual-edition.jpg" width="460" alt="Tdsh 正式版与 Tdsh—su 零 proot 极速版对比" />
@@ -80,26 +80,27 @@
 ## 核心特性
 
 ### 1. 全新极简宇宙科技原生 UI & 开屏定制
-- **14 个原生页面全面重构**：引入 `OrbitView`、`LineIcon`、`Panels` 原生组件体系与 Michroma / Jost Light 融合字体，深空玄黑 / 暖纸白双主题无缝切换，全面重构「手机权限」「初始化启动终端」「32dp 圆角设置底部抽屉」以及手机控制、插件市场、容器终端、悬浮球与原子岛、内核升级、中转站、常驻服务、历史备份、虚拟屏、白名单、桌面图标与更新日志。
+- **全套原生页面重构与精简内页**：引入 `OrbitView`、`LineIcon`、`Panels` 与 `InnerSettings` 原生组件体系，深空玄黑 / 暖纸白双主题无缝切换，重构「容器启动项」「手机权限」「初始化启动终端」「32dp 圆角设置底部抽屉」及精简后的运行模式、外观与浮窗设置页（轻点即可展开说明与参数，保留经典布局）。
 - **120Hz 动态品牌头 & 宇宙双模式开屏**：`OrbitView` 与 `TdshSplashView` 均由 `Choreographer` 驱动（省电模式自动降帧、不可见自动停帧），支持「宇宙色彩 / 黑白简约」双风格切换与全屏实时预览。
 - **自定义 HTML 开屏（支持用户上传与 AI 现场编写）**：可在设置中上传任意单文件 `.html` 或一键生成内置 120Hz 星云示例；同时开放 `/splash` 控制桥与 `phone splash` 命令，**可直接在对话里让智能体按需求设计并修改开屏动画**。
 - **35+ 款自适应桌面图标**：默认采用居中校准的「宇宙航迹鲸鱼」，提供 3 款轨道鲸鱼变体及 30+ 款社区投稿图标（含「肥鱼」「暗夜鲸尾」等）。
 
-### 2. 专为手机打磨的 DSH 0.3.0 主界面体验
-- **真全屏与灵活显示选项**：默认全屏壁纸穿透状态栏零黑条，内置「顶部安全区」「隐藏状态栏」「前台常亮」开关；平板默认预留顶部安全区并保持宽屏侧栏常驻。
-- **丝滑手势与输入法优化**：支持**左半屏右滑呼出历史抽屉**；修复输入法弹出时点发送要按两次的问题，实现**一点直发**；点 `+` 选附件不再误弹软键盘；兼容老版本 WebView 垫片（修复 Chrome 104 等老内核空回复与设置页错位）。
-- **系统提醒与原生能力桥**：补齐 `window.Notification` 与页面侧 Service Worker 通知接口（支持 `dsh-notify-me` 发送/静默/按标签替换与关闭，点按直返应用）；开放免手势媒体播放与 `AudioContext` 自动唤醒（支持 DSH 0.3.0 官方朗读与语音输入）、`navigator.share` 分享桥与原生剪贴板兜底。
+### 2. 专为手机打磨的 DSH 0.4.0 主界面体验
+- **DSH `0.4.0-rc.1` 深度适配与移动端设置导航（`dsh-mobile-ui@1.0.16`）**：设置页支持实时搜索插件、一键返回目录与切回经典版，返回设置目录时自动保留搜索词与滚动位置，并优化窄屏下演示文稿等工程操作排布。
+- **多模型与中转站入口扩展**：「模型与中转站」内置 DeepSeek、OpenAI、Gemini 官方 API 配置，并提供 ChatGPT 套餐登录实验入口与独立 Antigravity 工具入口。
+- **真全屏、丝滑手势与原生能力桥**：默认全屏壁纸穿透状态栏零黑条，支持隐藏状态栏、前台常亮与平板顶部安全区；支持左半屏右滑呼出抽屉、键盘弹出一点直发、点 `+` 不误弹键盘；补齐 `window.Notification` 与页面侧 Service Worker 通知桥（支持 `dsh-notify-me`）、免手势语音/朗读播放、`navigator.share` 分享桥与原生剪贴板兜底。
 
-### 3. 原子岛、静默语音气泡与离线语音朗读
-- **升级版原子岛（`HudOverlayService`）**：与悬浮球二选一互斥，单击即可在任意应用上方展开实时查看 AI 思考与工具流。
-- **任意界面长按静默语音下指令**：在其他 App 中长按原子岛或悬浮球，屏幕正下方弹出极简语音/文字气泡（全程不跳回主界面），支持硬件真麦收音 + SenseVoice 本地离线中文转写。
+### 3. 透明桌宠、极简原子岛、静默语音与离线朗读
+- **「大肥鱼」透明桌宠（`PetMotion` / `PetSkin`）**：无底框透明桌宠自由拖动定位，支持导入自定义图片与按状态自动换装；内置呼吸、眨眼、摆尾、拖动反馈与任务完成欢呼动效（自定义图片支持轻微浮动，省电或关闭动画自动停帧）；**桌宠默认显示任务气泡**，轻点桌宠隐藏/恢复、轻点气泡收起，任务变化与重启后均记住选择。
+- **极简原子岛（`HudOverlayService` / `IslandMotion`）**：与桌宠/悬浮球二选一互斥，收起态为 36dp 深黑灰紧凑胶囊，展示圆形头像、短状态、进行中等宽计时与完成薄荷绿小勾，配合硬件加速轮廓收放动效与后端 SSE 流权威状态同步（消除空闲误报并联动审批通知）；展开查看任务详情与来源，随时可切回经典胶囊。
+- **任意界面长按静默语音下指令**：在其他 App 中长按原子岛或桌宠，屏幕正下方弹出极简语音/文字气泡（全程不跳回主界面），支持硬件真麦收音 + SenseVoice 本地离线中文转写。
 - **四引擎语音朗读（TTS）**：支持系统语音、**本地离线开源模型**（`sherpa-onnx`：内置纳西妲 ZipVoice 零样本克隆音色，也可粘贴任意 VITS / Matcha / ZipVoice 链接导入，按需加载、用完 3 分钟自动卸载防发烫）、云端 OpenAI 兼容 TTS 与自定义 GPT-SoVITS 接口。
 
-### 4. 硬核底层自愈、数据安全与高阶扩展
-- **纯 Java 零 SIGBUS 内核引擎 + 自动热修补**：659 包精确锁表（3,084 条依赖边 0 冲突）8 线程直装 `DSH 0.3.0-rc.4` + 无损迁移 `Node v24.22.3`；内置 `dsh-system-prompt` 幂等 `order` 热修补与官方直连 DSML 异常工具标记兜底提示（发送「继续」即可重试，保留本地记录与工具审批）。
+### 4. 硬核底层自愈、多模式运行与安全边界
+- **纯 Java 零 SIGBUS 内核引擎 + 自动热修补**：668 包精确锁表（3,053 条依赖边 0 冲突）8 线程直装 `DSH 0.4.0-rc.1` + 无损迁移 `Node v24.22.3`；支持容器运行模式安全切换（含兼容 PRoot 与零 PRoot 极速模式，老 PRoot `.l2s.` 插件透明兼容），内置 `dsh-system-prompt` `order` 热修补与官方直连 DSML 异常工具标记兜底提示。
 - **自动修复、钩子体检与容器终端**：内置 11 项钩子体检、一键快速修复（不联网）、深度修复、历史对话一键打包备份/无损还原、退出黑匣子 `crash-last.log` 与熔断自动恢复；容器终端支持真实退出码、Node `fetch` 网络自检与一键中止；WebView 渲染进程退出时单独重建页面。
 - **网络与 DNS 加固**：容器 DNS 采用 `timeout:1 attempts:1`、支持「公共 DNS 优先」与宿主 `/net/resolve` 兜底，切网自动回收僵尸连接。
-- **权限边界清晰的手机控制与扩展**：无障碍（支持 4 秒自动重挂守护）或 Shizuku 直接命令双后端，严格白名单隔离；内置 20,524+ 插件市场与插件崩溃自动安全模式；支持可选的**手机感知 `/body/now`**（默认关闭，只读元数据）与**本地启动扩展**（默认关闭，支持 `~/.dsh/.env.user` 与 `~/.dsh/preload.user.cjs`）。
+- **权限边界清晰的手机控制与扩展**：无障碍（支持 4 秒自动重挂守护）或 Shizuku 直接命令双后端，严格白名单隔离；内置 20,524+ 插件市场与插件崩溃自动安全模式；共享存储日志统一自动脱敏 `token=****`；支持可选的**手机感知 `/body/now`**（默认关闭，只读元数据）与**本地启动扩展**（默认关闭，支持 `~/.dsh/.env.user` 与 `~/.dsh/preload.user.cjs`）。
 
 ---
 
@@ -120,7 +121,7 @@
 | 项目 | 说明 |
 |---|---|
 | **架构与系统** | 仅 `arm64-v8a`，支持 Android 7.0+（`minSdk 24`） |
-| **安装包体积** | 约 **19.3 MB**（已通过 `useLegacyPackaging` 压缩 `sherpa-onnx` / ONNX Runtime 原生库，功能零删减） |
+| **安装包体积** | 约 **32.5 MB**（内置精简 arm64 glibc 极速运行时、`sherpa-onnx` 离线语音库压缩打包与透明桌宠素材，功能零删减） |
 | **`targetSdk` 固定 28** | Android 10+ 的 W^X 策略禁止 `targetSdk >= 29` 执行私有目录二进制（与 Termux 相同），因此只能侧载分发、无法上架 Google Play |
 | **微信 / QQ 自动化限制** | 这两款应用主动对无障碍与 `uiautomator` 屏蔽控件树；vivo/iQOO 厂商会强制关闭无障碍开关（完成一次性授权后 App 会自动补回，其他应用不受影响） |
 | **首次运行** | 需联网下载约 150 MB 运行环境与 DSH 内核，并自备 DeepSeek API Key（或中转站） |
@@ -157,16 +158,18 @@ echo "sdk.dir=/path/to/Android/Sdk" > local.properties
 
 | 路径 | 职责 |
 |---|---|
-| `app/src/main/java/.../Env.java` / `DshService.java` | proot 容器环境、前台监督保活、插件部署与端口路由 |
-| `app/src/main/java/.../PureKernelInstall.java` / `KernelUpgrade.java` | 纯 Java 零 SIGBUS 659 包并发安装器、DSH `0.3.0-rc.4` 清单与热修补 |
+| `app/src/main/java/.../Env.java` / `DshService.java` / `ExpressSuRuntime.java` | 容器环境与运行模式路由、前台监督保活、插件部署与端口管理 |
+| `app/src/main/java/.../PureKernelInstall.java` / `KernelUpgrade.java` | 纯 Java 零 SIGBUS 668 包并发安装器、DSH `0.4.0-rc.1` 清单与热修补 |
 | `app/src/main/java/.../ContainerRepair.java` / `Hooks.java` / `Healthy.java` | 自动修复、11 项钩子体检、配置健康快照与黑匣子熔断 |
 | `app/src/main/java/.../MainActivity.java` / `PhoneBridge.java` | 真全屏 WebView、Service Worker/通知桥、`/splash` 与本机控制桥 |
-| `app/src/main/java/.../Ui.java` / `OrbitView.java` / `LineIcon.java` / `Panels.java` | 宇宙极简原生 UI 组件库、120Hz 动态品牌头与 32dp 底部设置抽屉 |
+| `app/src/main/java/.../Ui.java` / `OrbitView.java` / `Panels.java` / `InnerSettings.java` | 宇宙极简原生 UI 组件库、120Hz 动态品牌头、32dp 底部设置抽屉与精简内页 |
 | `app/src/main/java/.../TdshSplashView.java` / `CustomSplash.java` / `CustomSplashView.java` | 120Hz 宇宙双模式开屏与自定义 HTML 开屏引擎 |
-| `app/src/main/java/.../HudOverlayService.java` / `VoiceCommandOverlay.java` | 原子岛实时思考浮窗与任意界面长按底部语音气泡 |
+| `app/src/main/java/.../BallView.java` / `BallWindow.java` / `PetMotion.java` / `PetSkin.java` | 「大肥鱼」透明桌宠、呼吸/眨眼/摆尾/欢呼动效、自定义换装与气泡记忆 |
+| `app/src/main/java/.../HudOverlayService.java` / `IslandMotion.java` / `VoiceCommandOverlay.java` | 极简原子岛（硬件加速动效与 SSE 同步）与任意界面长按静默语音气泡 |
+| `app/src/main/java/.../Providers.java` / `Relay.java` / `ChatGptLogin.java` / `AntigravityEntry.java` | DeepSeek / OpenAI / Gemini API、中转站、ChatGPT 套餐与 Antigravity 工具入口 |
 | `app/src/main/java/.../Tts.java` / `TtsLocal.java` / `TtsModels.java` | 四引擎朗读与 `sherpa-onnx` 本地离线语音推理 |
-| `tools/patch.js` & `app/src/main/assets/webview-shim.js` | 移动端前端适配补丁真源与老 WebView / 0.3.0 垫片 |
-| `plugin/` | 随包开源插件源码（`dsh-mobile-ui`、`dsh-phone`、`dsh-phone-files`、`dsh-tts`、`dsh-vscreen` 等） |
+| `tools/patch.js` & `app/src/main/assets/su-preload.cjs` | 移动端前端适配补丁真源与全模式运行时/SSE 状态/DNS 预加载层 |
+| `plugin/` | 随包开源插件源码（`dsh-mobile-ui@1.0.16`、`dsh-android-env@1.0.3`、`dsh-phone`、`dsh-tts` 等） |
 
 ---
 
@@ -212,13 +215,14 @@ echo "sdk.dir=/path/to/Android/Sdk" > local.properties
 
 > **⚠️ Unofficial:** This is an independent, unofficial Android packaging and is **not affiliated with, endorsed by, or connected to DeepSeek**. Provided as-is under MIT with no warranty.
 
-- **Latest Release:** `Tdsh v0.4.10.6-r4` (`arm64-v8a`, Android 7.0+, **~19.3 MB** APK) bundling **`DSH 0.3.0-rc.4`** and **`Node v24.22.3`**.
-- **Zero-proot Edition:** Looking for instant startup without proot/Ubuntu? Check out the sibling repo **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)** (`v0.1.3-su-r4`), which runs Node 24 + DSH directly on a 4 MB patched arm64 glibc and coexists cleanly alongside Tdsh.
+- **Latest Release:** `Tdsh v0.4.10.6-r5.6` (`arm64-v8a`, Android 7.0+, **~32.5 MB** APK) bundling **`DSH 0.4.0-rc.1`**, **`dsh-mobile-ui@1.0.16`**, and **`Node v24.22.3`**.
+- **Zero-proot Edition:** Looking for instant startup without proot/Ubuntu? Check out the sibling repo **[Tdsh—su](https://github.com/Tongyu3/Tdsh-su)** (`v0.1.3-su-r5.6`), which runs Node 24 + DSH `0.4.0-rc.1` directly on a patched arm64 glibc and coexists cleanly alongside Tdsh.
 - **Highlights:**
-  - **Redesigned Cosmic Minimalist Native UI** across all 14 native screens, animated 120Hz `OrbitView` header, 32dp rounded bottom settings drawer, dark/light themes, and 35+ adaptive launcher icons.
-  - **120Hz Dual-Mode & Custom HTML Splash:** upload your own `.html` splash animation or ask the in-app AI agent to author/edit it via `phone splash`.
-  - **Pure-Java Zero-SIGBUS Kernel Installer:** bypasses Android 16 / proot `npm install` `SIGBUS` crashes with a verified 659-package lock manifest, atomic swap, DSML/order hotfixes, 11-point hook health checks, and one-tap conversation backup/restore.
-  - **Mobile-First Chat & Overlays:** edge-to-edge fullscreen (zero black bar), left-edge swipe history drawer, 1-tap send while IME is open, Service Worker & `window.Notification` bridge (`dsh-notify-me`), Atomic Island live thinking overlay, silent bottom voice bubble (SenseVoice offline ASR), and 4-engine TTS (`sherpa-onnx` on-device models included).
+  - **Transparent Whale Pet & Minimalist Dynamic Island:** Frameless draggable pet with breathing, blinking, tail-wagging, and task-completion cheer animations, custom image skins, and persistent tap-to-toggle bubble memory; paired with a sleek 36dp Dynamic Island with hardware-accelerated transitions, live elapsed timer, SSE-backed task status sync, and classic capsule fallback.
+  - **Redesigned Cosmic Minimalist Native UI & Simplified Settings:** Animated 120Hz `OrbitView` header, 32dp rounded bottom settings drawer, streamlined inner settings pages, dark/light themes, 35+ adaptive launcher icons, and `dsh-mobile-ui@1.0.16` settings navigation with plugin search.
+  - **120Hz Dual-Mode & Custom HTML Splash:** Upload your own `.html` splash animation or ask the in-app AI agent to author/edit it via `phone splash`.
+  - **Pure-Java Zero-SIGBUS Kernel Installer & Multi-Provider Setup:** Verified 668-package lock manifest for `DSH 0.4.0-rc.1`, atomic swap, DSML/order hotfixes, 11-point hook health checks, one-tap backup/restore, plus OpenAI / Gemini official API, ChatGPT plan experimental login, and Antigravity tool entries.
+  - **Mobile-First Chat, Voice & TTS:** Edge-to-edge fullscreen, left-edge swipe history drawer, 1-tap send while IME is open, Service Worker & `window.Notification` bridge (`dsh-notify-me`), silent bottom voice bubble (SenseVoice offline ASR), and 4-engine TTS (`sherpa-onnx` on-device models included).
 - **Install:** Download `Tdsh-*.apk` from [Releases](../../releases).
 - **Build:**
   ```bash
